@@ -15,6 +15,7 @@ This document outlines the rules, invariants, model tiers, and automated provisi
 5. **Two-Failure Coordinator Takeover:** Direct mutations by the coordinator session are strictly blocked until a task fails twice in a row (`router.py check_guard`).
 6. **Fleet Commit Standards:** Branching model `dev -> qa -> main`, `VERSION` branch-owned, full Intent, Problem Statement, and Remediation in commit messages.
 7. **Context Headroom Invariant:** `num_ctx = 32,768` tokens (~131k chars); all audit slices (~2.8k tokens) and PR diffs (<15k tokens) utilize `<50%` of context window for 100% prompt recall.
+8. **Replication Sync Invariant (GitHub Rule Lock):** Setup changes, router updates, sizing rules, and coordinator rules must be committed and pushed to GitHub (`ab/setup/coordinator_env/` and replication documentation) as soon as verified working.
 
 ---
 
