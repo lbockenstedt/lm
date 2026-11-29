@@ -37,6 +37,8 @@ ROUTING_FORM_SCHEMA = {
          "maximum": SAMPLING_LIMITS["repeat_penalty"], "step": 0.05},
         {"name": "num_ctx", "label": "Context tokens (blank = default)", "type": "number",
          "maximum": SAMPLING_LIMITS["num_ctx"], "step": 1},
+        {"name": "num_predict", "label": "Max reply tokens (blank = 1024)", "type": "number",
+         "maximum": SAMPLING_LIMITS["num_predict"], "step": 1},
     ],
     "repo": [
         {"name": "repo", "label": "Repository", "required": True, "pattern": REPO_KEY, "placeholder": "owner/repo"},
