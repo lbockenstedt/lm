@@ -23,6 +23,7 @@ logger = logging.getLogger("LLMSpoke")
 
 MAX_PROMPT_BYTES = 192 * 1024  # keep equal to the hub limit in core/src/llm_pool.py
 MAX_RESPONSE_BYTES = 256 * 1024
+DEFAULT_NUM_PREDICT = 1024  # reply cap when the task profile sets no num_predict
 INFERENCE_TIMEOUT = 7200  # slow CPU models may take hours; speed does not matter
 # Start from the owner's CLI pin; Linux CPU artifacts still need qualification.
 DEFAULT_OLLAMA_VERSION = PUBLIC_RUNTIME_VERSION
@@ -496,8 +497,9 @@ class LlmSpoke(BaseSpoke):
         try:
             # CPU only, no tools, one bounded response, then normal idle eviction.
             # Sampling comes only from the hub task profile, never from the model name.
+            # The reply cap is the profile's num_predict; 1024 only when the profile sets none.
             body = {"model": model, "prompt": prompt, "stream": False, "think": False,
-                    "options": {**(sampling or {}), "num_gpu": 0, "num_predict": 1024}}
+                    "options": {"num_predict": DEFAULT_NUM_PREDICT, **(sampling or {}), "num_gpu": 0}}
             if output_format == "json":
                 body["format"] = "json"
             result = await asyncio.to_thread(ollama_request, "/api/generate", body, INFERENCE_TIMEOUT)

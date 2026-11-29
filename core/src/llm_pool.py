@@ -121,10 +121,10 @@ def model_minimums(row):
 # Per-artifact sampling caps replace any model-name rule in the worker.
 SAMPLING_LIMITS = {
     "temperature": 2.0, "top_p": 1.0, "top_k": 256,
-    "repeat_penalty": 2.0, "num_ctx": 131072,
+    "repeat_penalty": 2.0, "num_ctx": 131072, "num_predict": 16384,
 }
 LEGACY_OPTIONS = {"temperature", "top_p"}
-INTEGER_OPTIONS = {"top_k", "num_ctx"}
+INTEGER_OPTIONS = {"top_k", "num_ctx", "num_predict"}
 # A runtime download, model pull and CPU fixtures can take several hours.
 QUALIFY_TIMEOUT = 15000
 
@@ -138,7 +138,7 @@ def model_sampling(row):
             # bool is an int subclass, and NaN fails both comparisons.
             if (type(value) not in (int, float) or not 0 <= value <= limit
                     or (field in INTEGER_OPTIONS and type(value) is not int)
-                    or (field in ("num_ctx", "repeat_penalty") and value == 0)):
+                    or (field in ("num_ctx", "repeat_penalty", "num_predict") and value == 0)):
                 return None
             pairs.append((field, value if field in INTEGER_OPTIONS else float(value)))
     return tuple(pairs)
