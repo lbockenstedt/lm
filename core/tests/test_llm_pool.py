@@ -642,6 +642,12 @@ def test_task_profile_sampling_is_validated_forwarded_and_applied(monkeypatch):
     assert "temperature" not in sent[-1] and "top_p" not in sent[-1]
     asyncio.run(worker.handle_command("LLM_COMPLETE", {**job, "options": {"temperature": 0.7}}))
     assert sent[-1] == {"temperature": 0.7, "num_gpu": 0, "num_predict": 1024}
+    # A profile's num_predict replaces the 1024 default reply cap.
+    asyncio.run(worker.handle_command("LLM_COMPLETE", {**job, "options": {"num_predict": 8192}}))
+    assert sent[-1] == {"num_predict": 8192, "num_gpu": 0}
+    assert llm_pool.model_sampling({"num_predict": 0}) is None and llm_pool.model_sampling({"num_predict": 8192})
+    assert llm_pool.model_sampling({"num_predict": 16385}) is None
+    sent.pop()
     for bad in ({"num_gpu": 1}, {"temperature": 3}, {"top_p": False}, ["temperature"]):
         assert asyncio.run(worker.handle_command(
             "LLM_COMPLETE", {**job, "options": bad}))["code"] == "invalid_request"
@@ -989,7 +995,7 @@ def test_default_task_map_is_used_and_operator_entry_overrides_it():
     result = asyncio.run(pool.complete("tenant-a", {"prompt": "fixture", "task": "docs"}))
     assert result["model"] == gemma["model"]
     assert pool.hub.request_response.call_args.args[2]["options"] == {
-        "num_ctx": 65536, "temperature": 0.7, "top_p": 0.8, "top_k": 64}
+        "num_ctx": 65536, "num_predict": 2048, "temperature": 0.7, "top_p": 0.8, "top_k": 64}
     assert [row["model"] for row in default_task_models("coding")] == [
         CANDIDATES["qwen36-coding"]["model"], CANDIDATES["qwen38-scout"]["model"]]
     assert default_task_models("nope") == []
