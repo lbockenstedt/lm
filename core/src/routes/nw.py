@@ -28,7 +28,10 @@ from warm_cache import CacheJob, CacheSkipped
 # load is fresh — the spoke's own poll cadence is the primary revalidator. Only
 # a cold miss (or an explicit ?refresh=1) falls through to a blocking live
 # fetch. This trades a bounded staleness window for an instant, poll-free UI.
-_NW_SERVE_MAX_AGE_S = 60.0
+# Five minutes (the caching contract's floor): the spoke's own poll refreshes a
+# device far more often than a page needs, and a minute made every viewed device
+# re-send NW_GET_DEVICE_INFO each minute (nw#294: ~684 calls/h).
+_NW_SERVE_MAX_AGE_S = 300.0
 
 # The map's NetBox inventory (whole fleet, unfiltered) lives in the hub cache:
 # the full device list takes 5-40 s, and every map load used to wait on it.
@@ -466,6 +469,10 @@ _NW_BG_TASKS: set = set()
 # stamps the cache, so without this every page poll of a device whose ARP keeps
 # failing re-sent the command (nw#233: ~770 NW_GET_ARP/h to one spoke).
 _NW_BG_LAST_START: dict = {}
+# key -> when its last revalidate FAILED. A device that does not answer (SSH/SNMP
+# timeout) is retried no sooner than _NW_BG_FAIL_FLOOR_S, not every refresh gap.
+_NW_BG_LAST_FAIL: dict = {}
+_NW_BG_FAIL_FLOOR_S = 900.0
 # Per-device background cache refreshes running against the nw spoke at once.
 _NW_BG_REFRESH_AT_ONCE = 4
 
@@ -486,6 +493,8 @@ def _nw_spawn_refresh(key, coro_factory, min_gap_s: float = 0.0) -> None:
         return
     if min_gap_s and time.time() - _NW_BG_LAST_START.get(key, 0.0) < min_gap_s:
         return
+    if min_gap_s and time.time() - _NW_BG_LAST_FAIL.get(key, 0.0) < _NW_BG_FAIL_FLOOR_S:
+        return
     # No running event loop (sync test path): do nothing.
     try:
         loop = asyncio.get_running_loop()
@@ -499,7 +508,9 @@ def _nw_spawn_refresh(key, coro_factory, min_gap_s: float = 0.0) -> None:
         """Run the refresh, log any failure, and always clear the in-flight mark."""
         try:
             await coro_factory()
+            _NW_BG_LAST_FAIL.pop(key, None)
         except Exception as e:  # noqa: BLE001 - best-effort revalidate
+            _NW_BG_LAST_FAIL[key] = time.time()
             logger.debug("nw bg refresh [%s] failed: %s", key, e)
         finally:
             _NW_BG_INFLIGHT.discard(key)
@@ -587,7 +598,8 @@ async def _nw_bg_refresh_fleet(hub) -> None:
         # Every spoke errored (e.g. draining for an update): keep the
         # last-known snapshot rather than caching an empty fleet.
         logger.info("nw bg fleet refresh: no spoke answered — keeping cached fleet")
-        return
+        # Raised so the refresh wrapper applies the failure floor (it only logs this).
+        raise RuntimeError("no nw spoke answered NW_LIST_DEVICES")
     # Save the merged fleet as the cached snapshot.
     env = {"status": "SUCCESS", "data": merged, "message": f"{len(merged)} device(s)"}
     try:
@@ -610,6 +622,9 @@ async def _nw_bg_refresh_device(hub, device_id, endpoint, spoke_id, spoke_cmd,
         result = await hub.request_response(spoke_id, spoke_cmd, relay_payload,
                                             timeout=timeout)
     data = access.unwrap_spoke(result)
+    # An error envelope is not cached, so it must count as a failed refresh too.
+    if getattr(hub, "_nw_failed_envelope", lambda d: False)(data):
+        raise RuntimeError(f"{spoke_cmd} for {device_id} returned an error envelope")
     await hub.nw_cache_set_device(device_id, endpoint, data)
 
 
@@ -2099,11 +2114,21 @@ def register(app, hub, ctx):
             # Cold miss AND no live spoke → nothing to serve.
             raise HTTPException(status_code=503,
                                 detail="Network Devices spoke not connected")
+        # A device that just failed a live fetch is not asked again on every page
+        # request (nothing is cached to serve); ?refresh=1 still forces one.
+        fail_key = f"{device_id}:{endpoint}"
+        if not force and time.time() - _NW_BG_LAST_FAIL.get(fail_key, 0.0) < _NW_BG_FAIL_FLOOR_S:
+            raise HTTPException(status_code=503,
+                                detail="Device did not answer recently; retrying later")
         # Fetch live, cache the result, and return it tenant-filtered.
         try:
             result = await hub.request_response(spoke_id, spoke_cmd, relay_payload,
                                                 timeout=timeout)
             data = access.unwrap_spoke(result)
+            if getattr(hub, "_nw_failed_envelope", lambda d: False)(data):
+                _NW_BG_LAST_FAIL[fail_key] = time.time()
+            else:
+                _NW_BG_LAST_FAIL.pop(fail_key, None)
             await hub.nw_cache_set_device(device_id, endpoint, data)
             return await _filter_nw_optional(scope, request, data, endpoint, tenant, dedicated,
                                               dev.get("spoke_id"))
@@ -2111,6 +2136,7 @@ def register(app, hub, ctx):
         except HTTPException:
             raise
         except Exception as e:
+            _NW_BG_LAST_FAIL[fail_key] = time.time()
             # A slow/timed-out live fetch shouldn't blank the tab — serve the
             # last-known cached value (marked stale, scope-filtered) if we have
             # one, so a heavy gateway that occasionally overruns still shows data.
