@@ -10,6 +10,12 @@ first. This is a pointer index, not the source of truth — each entry links to
 the module doc that describes the behaviour in full. Internal refactors and
 CI/tooling changes are omitted unless they change what an operator sees.
 
+## Week of 2026-11-30
+
+### Infrastructure
+
+- **OS updates never reboot a standalone Proxmox host.** A Proxmox node that is not in a cluster is no longer rebooted (or its guests shut down) after auto-patch or a manual deploy; the run marks it "not rebooted: standalone Proxmox host — reboot needed" and the node stays flagged until you press its Reboot button. Clustered nodes still reboot one at a time through HA maintenance mode. A Client-Sim (CS) node is never rebooted automatically either, even in a cluster, because its workload can't move: it is flagged ("not rebooted: Client-Sim host") and rebooted by hand. See [lm-hub.md](lm-hub.md).
+
 ## Week of 2026-11-16
 
 ### Users & access

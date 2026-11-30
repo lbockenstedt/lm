@@ -56,6 +56,17 @@ down. If it doesn't come back in time it is left in maintenance mode and the
 rest of the run is stopped. The same happens on a MANUAL deploy to a cluster
 node (a manual deploy otherwise never reboots) and for its Reboot button.
 
+A Proxmox host that is NOT in a cluster (no ``pve_cluster``) is never rebooted or
+shut down by LM on its own, whether by Auto-reboot or a manual deploy: its guests
+would all go down. An auto-patch run item reads "not rebooted: standalone Proxmox
+host — reboot needed" and stays flagged under Needs attention; after a manual
+deploy the node's pending-reboot badge flags it. Someone reboots it with its
+Reboot button.
+
+A Client-Sim (CS) node, or an agent hosted on one, is treated the same way even
+inside a cluster: its workload can't move, so it is never rebooted automatically
+(run item "not rebooted: Client-Sim host"), only flagged.
+
 Pre-patch VM snapshots: each node is linked to the Proxmox VM it runs in
 (matched by hostname, IP only to break a tie — see ``vm_snapshots.find_vm``);
 Proxmox hosts themselves are bare metal and never linked. With snapshots on
@@ -371,7 +382,8 @@ class HubOsUpdatesMixin:
                 continue  # appliance-managed: no OS we can patch, so not listed
             label = node_name(self.state.system_state, sid)
             out.append({"kind": "spoke", "id": sid, "spoke_id": sid,
-                        "label": str(label), "module_type": mtype})
+                        "label": str(label), "module_type": mtype,
+                        "spoke_module_type": mtype})
         def _host(name):
             """Short lower-case hostname (first DNS label)."""
             return str(name or "").split(".")[0].strip().lower()
@@ -395,7 +407,9 @@ class HubOsUpdatesMixin:
             out.append({"kind": "agent", "id": aid, "spoke_id": sid,
                         "agent_id": str((info or {}).get("agent_id") or aid),
                         "label": str((info or {}).get("hostname") or aid),
-                        "module_type": "agent"})
+                        "module_type": "agent",
+                        "spoke_module_type": str((meta.get(sid, {}) or {}).get("module_type")
+                                                  or (meta.get(sid, {}) or {}).get("type") or "")})
         # The hub itself is always listed.
         out.append({"kind": "hub", "id": "hub", "spoke_id": "",
                     "label": "hub (this server)", "module_type": "hub"})
@@ -460,7 +474,8 @@ class HubOsUpdatesMixin:
         # Common fields for every row.
         base = {"kind": t["kind"], "id": t["id"], "label": t["label"],
                 "module_type": t["module_type"], "spoke_id": t.get("spoke_id", ""),
-                "agent_id": t.get("agent_id", "")}
+                "agent_id": t.get("agent_id", ""),
+                "spoke_module_type": t.get("spoke_module_type", "")}
         # Appliance types are reported unmanaged without probing.
         mtype = (t.get("module_type") or "").lower()
         if mtype in _NEVER_PROBE_TYPES:
@@ -1025,10 +1040,17 @@ class HubOsUpdatesMixin:
         nodes = []
         for key in keys:
             n = by_key.get(key) or {}
-            clustered = _is_cluster_node(n)
-            nodes.append({"key": key, "label": n.get("label") or key,
-                          "note": ("may reboot (Proxmox maintenance mode: guests moved or shut down first)" if clustered
-                                   else "reboots after patching")})
+            if _is_cs_node(n):
+                note = "never rebooted automatically (Client-Sim host): flagged when a reboot is needed"
+            elif _is_clustered_pve(n):
+                note = "may reboot (Proxmox maintenance mode: guests moved or shut down first)"
+            elif _is_pve_host(n) and n.get("pve_cluster"):
+                note = "never rebooted automatically (Proxmox agent needs an update): flagged when a reboot is needed"
+            elif _is_pve_host(n):
+                note = "never rebooted automatically (standalone Proxmox host): flagged when a reboot is needed"
+            else:
+                note = "reboots after patching"
+            nodes.append({"key": key, "label": n.get("label") or key, "note": note})
         return {"in_window": bounds is not None or run.get("status") == "running",
                 "window": cfg["window"], "nodes": nodes}
 
@@ -1112,12 +1134,14 @@ class HubOsUpdatesMixin:
                 # or owning spoke can change across a hub restart).
                 merged[key] = {"checked": True, **cached,
                                "spoke_id": t.get("spoke_id", ""),
+                               "spoke_module_type": t.get("spoke_module_type", ""),
                                "agent_id": t.get("agent_id", "")}
             else:
                 merged[key] = {
                     "kind": t["kind"], "id": t["id"], "label": t["label"],
                     "module_type": t["module_type"], "spoke_id": t.get("spoke_id", ""),
-                    "agent_id": t.get("agent_id", ""), "checked": False, "eligible": None, "unmanaged": False,
+                    "agent_id": t.get("agent_id", ""),
+                    "spoke_module_type": t.get("spoke_module_type", ""), "checked": False, "eligible": None, "unmanaged": False,
                     "unreachable": False, "reason": "not checked yet", "count": 0,
                 }
         # Mark which nodes have auto-patch and auto-reboot, and which tenant
@@ -1447,7 +1471,7 @@ class HubOsUpdatesMixin:
                                                   + (" (security-only)" if security_only else "")}
         # Manual deploy: reboot only cluster nodes (if needed).
         if reboot_after is None:
-            reboot_after = [n["key"] for n in plan if _is_cluster_node(n)]
+            reboot_after = [n["key"] for n in plan if _is_clustered_pve(n)]
         # Hub last — see the module docstring.
         plan.sort(key=lambda n: n["kind"] == "hub")
         # New run record.
@@ -1686,7 +1710,7 @@ class HubOsUpdatesMixin:
             logger.log(logging.INFO if ok else logging.ERROR, "OS-UPDATE: %s → %s (%s)",
                        n["label"], "ok" if ok else "FAILED", (d or {}).get("message", "") or "")
             # Cluster node: reboot via maintenance mode only if it needs one.
-            if ok and item and key in (run.get("reboot_after") or []) and _is_cluster_node(n):
+            if ok and item and key in (run.get("reboot_after") or []) and _is_clustered_pve(n):
                 if not item["reboot_required"]:
                     item["auto_reboot"] = "not needed"
                 else:
@@ -1901,19 +1925,52 @@ class HubOsUpdatesMixin:
             if n is None or "reboot" not in (n.get("features") or []):
                 item["auto_reboot"] = "failed: node can't be rebooted from LM (needs an LM update)"
                 item["reboot_state"] = _REBOOT_NOT_STARTED
-            elif (n.get("pve_cluster") or n.get("vm_note") == "Proxmox host (bare metal)") \
-                    and not _is_cluster_node(n):
-                # A bare plain reboot could take several Proxmox hosts down at
-                # once; only the one-at-a-time maintenance flow is allowed.
-                item["auto_reboot"] = ("not rebooted: the Proxmox agent needs an update before "
-                                       "it can reboot safely (one host at a time)")
-                item["reboot_state"] = _REBOOT_NOT_STARTED
+            elif _is_cs_node(n) or (_is_pve_host(n) and not _is_clustered_pve(n)):
+                # Owner rules: a Client-Sim host (its workload can't move, even in a cluster) and a
+                # Proxmox host that is not in a cluster are never rebooted or shut down by LM on
+                # its own; the need is only flagged.
+                if not item.get("reboot_required"):
+                    item["auto_reboot"] = "not needed"  # installed, but no reboot pending: nothing to flag
+                elif _is_cs_node(n):
+                    item["auto_reboot"] = ("not rebooted: Client-Sim host — its workload can't move, "
+                                           "reboot it by hand when needed")
+                elif "maintenance" in (n.get("features") or []):
+                    item["auto_reboot"] = ("not rebooted: standalone Proxmox host — reboot needed, "
+                                           "do it by hand when the guests can go down")
+                else:
+                    # Cluster member on an agent too old for maintenance mode: a plain reboot
+                    # could take several hosts down at once.
+                    item["auto_reboot"] = ("not rebooted: the Proxmox agent needs an update before "
+                                           "it can reboot safely (one host at a time)")
+                if item["auto_reboot"] != "not needed":
+                    item["reboot_state"] = _REBOOT_NOT_STARTED
             else:
                 res = await self._osu_reboot(n, _AUTOREBOOT_ACTOR)
                 ok = res.get("status") == "SUCCESS"
                 item["auto_reboot"] = "scheduled" if ok else f"failed: {res.get('message', '')}"
                 item["reboot_state"] = _REBOOT_OK if ok else res.get("state", _REBOOT_FAILED)
             self._osu_save()
+
+
+def _is_pve_host(n: Dict[str, Any]) -> bool:
+    """A Proxmox host node: reports a cluster, the maintenance feature (every pxmx
+    host agent), or is the bare-metal host entry."""
+    return bool(n.get("pve_cluster") or "maintenance" in (n.get("features") or [])
+                or n.get("vm_note") == "Proxmox host (bare metal)")
+
+
+def _is_clustered_pve(n: Dict[str, Any]) -> bool:
+    """A Proxmox host that belongs to a cluster and can do maintenance mode: the only
+    kind LM may reboot without an operator (HA guests migrate off first)."""
+    return bool(n.get("pve_cluster")) and _is_cluster_node(n) and not _is_cs_node(n)
+
+
+def _is_cs_node(n: Dict[str, Any]) -> bool:
+    """A Client-Sim (CS) host, or an agent hosted on one: its simulated clients can't
+    be moved to another node, so LM never reboots it on its own."""
+    # "Client-Sim" is the current spoke type, "simulation" the legacy one (hub_spoke_registry).
+    return bool({str(n.get("module_type") or "").lower(),
+                 str(n.get("spoke_module_type") or "").lower()} & {"client-sim", "simulation"})
 
 
 def _is_cluster_node(n: Dict[str, Any]) -> bool:
