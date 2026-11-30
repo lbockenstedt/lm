@@ -173,8 +173,14 @@ async def test_a_failing_background_refresh_is_not_resent_on_every_page_poll():
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     assert calls == [1]
-    # Once the floor has passed it is retried.
+    # After the refresh gap alone it is still held back: the last attempt failed.
     nw_routes._NW_BG_LAST_START[key] -= nw_routes._NW_SERVE_MAX_AGE_S
+    nw_routes._nw_spawn_refresh(key, failing_arp, min_gap_s=nw_routes._NW_SERVE_MAX_AGE_S)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert calls == [1]
+    # Once the failure floor has passed too it is retried.
+    nw_routes._NW_BG_LAST_FAIL[key] -= nw_routes._NW_BG_FAIL_FLOOR_S
     nw_routes._nw_spawn_refresh(key, failing_arp, min_gap_s=nw_routes._NW_SERVE_MAX_AGE_S)
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -194,3 +200,58 @@ async def test_a_queue_drain_is_never_held_back_by_the_refresh_floor():
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     assert calls == [1, 1, 1]
+
+
+async def test_an_error_envelope_from_the_spoke_counts_as_a_failed_refresh():
+    # The spoke answers "ERROR" without raising; the cache ignores it, so the
+    # 15 min failure floor (not the 5 min refresh gap) must apply.
+    from nw_cache import NwCacheMixin
+    from routes import nw as nw_routes
+    calls = []
+
+    class _Hub:
+        _nw_failed_envelope = staticmethod(NwCacheMixin._nw_failed_envelope)
+
+        async def request_response(self, spoke_id, cmd, data, timeout=30.0):
+            calls.append(cmd)
+            return {"payload": {"data": {"status": "ERROR", "message": "ssh timeout"}}}
+
+        async def nw_cache_set_device(self, *a):
+            raise AssertionError("an error envelope must not be cached")
+
+    hub = _Hub()
+    key = "dev-294:info"
+    factory = lambda: nw_routes._nw_bg_refresh_device(  # noqa: E731
+        hub, "dev-294", "info", "sp", "NW_GET_DEVICE_INFO", {}, 20.0)
+    for _ in range(2):
+        nw_routes._nw_spawn_refresh(key, factory, min_gap_s=nw_routes._NW_SERVE_MAX_AGE_S)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        nw_routes._NW_BG_LAST_START[key] -= nw_routes._NW_SERVE_MAX_AGE_S
+    assert calls == ["NW_GET_DEVICE_INFO"]
+
+
+async def test_a_fleet_refresh_no_spoke_answers_waits_for_the_failure_floor():
+    from routes import nw as nw_routes
+    calls = []
+
+    class _Hub:
+        active_connections = {"nw-1": object()}
+        approved_modules = {"nw-1": True}
+
+        def get_all_spokes_by_type(self, t):
+            return ["nw-1"]
+
+        async def request_response(self, sid, cmd, data, timeout=30.0):
+            calls.append(cmd)
+            raise TimeoutError("NW_LIST_DEVICES")
+
+    hub = _Hub()
+    for _ in range(2):
+        nw_routes._nw_spawn_refresh("__fleet__", lambda: nw_routes._nw_bg_refresh_fleet(hub),
+                                    min_gap_s=nw_routes._NW_SERVE_MAX_AGE_S)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        nw_routes._NW_BG_LAST_START["__fleet__"] -= nw_routes._NW_SERVE_MAX_AGE_S
+    assert calls == ["NW_LIST_DEVICES"]
+    nw_routes._NW_BG_LAST_FAIL.pop("__fleet__", None)
