@@ -1004,6 +1004,68 @@ async def test_cluster_node_reboots_in_maintenance_mode_one_at_a_time(monkeypatc
         {"rebooted (cluster maintenance mode)"}
 
 
+def _needs_reboot_after_apply(hub):
+    """Make this hub's applies report a pending reboot."""
+    apply_one = hub._osu_apply_one
+
+    async def _apply(n):
+        return {**await apply_one(n), "reboot_required": True}
+    hub._osu_apply_one = _apply
+
+
+@pytest.mark.asyncio
+async def test_standalone_proxmox_host_is_never_rebooted_only_flagged():
+    nodes = [{**_node("agent", "pve1", features=("reboot", "maintenance")), "agent_id": "pve1"}]
+    hub, events = _autoreboot_hub({"pve1": 2})
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    # Packages installed but no reboot pending: nothing to flag.
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], actor="auto-patch",
+                              reboot_after=["agent:pve1"])
+    await _drain()
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["auto_reboot"] == "not needed" and not item.get("reboot_state")
+    hub, events = _autoreboot_hub({"pve1": 2})
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    _needs_reboot_after_apply(hub)
+    # Auto-patch asks for a reboot of every auto-reboot node; a manual deploy asks for none.
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], actor="auto-patch",
+                              reboot_after=["agent:pve1"])
+    await _drain()
+    item = hub._osu_state()["run"]["items"][0]
+    assert events == [("apply", "pve1")]
+    assert item["auto_reboot"].startswith("not rebooted: standalone Proxmox host")
+    assert item["reboot_state"] == "not_started"
+    hub, events = _autoreboot_hub({"pve1": 2})
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    _needs_reboot_after_apply(hub)
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"])
+    await _drain()
+    assert hub._osu_state()["run"]["reboot_after"] == []
+    assert events == [("apply", "pve1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cs_type", ["Client-Sim", "simulation"])
+async def test_client_sim_node_is_never_rebooted_even_in_a_cluster(cs_type):
+    nodes = [{**_node("agent", "cs1", features=("reboot", "maintenance")), "agent_id": "cs1",
+              "pve_cluster": {"name": "c"}, "spoke_module_type": cs_type}]
+    hub, events = _autoreboot_hub({"cs1": 2})
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    _needs_reboot_after_apply(hub)
+    await hub.osu_apply_fleet(node_keys=["agent:cs1"], actor="auto-patch",
+                              reboot_after=["agent:cs1"])
+    await _drain()
+    item = hub._osu_state()["run"]["items"][0]
+    assert events == [("apply", "cs1")]
+    assert item["auto_reboot"].startswith("not rebooted: Client-Sim host")
+    assert item["reboot_state"] == "not_started"
+    hub, events = _autoreboot_hub({"cs1": 2})
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    await hub.osu_apply_fleet(node_keys=["agent:cs1"])
+    await _drain()
+    assert hub._osu_state()["run"]["reboot_after"] == []
+
+
 @pytest.mark.asyncio
 async def test_cluster_node_shows_as_rebooting_only_while_it_reboots(monkeypatch):
     hub, _events = _cluster_hub(monkeypatch, [[]])
