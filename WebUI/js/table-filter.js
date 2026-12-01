@@ -198,9 +198,16 @@ function compareValues(a, b) {
     }
     return (partsA[4] || 0) - (partsB[4] || 0);
   }
-  var numA = parseFloat(a);
-  var numB = parseFloat(b);
-  if (isFinite(numA) && isFinite(numB)) return numA - numB;
+  // Dates (toLocaleString output): compare the parsed time, not the leading number, or two dates in one month tie.
+  var dateRe = /\d{1,4}[\/.-]\d{1,2}[\/.-]\d{1,4}/;
+  if (dateRe.test(a) && dateRe.test(b)) {
+    var tA = Date.parse(a);
+    var tB = Date.parse(b);
+    if (isFinite(tA) && isFinite(tB)) return tA - tB;
+  }
+  // Plain numbers only: parseFloat would read "11/30/2026" as 11.
+  var numRe = /^-?\d+(\.\d+)?$/;
+  if (numRe.test(a) && numRe.test(b)) return parseFloat(a) - parseFloat(b);
   return a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'});
 }
 
