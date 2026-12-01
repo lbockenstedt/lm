@@ -422,3 +422,20 @@ def test_dhcp_installer_demo_subnet_strip_tolerates_empty_or_bad_conf():
     strip_idx = src.index('python3 - "$KEA_DHCP4_CONF" <<')
     line_end = src.index("\n", strip_idx)
     assert src[strip_idx:line_end].rstrip().endswith("|| true")
+
+
+def test_agent_installer_reset_identity_drops_secrets_but_keeps_roles(tmp_path):
+    """--reset-identity must skip the preserve block for secrets and INSTALL_UUID, not for LOADED_ROLES."""
+    import subprocess
+    src = _read(os.path.join(ROOT, "agent", "install_agent.sh"))
+    start = src.index('INSTALL_UUID_LINE=""\nif [[ -f "$ENV_FILE" ]]')
+    block = src[start:src.index("\nfi\n", src.index("Preserving existing install UUID")) + 4]
+    env = tmp_path / ".env"
+    env.write_text("SPOKE_SECRET=old\nHUB_SECRET=oldhub\nINSTALL_UUID=u-1\nLOADED_ROLES=simulation\n")
+    out = {}
+    for flag in ("false", "true"):
+        script = f'ENV_FILE={env}; RESET_IDENTITY={flag}; SPOKE_SECRET=; HUB_SECRET=; STARTUP_ROLES_CSV=\n{block}\n' \
+                 'echo "$SPOKE_SECRET|$HUB_SECRET|$INSTALL_UUID_LINE|$STARTUP_ROLES_CSV"\n'
+        out[flag] = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+    assert out["false"] == "old|oldhub|INSTALL_UUID=u-1|simulation"
+    assert out["true"] == "|||simulation"
