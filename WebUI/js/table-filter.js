@@ -48,8 +48,8 @@ function enhance(table) {
         mismatchCount++;
       }
     }
-    if (rows.length && mismatchCount > rows.length / 2) {
-      return; // Too many mismatched rows (e.g. two-line layout).
+    if (mismatchCount) {
+      return; // Grouped, two-line or colspan rows: sorting or hiding one row would split it from its partner.
     }
   }
 
@@ -186,6 +186,23 @@ function compareRows(a, b, colIdx, dir) {
 }
 
 /**
+ * Parse a toLocaleString() date/time into ms, reading day/month/year in the browser's own order
+ * (Date.parse would take 30/11/2026 as invalid and 02/03/2026 as US). NaN when it is not a date.
+ */
+function parseLocaleDate(text) {
+  var m = text.match(/^(\d{1,4})[\/.-](\d{1,2})[\/.-](\d{1,4})(?:[^\d]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp])?[Mm]?)?$/);
+  if (!m) return NaN;
+  var order = new Intl.DateTimeFormat().formatToParts(new Date(2001, 10, 25))
+    .map(function (p) { return p.type; })
+    .filter(function (t) { return t === 'day' || t === 'month' || t === 'year'; });
+  var f = {};
+  for (var i = 0; i < 3; i++) f[order[i]] = Number(m[i + 1]);
+  var h = Number(m[4] || 0);
+  if (m[7]) h = (h % 12) + (m[7].toLowerCase() === 'p' ? 12 : 0);
+  return new Date(f.year < 100 ? 2000 + f.year : f.year, f.month - 1, f.day, h, Number(m[5] || 0), Number(m[6] || 0)).getTime();
+}
+
+/**
  * Compare two non-empty text values: try IPv4, then numeric, then locale.
  */
 function compareValues(a, b) {
@@ -198,13 +215,10 @@ function compareValues(a, b) {
     }
     return (partsA[4] || 0) - (partsB[4] || 0);
   }
-  // Dates (toLocaleString output): compare the parsed time, not the leading number, or two dates in one month tie.
-  var dateRe = /\d{1,4}[\/.-]\d{1,2}[\/.-]\d{1,4}/;
-  if (dateRe.test(a) && dateRe.test(b)) {
-    var tA = Date.parse(a);
-    var tB = Date.parse(b);
-    if (isFinite(tA) && isFinite(tB)) return tA - tB;
-  }
+  // Dates (toLocaleString output): compare parsed time, not the leading number, or two dates in one month tie.
+  var tA = parseLocaleDate(a);
+  var tB = parseLocaleDate(b);
+  if (isFinite(tA) && isFinite(tB)) return tA - tB;
   // Plain numbers only: parseFloat would read "11/30/2026" as 11.
   var numRe = /^-?\d+(\.\d+)?$/;
   if (numRe.test(a) && numRe.test(b)) return parseFloat(a) - parseFloat(b);

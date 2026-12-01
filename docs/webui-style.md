@@ -66,8 +66,9 @@ browser: a filter input under each column header (case-insensitive substring;
 several filters combine with AND) and clickable headers that sort ascending, then
 descending, with a ▲/▼ indicator. A column with an empty header (the action
 column) gets neither. IPv4 columns sort numerically, other numeric columns by
-value, the rest as natural text. Tables with two-line or colspan rows, and
-hand-written tables that do not use `tableWrap`, are left alone. Filters live in
+value, the rest as natural text. Dates sort by time in the browser's own day/month order. A table with any grouped,
+two-line or colspan row, and hand-written tables that do not use `tableWrap`, are
+left alone. The VM table's Select all and bulk actions skip rows a filter hides. Filters live in
 the page, so a re-render of the table clears them.
 
 ## Accessibility (WCAG 2.1 AA)

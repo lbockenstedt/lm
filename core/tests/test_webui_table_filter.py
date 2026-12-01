@@ -11,3 +11,10 @@ def test_table_wrap_marks_tables_and_script_is_loaded():
     assert "js/table-filter.js" in (_WEBUI / "index.html").read_text()
     script = (_WEBUI / "js" / "table-filter.js").read_text()
     assert "table[data-lm-sortfilter]" in script and "innerHTML" not in script
+
+
+def test_vm_bulk_actions_skip_rows_the_filter_hides():
+    """Select all and the bulk action ignore checkboxes in hidden rows, so Delete never reaches unseen VMs."""
+    src = (_WEBUI / "js" / "pxmx-console.js").read_text()
+    assert "if (!_pxmxRowHidden(cb)) cb.checked = checked" in src
+    assert ".pxmx-vm-sel:checked')).filter(cb => !_pxmxRowHidden(cb))" in src

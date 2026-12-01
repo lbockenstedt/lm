@@ -298,12 +298,19 @@ function pxmxBulkBar() {
     </div>`;
 }
 
+// True when the table filter (js/table-filter.js) has hidden the row holding this checkbox.
+function _pxmxRowHidden(cb) {
+    const tr = cb.closest('tr');
+    return !!tr && tr.style.display === 'none';
+}
+
 window.pxmxBulkSelectAll = function (checked) {
-    document.querySelectorAll('.pxmx-vm-sel').forEach(cb => { cb.checked = checked; });
+    // Skip rows the table filter hides, so Select all never reaches VMs outside the current view.
+    document.querySelectorAll('.pxmx-vm-sel').forEach(cb => { if (!_pxmxRowHidden(cb)) cb.checked = checked; });
 };
 
 window.pxmxBulkAction = async function (action) {
-    const sel = Array.from(document.querySelectorAll('.pxmx-vm-sel:checked')).map(cb => cb.value);
+    const sel = Array.from(document.querySelectorAll('.pxmx-vm-sel:checked')).filter(cb => !_pxmxRowHidden(cb)).map(cb => cb.value);
     if (!sel.length) { showToast('No VMs selected', 'info'); return; }
     if (['destroy', 'delete'].includes(action)) {
         if (!window.confirm(`DELETE ${sel.length} selected VM(s)?\n\nThis DESTROYS each VM and its disks (--purge) — IRREVERSIBLE. (VMs protected in Setup → Hypervisors are skipped.)`)) return;
