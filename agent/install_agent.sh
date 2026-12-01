@@ -26,6 +26,12 @@
 #                  so this box can be cloned. --id is NOT pinned, so each cloned
 #                  disk derives its spoke id from its OWN hostname at runtime and
 #                  inherits this template's PSK (carryover).
+#   --reset-identity  Re-install without carrying over this box's SPOKE_SECRET,
+#                  HUB_SECRET and INSTALL_UUID (LOADED_ROLES is kept); pass
+#                  --secret/--hub-secret for new values. The hub keys approval by
+#                  --id, so the SAME --id is recorded as a "reimaged" spoke and
+#                  stays approved; use a NEW --id (or remove the spoke in the hub
+#                  first) to onboard as a new, pending spoke.
 #   --tls-verify   Verify the hub TLS cert (default: encrypt without auth).
 #                  Requires --tls-ca-cert <path> (or a co-located /opt/lm/certs/hub.crt).
 #   --onboarding-psk <psk>    Self-service tenant onboarding: presented in the
@@ -75,6 +81,7 @@ LLM_BUNDLE=""
 LLM_BUNDLE_SHA256=""
 LLM_CANDIDATE_BUNDLE=""
 LLM_CANDIDATE_BUNDLE_SHA256=""
+RESET_IDENTITY=false
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -87,6 +94,7 @@ while [[ "$#" -gt 0 ]]; do
         --spoke-ip)   SPOKE_IP="$2";     shift ;;
         --spoke-url)  SPOKE_URL="$2";    shift ;;
         --clone)      CLONE_ONLY=true ;;
+        --reset-identity) RESET_IDENTITY=true ;;
         --loopback)   AGENT_COLOCATED=true ;;
         --tls-verify) TLS_VERIFY=true ;;
         --tls-ca-cert) TLS_CA_CERT="$2"; shift ;;
@@ -458,11 +466,14 @@ done
 # on every boot; preserving it keeps runtime-loaded roles across a reinstall).
 INSTALL_UUID_LINE=""
 if [[ -f "$ENV_FILE" ]]; then
-    if grep -q "^SPOKE_SECRET=" "$ENV_FILE"; then
+    if [[ "$RESET_IDENTITY" == true ]]; then
+        echo "Resetting identity (--reset-identity): secrets and install UUID are not preserved. Use a new --id to register as a new spoke."
+    fi
+    if [[ "$RESET_IDENTITY" != true ]] && grep -q "^SPOKE_SECRET=" "$ENV_FILE"; then
         EXISTING=$(grep "^SPOKE_SECRET=" "$ENV_FILE" | cut -d= -f2-)
         [[ -n "$EXISTING" ]] && SPOKE_SECRET="$EXISTING" && echo "Preserving existing spoke secret."
     fi
-    if grep -q "^HUB_SECRET=" "$ENV_FILE"; then
+    if [[ "$RESET_IDENTITY" != true ]] && grep -q "^HUB_SECRET=" "$ENV_FILE"; then
         EXISTING=$(grep "^HUB_SECRET=" "$ENV_FILE" | cut -d= -f2-)
         [[ -n "$EXISTING" ]] && HUB_SECRET="$EXISTING" && echo "Preserving existing hub secret."
     fi
@@ -475,7 +486,7 @@ if [[ -f "$ENV_FILE" ]]; then
     # line and the agent mints a fresh UUID on next start → hub records a
     # `reimaged` (fingerprint-changed) event for a box that was only updated.
     # _ensure_install_uuid mints on first start only when this line is absent.
-    if grep -q "^INSTALL_UUID=" "$ENV_FILE"; then
+    if [[ "$RESET_IDENTITY" != true ]] && grep -q "^INSTALL_UUID=" "$ENV_FILE"; then
         EXISTING_UUID=$(grep "^INSTALL_UUID=" "$ENV_FILE" | cut -d= -f2-)
         [[ -n "$EXISTING_UUID" ]] && INSTALL_UUID_LINE="INSTALL_UUID=$EXISTING_UUID" \
             && echo "Preserving existing install UUID (hub fingerprint)."
