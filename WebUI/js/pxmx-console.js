@@ -16,7 +16,8 @@ function pxmxNodeKey(cluster, node) {
 // Used by the PXMX, NetBox, DNS, DHCP, LE and CPPM views (was six byte-identical
 // local th/tw copies).
 function tableWrap(html) {
-    return `<div class="overflow-x-auto"><table class="w-full text-sm">${html}</table></div>`;
+    // data-lm-sortfilter: js/table-filter.js adds per-column filters and sortable headers.
+    return `<div class="overflow-x-auto"><table class="w-full text-sm" data-lm-sortfilter>${html}</table></div>`;
 }
 
 function tableHead(cols) {

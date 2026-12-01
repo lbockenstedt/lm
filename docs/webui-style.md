@@ -58,6 +58,18 @@ HPE buttons are **pills** (`rounded-full`).
 - Save / action buttons are right-pinned in a `flex justify-end` row, except an
   inline field+Save row, a `w-full` action, or a Save with adjacent helper text.
 
+## Table filter and sort
+
+Every table built with the shared `tableWrap()` helper (`WebUI/js/pxmx-console.js`)
+carries `data-lm-sortfilter`, and `WebUI/js/table-filter.js` enhances it in the
+browser: a filter input under each column header (case-insensitive substring;
+several filters combine with AND) and clickable headers that sort ascending, then
+descending, with a ▲/▼ indicator. A column with an empty header (the action
+column) gets neither. IPv4 columns sort numerically, other numeric columns by
+value, the rest as natural text. Tables with two-line or colspan rows, and
+hand-written tables that do not use `tableWrap`, are left alone. Filters live in
+the page, so a re-render of the table clears them.
+
 ## Accessibility (WCAG 2.1 AA)
 
 `WebUI/js/a11y.js` patches the live DOM, so existing markup works with the
