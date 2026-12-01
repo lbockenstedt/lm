@@ -190,7 +190,7 @@ function compareRows(a, b, colIdx, dir) {
  * (Date.parse would take 30/11/2026 as invalid and 02/03/2026 as US). NaN when it is not a date.
  */
 function parseLocaleDate(text) {
-  var m = text.match(/^(\d{1,4})[\/.-](\d{1,2})[\/.-](\d{1,4})(?:[^\d]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp])?[Mm]?)?$/);
+  var m = text.match(/^(\d{1,4})[\/.-](\d{1,2})[\/.-](\d{1,4})(?:[^\d]+(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*([AaPp])?[Mm]?)?$/);
   if (!m) return NaN;
   var order = new Intl.DateTimeFormat().formatToParts(new Date(2001, 10, 25))
     .map(function (p) { return p.type; })
