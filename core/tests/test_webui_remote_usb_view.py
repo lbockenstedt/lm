@@ -33,3 +33,13 @@ def test_remote_usb_structured_rollback_errors_show_the_outcome():
     assert "function csRemoteUsbErrorMessage(detail, fallback)" in _LM_VIEW
     assert "detail.compensation || {}" in _LM_VIEW
     assert "csRemoteUsbErrorMessage(data && data.detail, fallback)" in _LM_VIEW
+
+
+def test_remote_usb_docs_cover_setup_and_network_safety():
+    """Keep operator docs explicit about first setup and USB/IP exposure."""
+    cs_docs = (_LM_ROOT / "docs" / "cs.md").read_text()
+    pxmx_docs = (_LM_ROOT / "docs" / "pxmx.md").read_text()
+    assert "Remote USB" in cs_docs
+    assert "USB/IP is unauthenticated and unencrypted" in cs_docs
+    assert "never expose TCP 3240 publicly" in cs_docs
+    assert "installs `usbip` and `nftables`" in pxmx_docs
