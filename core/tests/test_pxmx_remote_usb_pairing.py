@@ -365,6 +365,33 @@ def test_allowlist_refresh_removes_revoked_devices_once(monkeypatch):
     assert len(hub.pushes) == pushes
 
 
+def test_allowlist_refresh_retries_failed_revocation(monkeypatch):
+    """A failed certification push stays pending and retries on the next refresh."""
+    import asyncio
+
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    hub.simulations_store.devices = []
+    hub.fail_next_spoke = "pxmx-spoke"
+
+    result = asyncio.run(pxmx.refresh_remote_usb_allowlist(hub, "acme"))
+
+    assert [item["status"] for item in result] == ["failed", "acknowledged"]
+    exporter = hub.state.system_state["agent_config"]["exporter"]
+    assert exporter["remote_usb"]["exporter"]["vidpids"] == ["1234:abcd"]
+    assert exporter["remote_usb_revision"] == 2
+
+    hub.pushes.clear()
+    retry = asyncio.run(pxmx.refresh_remote_usb_allowlist(hub, "acme"))
+
+    assert [item["status"] for item in retry] == ["acknowledged"]
+    assert [item[0] for item in hub.pushes] == ["pxmx-spoke"]
+    assert hub.pushes[0][2]["config"]["remote_usb_revision"] == 3
+    assert hub.state.system_state["agent_config"]["exporter"][
+        "remote_usb"]["exporter"]["vidpids"] == []
+
+
 def test_pair_rejects_non_rfc1918_address_before_any_spoke_lookup(monkeypatch):
     """Public USB/IP endpoints cannot bypass the RFC1918 boundary."""
     hub = _Hub()

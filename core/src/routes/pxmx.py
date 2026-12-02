@@ -531,6 +531,11 @@ async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> 
                 result = await push_remote_usb_agent_config(
                     hub, updated.get("agent_id") or agent_pk,
                     updated_entry, spoke_id)
+                if result.get("status") == "failed":
+                    # Keep the old policy so a failed revocation remains retryable.
+                    # Preserve the bumped revision in case the spoke applied it.
+                    updated_entry["remote_usb"] = copy.deepcopy(remote)
+                    hub.state._mark_dirty()
             deliveries.append({
                 "agent_id": updated.get("agent_id") or agent_pk,
                 **result,
