@@ -1,0 +1,22 @@
+"""Source checks for the Remote USB child view and its navigation wiring."""
+
+from pathlib import Path
+
+
+_LM_ROOT = Path(__file__).resolve().parents[2]
+_LM_VIEW = (_LM_ROOT / "WebUI" / "sim-views.js").read_text()
+_MAIN = (_LM_ROOT / "WebUI" / "main.js").read_text()
+
+
+def test_remote_usb_child_view_is_reachable_and_guarded_in_both_copies():
+    """Keep the renamed VM Server view wired and tenant-stale guarded."""
+    assert "'Remote USB'" in _MAIN
+    assert "['VM Server::Remote USB']" in _LM_VIEW
+    assert "csRemoteUsbIsCurrent" in _LM_VIEW
+    assert "currentSubChild === 'Remote USB'" in _LM_VIEW
+
+
+def test_remote_usb_api_rejects_malformed_success_responses():
+    """Surface invalid JSON to the view's normal error feedback."""
+    expected = "throw new Error('Remote USB response was not valid JSON')"
+    assert expected in _LM_VIEW

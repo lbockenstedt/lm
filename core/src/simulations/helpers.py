@@ -120,6 +120,29 @@ def _normalize_usb_vidpids(raw: Any) -> list:
     return out
 
 
+async def effective_usb_vidpids(store: Any, tenant_id: str) -> list:
+    """Return the deduplicated global-plus-tenant certified USB list."""
+    out: list = []
+    seen: set = set()
+    for device in await store.get_global_usb_vidpids():
+        vidpid = str(device.get("vidpid", "")).strip().lower()
+        if vidpid and vidpid not in seen:
+            seen.add(vidpid)
+            out.append({
+                "vidpid": vidpid,
+                "type": str(device.get("type") or "wireless"),
+                "label": str(device.get("label") or vidpid),
+            })
+    if tenant_id:
+        config = await store.get_hub_config(tenant_id)
+        raw = (config.get("hub_config") or {}).get("usb_vidpids")
+        for device in _normalize_usb_vidpids(raw):
+            if device["vidpid"] not in seen:
+                seen.add(device["vidpid"])
+                out.append(device)
+    return out
+
+
 def _normalize_usb_ignored(raw: Any) -> list:
     """Normalize a stored ``usb_ignored_vidpids`` value into a sorted list of
     bare lowercased vidpid strings (the cs-spoke re-filter shape). Accepts the

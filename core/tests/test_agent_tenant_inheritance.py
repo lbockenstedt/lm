@@ -11,6 +11,8 @@ tenant (so an unassigned spoke doesn't clobber an agent's existing tenant).
 import os
 import sys
 
+import pytest
+
 _LM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if _LM_ROOT not in sys.path:
     sys.path.insert(0, _LM_ROOT)
@@ -187,3 +189,44 @@ def test_pinned_tenant_no_save_storm(tmp_path):
 
     assert saves == []
     assert state.system_state["agent_config"]["ag-pin"]["client_simulation"]["tenant_id"] == "lrb"
+
+
+def test_parent_spoke_tenant_move_requires_remote_usb_unpair(tmp_path):
+    """Keep saved private peer allowlists from crossing a tenant transfer."""
+    state = _fresh_state(tmp_path)
+    state.set_spoke_tenant("pxmx-spoke", "tenantA")
+    state.system_state["agent_config"]["exporter"] = {
+        "remote_usb": {
+            "owner_tenant_id": "tenantA",
+            "owner_spoke_id": "pxmx-spoke",
+            "exporter": {
+                "enabled": True,
+                "allowed_clients": ["172.16.4.20"],
+                "paired_importers": [{"agent_id": "importer", "address": "172.16.4.20"}],
+            },
+        },
+    }
+    hub = _Hub(state)
+
+    with pytest.raises(ValueError, match="Unpair Remote USB"):
+        main.LabManagerHub.bind_spoke_tenant(hub, "pxmx-spoke", "tenantB")
+
+    assert state.get_spoke_tenant("pxmx-spoke") == "tenantA"
+
+
+def test_same_parent_tenant_rebind_is_allowed_with_remote_usb(tmp_path):
+    """A reconnect re-affirming the same tenant must not be blocked."""
+    state = _fresh_state(tmp_path)
+    state.set_spoke_tenant("pxmx-spoke", "tenantA")
+    state.system_state["agent_config"]["exporter"] = {
+        "remote_usb": {
+            "owner_tenant_id": "tenantA",
+            "owner_spoke_id": "pxmx-spoke",
+            "exporter": {"enabled": True},
+        },
+    }
+    hub = _Hub(state)
+
+    main.LabManagerHub.bind_spoke_tenant(hub, "pxmx-spoke", "TENANTA")
+
+    assert state.get_spoke_tenant("pxmx-spoke") == "TENANTA"

@@ -1,0 +1,255 @@
+"""Remote USB API tests for tenant ownership, exact-spoke delivery and state."""
+
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import access
+from routes import pxmx
+
+
+class _State:
+    """Provide the tenant and agent state used by the pairing routes."""
+
+    def __init__(self):
+        self.system_state = {
+            "agent_config": {
+                "exporter": {
+                    "client_simulation": {
+                        "tenant_id": "acme", "tenant_pinned": True,
+                    },
+                },
+                "importer": {
+                    "client_simulation": {
+                        "enabled": True, "tenant_id": "acme", "tenant_pinned": True,
+                    },
+                },
+            },
+            "module_metadata": {
+                "pxmx-spoke": {"tenant_id": "acme", "module_type": "hypervisor"},
+                "cs-spoke": {"tenant_id": "acme", "module_type": "simulation"},
+            },
+        }
+        self.tenant_state = {"tenants": {"acme": {"name": "Acme"}}}
+
+    def tenant_key(self, tenant_id):
+        """Resolve only a stored tenant or the built-in Admin tenant."""
+        tenant_id = str(tenant_id or "").strip()
+        return tenant_id if tenant_id in {"acme", "default", "shared"} else None
+
+    def get_spoke_tenant(self, spoke_id):
+        """Return the saved tenant binding for one parent spoke."""
+        return (self.system_state["module_metadata"].get(spoke_id) or {}).get("tenant_id")
+
+    def _mark_dirty(self):
+        """Accept state persistence notifications."""
+
+
+class _SimulationsStore:
+    """Return one platform-certified USB device."""
+
+    def __init__(self):
+        """Seed one approved device for the pairing fixtures."""
+        self.devices = [{"vidpid": "1234:abcd", "type": "storage", "label": "USB storage"}]
+
+    async def get_global_usb_vidpids(self):
+        """Return the global certificate list."""
+        return list(self.devices)
+
+    async def get_hub_config(self, tenant_id):
+        """Return no tenant-specific overrides."""
+        assert tenant_id == "acme"
+        return {"hub_config": {"usb_vidpids": []}}
+
+
+class _Hub:
+    """Fake connected parent spokes and record exact config destinations."""
+
+    def __init__(self):
+        self.state = _State()
+        self.simulations_store = _SimulationsStore()
+        self.approved_modules = {"pxmx-spoke": True, "cs-spoke": True}
+        self.spoke_module_types = {
+            "pxmx-spoke": "hypervisor", "cs-spoke": "simulation",
+        }
+        self.agent_info = {}
+        self.pushes = []
+        self.fail_push = False
+
+    def _agent_primary_key(self, agent_id):
+        """Use agent IDs directly as primary keys."""
+        return agent_id
+
+    def _primary_key(self, spoke_id):
+        """Use spoke IDs directly as primary keys."""
+        return spoke_id
+
+    def get_all_spokes_by_type(self, module_type):
+        """Return the connected spokes by advertised module type."""
+        return {
+            "hypervisor": ["pxmx-spoke"],
+            "simulation": ["cs-spoke"],
+        }.get(module_type, [])
+
+    async def request_response(self, spoke_id, command, payload, timeout=15.0):
+        """Return the one live agent hosted by each connected spoke."""
+        if command != "GET_AGENTS":
+            raise AssertionError(f"Unexpected command: {command}")
+        agent_id = "exporter" if spoke_id == "pxmx-spoke" else "importer"
+        return {"payload": {"data": {"agents": [{"agent_id": agent_id}]}}}
+
+    async def push_or_queue_to_spoke(self, spoke_id, command, payload):
+        """Record a config push and optionally report it as queued."""
+        self.pushes.append((spoke_id, command, payload))
+        if self.fail_push:
+            return {"queued": True, "result": None}
+        return {
+            "queued": False,
+            "result": {"payload": {"data": {"status": "SUCCESS"}}},
+        }
+
+    def get_spoke_for_agent(self, agent_id, fallback_hypervisor=False):
+        """Return the agent's known parent spoke for legacy config routes."""
+        return "pxmx-spoke" if agent_id == "exporter" else "cs-spoke"
+
+    def get_hypervisor_spoke(self):
+        """Return the hypervisor parent for legacy config routes."""
+        return "pxmx-spoke"
+
+
+def _client(monkeypatch, hub, admin=True):
+    """Register PXMX routes with a fixed session and explicit admin policy."""
+    monkeypatch.setattr(access, "_SHARED_TENANT_ID", "shared", raising=False)
+    app = FastAPI()
+    app.state.hub = hub
+    async def _filter_tenant(request, data, module, ip_fields, explicit=None, **kwargs):
+        """Leave fixture payloads unchanged."""
+        return data
+    ctx = SimpleNamespace(
+        _session_user=lambda request: {"user": {"role": "admin"}},
+        _is_admin=lambda session: admin,
+        _resolve_tenant=lambda request, explicit=None: explicit,
+        _filter_tenant=_filter_tenant,
+        _trigger_vm_sync_after_pxmx_edit=lambda *args: None,
+    )
+    pxmx.register(app, hub, ctx)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _pair_body(**overrides):
+    """Build a valid pair request with manually verified private addresses."""
+    body = {
+        "tenant_id": "acme",
+        "exporter_agent_id": "exporter",
+        "importer_agent_id": "importer",
+        "exporter_address": "172.16.4.10",
+        "importer_address": "172.16.4.20",
+    }
+    return {**body, **overrides}
+
+
+def test_pair_uses_certified_usb_and_exact_owning_spokes(monkeypatch):
+    """A valid pair persists policy and pushes only to the verified parents."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    response = client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "acknowledged"
+    config = hub.state.system_state["agent_config"]
+    exporter = config["exporter"]["remote_usb"]["exporter"]
+    importer = config["importer"]["remote_usb"]["importer"]
+    assert exporter["allowed_clients"] == ["172.16.4.20"]
+    assert exporter["vidpids"] == ["1234:abcd"]
+    assert importer["sources"] == [{
+        "agent_id": "exporter",
+        "address": "172.16.4.10",
+        "vidpids": ["1234:abcd"],
+    }]
+    assert [item[0] for item in hub.pushes] == ["pxmx-spoke", "cs-spoke"]
+    assert all(item[1] == "SET_AGENT_CONFIG" for item in hub.pushes)
+
+
+def test_unpair_disables_both_roles_on_the_saved_spokes(monkeypatch):
+    """Unpair clears the exporter client and importer source via saved parents."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    response = client.post(
+        "/api/pxmx/remote-usb/unpair",
+        json={
+            "tenant_id": "acme",
+            "exporter_agent_id": "exporter",
+            "importer_agent_id": "importer",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "acknowledged"
+    configs = hub.state.system_state["agent_config"]
+    assert configs["exporter"]["remote_usb"]["exporter"]["enabled"] is False
+    assert configs["exporter"]["remote_usb"]["exporter"]["allowed_clients"] == []
+    assert configs["importer"]["remote_usb"]["importer"]["sources"] == []
+    assert [item[0] for item in hub.pushes[-2:]] == ["pxmx-spoke", "cs-spoke"]
+
+
+def test_allowlist_refresh_removes_revoked_devices_once(monkeypatch):
+    """Certification changes push removals to both exact parents, idempotently."""
+    import asyncio
+
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    hub.simulations_store.devices = []
+    result = asyncio.run(pxmx.refresh_remote_usb_allowlist(hub, "acme"))
+
+    assert [item["status"] for item in result] == ["acknowledged", "acknowledged"]
+    config = hub.state.system_state["agent_config"]
+    assert config["exporter"]["remote_usb"]["exporter"]["vidpids"] == []
+    assert config["importer"]["remote_usb"]["importer"]["sources"][0]["vidpids"] == []
+    pushes = len(hub.pushes)
+    assert asyncio.run(pxmx.refresh_remote_usb_allowlist(hub, "acme")) == []
+    assert len(hub.pushes) == pushes
+
+
+def test_pair_rejects_non_rfc1918_address_before_any_spoke_lookup(monkeypatch):
+    """Public USB/IP endpoints cannot bypass the RFC1918 boundary."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    response = client.post(
+        "/api/pxmx/remote-usb/pair",
+        json=_pair_body(exporter_address="8.8.8.8"),
+    )
+
+    assert response.status_code == 400
+    assert hub.pushes == []
+
+
+def test_pair_refuses_unpinned_agent_on_shared_parent(monkeypatch):
+    """A shared spoke cannot supply tenant ownership by inference."""
+    hub = _Hub()
+    hub.state.system_state["module_metadata"]["pxmx-spoke"]["tenant_id"] = "shared"
+    hub.state.system_state["agent_config"]["exporter"]["client_simulation"] = {
+        "tenant_id": None, "tenant_pinned": False,
+    }
+    client = _client(monkeypatch, hub)
+    response = client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+
+    assert response.status_code == 409
+    assert hub.pushes == []
+
+
+def test_queued_pair_delivery_is_not_reported_as_acknowledged(monkeypatch):
+    """Mailbox queuing is persisted but distinct from a spoke acknowledgement."""
+    hub = _Hub()
+    hub.fail_push = True
+    client = _client(monkeypatch, hub)
+    response = client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "saved_pending_delivery"
+    assert all(
+        item["status"] == "queued"
+        for item in response.json()["delivery"].values()
+    )

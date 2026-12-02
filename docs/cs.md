@@ -19,6 +19,12 @@ In the WebUI it is the left-nav **Simulations** page. From there you watch clien
 
 The cs spoke itself owns the simulation "profile" logic, the per-client override/demo controls, the isolated sim-client DHCP network, and the client-facing API the sim VMs phone home to. It does **not** create Proxmox VMs itself — that brain lives in the pxmx agent (see below).
 
+## Remote USB
+
+Administrators can pair a USB exporter with a Client-Sim-enabled Proxmox host in **Simulations → VM Server → Remote USB**. The exporter exposes only USB VID:PIDs certified for the selected tenant; the importer attaches those devices through Linux USB/IP. Enter each host's reachable private IPv4 address. Pairing is tenant-scoped and the importer must have Client Simulation enabled.
+
+USB/IP is unauthenticated and unencrypted. Keep it on a trusted private network or VPN, never expose TCP 3240 publicly, and allow that port only between the paired hosts in any Proxmox or network firewall. Existing Proxmox agents receive the feature through their self-update cycle (first check after 2 minutes, then every 10 minutes); the agent installs the `usbip` and `nftables` packages when Remote USB is enabled. The UI shows pending/waiting status until the updated agent reports runtime telemetry. Unpair first before changing a paired agent's tenant or its parent spoke's tenant.
+
 **Check-type icons.** Dashboard and Checks rows are tagged by type — 🔔 for an alert check, ℹ️ for an insight (earlier rendered as `(A)` / `(I)`) — keyed off the tenant's `monitored_checks` (`csCheckTypeTag` in `WebUI/sim-views.js`), so you can tell at a glance whether a row is an alert you're meant to keep firing or a softer insight.
 
 ## Entrypoints
