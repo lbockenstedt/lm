@@ -6147,7 +6147,6 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 allowed to fall through — do not change this.
         """
         # Unpack the relay envelope.
-        import access as _access
         relay_data = payload.get("data", {})
         agent_id = relay_data.get("agent_id")
         original_msg = relay_data.get("original_payload", {})
@@ -6158,9 +6157,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         _agent_uuid = (relay_data.get("install_uuid") or "").strip()
         if agent_id and _agent_uuid and self._agent_id_collides(agent_id, _agent_uuid, spoke_id):
             _stid = self.state.get_spoke_tenant(self._primary_key(spoke_id))
-            # A shared spoke hosts agents pinned to other tenants, so its tenant
-            # says nothing about this agent: stay blocked rather than guess.
-            if _stid and not _access.tenant_is_shared(_stid):
+            # A shared spoke's agents take the SHARED prefix.
+            if _stid:
                 self._maybe_rename_agent(agent_id, _agent_uuid, spoke_id, _stid)
             return True
         self._note_agent_uuid_seen(_agent_uuid)

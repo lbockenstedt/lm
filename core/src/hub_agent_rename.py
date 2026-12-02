@@ -17,6 +17,8 @@ import re
 import time
 from typing import Optional
 
+import access as _access
+
 # Use the hub's main logger so rename events appear with other hub output.
 logger = logging.getLogger("Hub")
 
@@ -112,7 +114,9 @@ class HubAgentRenameMixin:
                 or now - st["last"].get(install_uuid, 0.0) < RENAME_RETRY_S:
             return
         tenant = self.state.get_tenant(tenant_id)
-        prefix = tenant_id_prefix((tenant or {}).get("name") or "")
+        # The shared tenant always prefixes as SHARED, whatever its display name.
+        prefix = ("SHARED" if _access.tenant_is_shared(tenant_id)
+                  else tenant_id_prefix((tenant or {}).get("name") or ""))
         bases = self.state.system_state.get("agent_base_ids") or {}
         base = bases.get(install_uuid) or agent_id
         # Already prefixed (renamed before the hub remembered a base): leave it.
@@ -136,7 +140,6 @@ class HubAgentRenameMixin:
     def _rename_agent_for_tenant(self, agent_id: str, install_uuid: str,
                                  spoke_id: str, agent_pk: str) -> None:
         """Rename the agent when its own config puts it in a non-shared tenant."""
-        import access as _access
         # The agent reconnected under the id the hub gave it: free its old names
         # so another machine can use the plain id.
         renamed = self._agent_rename_state()["renamed"]
@@ -149,7 +152,7 @@ class HubAgentRenameMixin:
         cs = ((self.state.system_state.get("agent_config") or {})
               .get(agent_pk, {}).get("client_simulation") or {})
         tid = cs.get("tenant_id")
-        if tid and not _access.tenant_is_shared(tid):
+        if tid:
             self._maybe_rename_agent(agent_id, install_uuid, spoke_id, tid)
 
     async def _rename_agent_task(self, agent_id: str, install_uuid: str,
