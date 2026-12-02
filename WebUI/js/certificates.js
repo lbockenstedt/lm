@@ -2256,7 +2256,7 @@ function _spokeRegistryDiagHtml(d) {
         if (r.stuck_never_keyed) badges.push('<span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-bold" title="Approved but never seen and never keyed. Approval only keys a spoke while it is connected, so clicking Approve here never makes it report in. Delete it everywhere, then approve it WHILE it is connected.">stuck — re-approve while connected</span>');
         if (!r.approved && !r.is_relayed_agent) badges.push('<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-600">unapproved</span>');
         if (r.admin_only) badges.push('<span class="px-1.5 py-0.5 rounded bg-purple-100 text-purple-700" title="No tenant_id — hidden from a non-admin Spokes list, but still claimable as a tenant broker">hidden</span>');
-        if (r.legacy_twin_of) badges.push('<span class="px-1.5 py-0.5 rounded bg-orange-100 text-orange-700" title="Same box, registered under the pre-2026-07-20 &quot;-spoke&quot; id. Safe to delete once the twin is connected.">twin of ' + escapeHtml(nameOf(r.legacy_twin_of)) + '</span>');
+        if (r.legacy_twin_of) badges.push('<span class="px-1.5 py-0.5 rounded bg-orange-100 text-orange-700" title="Same box, registered under the pre-2026-07-20 &quot;-spoke&quot; id. Safe to delete once the twin is connected.">twin of ' + escapeHtml(String(nameOf(r.legacy_twin_of)).toUpperCase()) + '</span>');
         const del = (r.connected || r.is_relayed_agent)
             ? `<span class="text-slate-500" title="${r.is_relayed_agent ? 'Relayed agent reporting through its parent spoke — not a leftover' : 'Connected — this is a live spoke, not a leftover'}">live</span>`
             : `<button onclick="deleteSpokeRegistration('${escJsAttr(r.spoke_id)}')" class="px-2 py-0.5 rounded-full border border-red-300 text-red-600 hover:bg-red-50" title="Delete this spoke registration">Delete</button>`;
@@ -2265,7 +2265,7 @@ function _spokeRegistryDiagHtml(d) {
             `value="${escapeHtml(r.spoke_id)}" onchange="srdSyncCount()" title="Select this spoke registration for deletion">`;
         html += `<tr class="border-b border-slate-100 ${r.connected ? '' : 'bg-slate-50/60'}">
             <td class="py-1.5 pr-2">${sel}</td>
-            <td class="py-1.5 pr-2 font-medium text-slate-700">${escapeHtml(nameOf(r.spoke_id))}</td>
+            <td class="py-1.5 pr-2 font-medium text-slate-700">${escapeHtml(String(nameOf(r.spoke_id)).toUpperCase())}</td>
             <td class="py-1.5 pr-2 text-slate-500">${escapeHtml(r.module_type || '—')}</td>
             <td class="py-1.5 pr-2 text-slate-500">${escapeHtml(r.tenant_id || 'unassigned')}</td>
             <td class="py-1.5 pr-2"><div class="flex flex-wrap gap-1">${badges.join('')}</div></td>
