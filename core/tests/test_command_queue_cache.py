@@ -55,3 +55,11 @@ def test_hub_without_simulations_cache_attr_returns_none():
     # A hub that never registered simulations routes (no attr) — degrade to None.
     hub = object()
     assert _cached_command_queue(hub, "cs-spoke-1") is None
+
+def test_merge_command_queues_dedups_by_id_across_spokes():
+    from simulations.helpers import _merge_command_queues
+    a = [{"id": "1", "action": "x"}, {"id": "2", "action": "y"}]
+    b = [{"id": "2", "action": "dup"}, {"id": "3", "action": "z"}]
+    merged = _merge_command_queues([a, None, b])
+    assert [c["id"] for c in merged] == ["1", "2", "3"]
+    assert merged[1]["action"] == "y"

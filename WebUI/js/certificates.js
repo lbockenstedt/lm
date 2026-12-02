@@ -2204,16 +2204,15 @@ function _spokeRegistryDiagHtml(d) {
     let html = '';
     const bk = Object.keys(brokers).sort();
     if (bk.length) {
-        html += `<div class="mb-4"><p class="text-xs text-slate-500 font-bold mb-2">Client-Sim broker election</p>
+        html += `<div class="mb-4"><p class="text-xs text-slate-500 font-bold mb-2" title="Each Client-Sim spoke serves its own agents and holds their commands; the queue owner is the spoke used for tenant-wide config and reads.">Client-Sim queue owner per tenant</p>
             <div class="space-y-1">` + bk.map(t => {
             const b = brokers[t] || {};
-            const warn = b.multiple;
-            return `<div class="flex items-start justify-between gap-3 text-xs p-2 rounded ${warn ? 'bg-amber-50 border border-amber-200' : 'bg-slate-50'}">
+            return `<div class="flex items-start justify-between gap-3 text-xs p-2 rounded bg-slate-50">
                 <div><span class="font-bold text-slate-600">${escapeHtml(t)}</span>
                     <span class="text-slate-500"> → </span>
                     <span class="font-medium text-slate-700">${escapeHtml(b.elected ? nameOf(b.elected) : 'none')}</span></div>
-                <div class="text-right whitespace-nowrap ${warn ? 'text-amber-700' : 'text-slate-500'}">
-                    ${(b.candidates || []).length} connected candidate(s)${warn ? ' — pinned to the incumbent' : ''}</div>
+                <div class="text-right whitespace-nowrap text-slate-500">
+                    ${(b.candidates || []).length} connected Client-Sim spoke(s)</div>
             </div>`;
         }).join('') + `</div></div>`;
     }
