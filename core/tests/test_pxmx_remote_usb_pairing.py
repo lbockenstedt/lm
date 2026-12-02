@@ -1,5 +1,6 @@
 """Remote USB API tests for tenant ownership, exact-spoke delivery and state."""
 
+import copy
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -77,6 +78,7 @@ class _Hub:
         self.agent_info = {}
         self.pushes = []
         self.fail_push = False
+        self.fail_next_spoke = None
 
     def _agent_primary_key(self, agent_id):
         """Use agent IDs directly as primary keys."""
@@ -103,6 +105,12 @@ class _Hub:
     async def push_or_queue_to_spoke(self, spoke_id, command, payload):
         """Record a config push and optionally report it as queued."""
         self.pushes.append((spoke_id, command, payload))
+        if self.fail_next_spoke == spoke_id:
+            self.fail_next_spoke = None
+            return {
+                "queued": False,
+                "result": {"payload": {"data": {"status": "ERROR", "message": "rejected"}}},
+            }
         if self.fail_push:
             return {"queued": True, "result": None}
         return {
@@ -119,7 +127,7 @@ class _Hub:
         return "pxmx-spoke"
 
 
-def _client(monkeypatch, hub, admin=True):
+def _client(monkeypatch, hub, admin=True, session=None):
     """Register PXMX routes with a fixed session and explicit admin policy."""
     monkeypatch.setattr(access, "_SHARED_TENANT_ID", "shared", raising=False)
     app = FastAPI()
@@ -128,7 +136,7 @@ def _client(monkeypatch, hub, admin=True):
         """Leave fixture payloads unchanged."""
         return data
     ctx = SimpleNamespace(
-        _session_user=lambda request: {"user": {"role": "admin"}},
+        _session_user=lambda request: session or {"user": {"role": "admin"}},
         _is_admin=lambda session: admin,
         _resolve_tenant=lambda request, explicit=None: explicit,
         _filter_tenant=_filter_tenant,
@@ -170,6 +178,38 @@ def test_pair_uses_certified_usb_and_exact_owning_spokes(monkeypatch):
     }]
     assert [item[0] for item in hub.pushes] == ["pxmx-spoke", "cs-spoke"]
     assert all(item[1] == "SET_AGENT_CONFIG" for item in hub.pushes)
+    assert [
+        item[2]["config"]["remote_usb_revision"] for item in hub.pushes
+    ] == [1, 1]
+
+
+def test_pair_delivery_failure_restores_config_and_compensates_both_agents(monkeypatch):
+    """A failed pair write restores hub state and clears any accepted peer update."""
+    hub = _Hub()
+    before = copy.deepcopy(hub.state.system_state["agent_config"])
+    hub.fail_next_spoke = "cs-spoke"
+    client = _client(monkeypatch, hub)
+
+    response = client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert detail["status"] == "rolled_back"
+    assert detail["delivery"]["importer"]["status"] == "failed"
+    after = hub.state.system_state["agent_config"]
+    for agent_id, previous in before.items():
+        assert {k: v for k, v in after[agent_id].items() if k != "remote_usb_revision"} == previous
+        assert after[agent_id]["remote_usb_revision"] == 2
+    compensation = {item[0]: item[2]["config"] for item in hub.pushes[-2:]}
+    assert compensation["pxmx-spoke"]["remote_usb"]["exporter"] == {
+        "enabled": False,
+        "address": "",
+        "allowed_clients": [],
+        "vidpids": [],
+        "paired_importers": [],
+    }
+    assert compensation["cs-spoke"]["remote_usb"]["importer"] == {"sources": []}
+    assert all(item["remote_usb_revision"] == 2 for item in compensation.values())
 
 
 def test_unpair_disables_both_roles_on_the_saved_spokes(monkeypatch):
@@ -193,6 +233,41 @@ def test_unpair_disables_both_roles_on_the_saved_spokes(monkeypatch):
     assert configs["exporter"]["remote_usb"]["exporter"]["allowed_clients"] == []
     assert configs["importer"]["remote_usb"]["importer"]["sources"] == []
     assert [item[0] for item in hub.pushes[-2:]] == ["pxmx-spoke", "cs-spoke"]
+
+
+def test_unpair_delivery_failure_restores_the_original_pair(monkeypatch):
+    """A failed unpair restores both persisted roles and re-pushes their prior state."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    before = copy.deepcopy(hub.state.system_state["agent_config"])
+    hub.fail_next_spoke = "pxmx-spoke"
+
+    response = client.post(
+        "/api/pxmx/remote-usb/unpair",
+        json={
+            "tenant_id": "acme",
+            "exporter_agent_id": "exporter",
+            "importer_agent_id": "importer",
+        },
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["status"] == "rolled_back"
+    after = hub.state.system_state["agent_config"]
+    for agent_id, previous in before.items():
+        assert after[agent_id]["remote_usb"] == previous["remote_usb"]
+        assert after[agent_id]["remote_usb_revision"] == 3
+    compensation = {item[0]: item[2]["config"] for item in hub.pushes[-2:]}
+    assert compensation["pxmx-spoke"]["remote_usb"]["exporter"]["paired_importers"] == [
+        {"agent_id": "importer", "address": "172.16.4.20"},
+    ]
+    assert compensation["cs-spoke"]["remote_usb"]["importer"]["sources"] == [{
+        "agent_id": "exporter",
+        "address": "172.16.4.10",
+        "vidpids": ["1234:abcd"],
+    }]
+    assert all(item["remote_usb_revision"] == 3 for item in compensation.values())
 
 
 def test_allowlist_refresh_removes_revoked_devices_once(monkeypatch):
@@ -238,6 +313,31 @@ def test_pair_rejects_a_tenant_not_selected_on_the_hub(monkeypatch):
 
     assert response.status_code == 403
     assert hub.pushes == []
+
+
+def test_tenant_admin_can_pair_only_within_their_session_tenant(monkeypatch):
+    """Tenant admins may manage their own pair but cannot select another tenant."""
+    session = {
+        "user": {
+            "permissions": {"role": "tenant_admin"},
+            "tenant_id": "acme",
+            "tenants": ["acme"],
+        },
+    }
+    own_hub = _Hub()
+    own_client = _client(monkeypatch, own_hub, admin=False, session=session)
+    own_response = own_client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+    assert own_response.status_code == 200
+    assert own_response.json()["status"] == "acknowledged"
+
+    other_hub = _Hub()
+    other_client = _client(monkeypatch, other_hub, admin=False, session=session)
+    other_response = other_client.post(
+        "/api/pxmx/remote-usb/pair",
+        json=_pair_body(tenant_id="other"),
+    )
+    assert other_response.status_code == 403
+    assert other_hub.pushes == []
 
 
 def test_saved_pair_stays_visible_and_unpairable_while_agents_are_offline(monkeypatch):

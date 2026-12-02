@@ -11263,6 +11263,21 @@ function csRemoteUsbIsCurrent(tenant) {
         && csTenantRaw() === tenant;
 }
 
+// Turn structured rollback outcomes into a useful notification.
+function csRemoteUsbErrorMessage(detail, fallback) {
+    if (typeof detail === 'string') return detail;
+    if (detail && typeof detail === 'object') {
+        const status = String(detail.status || 'failed').replace(/_/g, ' ');
+        const failures = [
+            ...Object.values(detail.delivery || {}),
+            ...Object.values(detail.compensation || {}),
+        ].filter(item => item && item.status === 'failed')
+            .map(item => item.message).filter(Boolean);
+        return `Remote USB update ${status}${failures.length ? `: ${failures.join('; ')}` : ''}`;
+    }
+    return fallback;
+}
+
 // Fetch the hub route and surface its structured errors to the operator.
 async function csRemoteUsbRequest(url, options = {}) {
     const response = await setupFetch(url, options);
@@ -11273,7 +11288,8 @@ async function csRemoteUsbRequest(url, options = {}) {
         if (response.ok) throw new Error('Remote USB response was not valid JSON');
     }
     if (!response.ok) {
-        throw new Error((data && (data.detail || data.message)) || `${response.status} ${response.statusText}`);
+        const fallback = (data && data.message) || `${response.status} ${response.statusText}`;
+        throw new Error(csRemoteUsbErrorMessage(data && data.detail, fallback));
     }
     return data;
 }

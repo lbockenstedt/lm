@@ -26,3 +26,10 @@ def test_remote_usb_pairing_form_is_not_refreshed_by_telemetry():
     """Keep unsaved pairing form values intact during telemetry updates."""
     no_refresh = _LM_VIEW.split("const CS_NO_REFRESH = new Set([", 1)[1].split("]);", 1)[0]
     assert "'VM Server::Remote USB'" in no_refresh
+
+
+def test_remote_usb_structured_rollback_errors_show_the_outcome():
+    """Render the rollback state instead of exposing an object as [object Object]."""
+    assert "function csRemoteUsbErrorMessage(detail, fallback)" in _LM_VIEW
+    assert "detail.compensation || {}" in _LM_VIEW
+    assert "csRemoteUsbErrorMessage(data && data.detail, fallback)" in _LM_VIEW

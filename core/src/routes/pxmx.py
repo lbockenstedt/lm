@@ -1,6 +1,8 @@
 """Proxmox agents/nodes/VMs + aggregate + VM-detail + console-create routes."""
 # asyncio for concurrent fan-out to spokes, locks and the fan-out semaphore.
 import asyncio
+# Deep-copy persisted config snapshots before composing a pairing transaction.
+import copy
 # USB/IP endpoints are constrained to private IPv4 management addresses.
 import ipaddress
 # Regex check of Proxmox node names sent by the WebUI.
@@ -65,6 +67,7 @@ _AGENTS_STALE_S = 30.0   # still servable (background refresh kicks in here)
 # correct mutual exclusion within a loop (one uvicorn loop in production)
 # without cross-loop coupling.
 _agents_locks: dict = {}
+_remote_usb_locks: dict = {}
 
 # At most 8 spoke requests in flight at once for the aggregate fan-outs.
 # Bounded fan-out for the aggregate /agents, /vms, hypervisor-tile gathers so
@@ -235,19 +238,76 @@ async def _find_live_remote_usb_agent(hub, agent_id: str) -> dict:
 
 def _remote_usb_runtime_config(entry: dict) -> dict:
     """Project only persisted runtime settings into an agent config push."""
-    return {
+    config = {
         key: entry[key]
         for key in ("client_simulation", "remote_usb", "managed_crontab")
         if key in entry
     }
+    if "remote_usb_revision" in entry:
+        config["remote_usb_revision"] = entry["remote_usb_revision"]
+    return config
+
+
+def _remote_usb_update_lock() -> asyncio.Lock:
+    """Return a lock scoped to the current event loop for USB config writes."""
+    loop = asyncio.get_running_loop()
+    lock = _remote_usb_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _remote_usb_locks[loop] = lock
+    return lock
+
+
+def _next_remote_usb_revision(entry: dict) -> int:
+    """Advance the persisted per-agent revision used to reject stale queued configs."""
+    current = entry.get("remote_usb_revision", 0)
+    if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+        raise ValueError("Saved Remote USB config revision is invalid")
+    revision = current + 1
+    entry["remote_usb_revision"] = revision
+    return revision
+
+
+def _remote_usb_compensation_entry(entry: dict, roles: set[str]) -> dict:
+    """Build a rollback push that clears roles absent from the previous config."""
+    result = copy.deepcopy(entry)
+    remote = result.get("remote_usb")
+    remote = copy.deepcopy(remote) if isinstance(remote, dict) else {}
+    defaults = {
+        "exporter": {
+            "enabled": False, "address": "", "allowed_clients": [],
+            "vidpids": [], "paired_importers": [],
+        },
+        "importer": {"sources": []},
+    }
+    for role in roles:
+        previous = remote.get(role)
+        role_config = dict(defaults[role])
+        if isinstance(previous, dict):
+            role_config.update(previous)
+        remote[role] = role_config
+    result["remote_usb"] = remote
+    return result
 
 
 async def push_remote_usb_agent_config(hub, agent_id: str, entry: dict,
-                                       owning_spoke: str) -> dict:
+                                       owning_spoke: str, *,
+                                       bump_revision: bool = True,
+                                       remote_usb_override: Optional[dict] = None) -> dict:
     """Deliver Remote USB settings to the exact persisted parent, with honest status."""
+    if bump_revision:
+        try:
+            _next_remote_usb_revision(entry)
+        except ValueError as exc:
+            return {"status": "failed", "queued": False, "acknowledged": False,
+                    "message": str(exc)}
+    hub.state._mark_dirty()
+    runtime_config = _remote_usb_runtime_config(entry)
+    if remote_usb_override is not None:
+        runtime_config["remote_usb"] = copy.deepcopy(remote_usb_override)
     payload = {
         "agent_id": agent_id,
-        "config": _remote_usb_runtime_config(entry),
+        "config": runtime_config,
     }
     try:
         push = getattr(hub, "push_or_queue_to_spoke", None)
@@ -280,6 +340,104 @@ async def push_remote_usb_agent_config(hub, agent_id: str, entry: dict,
                 "message": str(exc)[:240]}
 
 
+async def _apply_remote_usb_config_changes(hub, changes: list[dict]) -> list[dict]:
+    """Persist and deliver a multi-agent USB config change with compensation."""
+    async with _remote_usb_update_lock():
+        store = hub.state.system_state.setdefault("agent_config", {})
+        # Reject stale candidates instead of overwriting another config update.
+        for change in changes:
+            current = store.get(change["agent_pk"])
+            if current != change["previous"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Agent config changed while Remote USB was being updated; retry",
+                )
+            revision = (change["candidate"] or {}).get("remote_usb_revision", 0)
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+                raise HTTPException(status_code=409, detail="Saved Remote USB config revision is invalid")
+        for change in changes:
+            store[change["agent_pk"]] = copy.deepcopy(change["candidate"])
+        hub.state._mark_dirty()
+
+        deliveries = await asyncio.gather(*(
+            push_remote_usb_agent_config(
+                hub, change["agent_id"], store[change["agent_pk"]],
+                change["spoke_id"])
+            for change in changes
+        ))
+        if not any(result["status"] == "failed" for result in deliveries):
+            hub.state._mark_dirty()
+            return deliveries
+
+        # Restore only fields this transaction changed, retaining other updates
+        # and the higher revision needed to invalidate any queued old command.
+        for change in changes:
+            current = dict(store.get(change["agent_pk"]) or {})
+            previous = change["previous"] or {}
+            for field in change["changed_fields"]:
+                if field in previous:
+                    current[field] = copy.deepcopy(previous[field])
+                else:
+                    current.pop(field, None)
+            store[change["agent_pk"]] = current
+        hub.state._mark_dirty()
+
+        compensation_entries = []
+        compensation_errors = {}
+        for change in changes:
+            current = store[change["agent_pk"]]
+            try:
+                _next_remote_usb_revision(current)
+            except ValueError as exc:
+                compensation_errors[change["agent_id"]] = {
+                    "status": "failed",
+                    "queued": False,
+                    "acknowledged": False,
+                    "message": str(exc),
+                }
+                continue
+            compensation_entries.append((
+                change,
+                _remote_usb_compensation_entry(current, change["roles"]),
+            ))
+        hub.state._mark_dirty()
+        compensation_results = await asyncio.gather(*(
+            push_remote_usb_agent_config(
+                hub,
+                change["agent_id"],
+                store[change["agent_pk"]],
+                change["spoke_id"],
+                bump_revision=False,
+                remote_usb_override=entry["remote_usb"],
+            )
+            for change, entry in compensation_entries
+        ))
+        compensation_by_agent = {
+            change["agent_id"]: result
+            for (change, _entry), result in zip(compensation_entries, compensation_results)
+        }
+        compensation_by_agent.update(compensation_errors)
+        hub.state._mark_dirty()
+        if any(result["status"] == "failed" for result in compensation_by_agent.values()):
+            rollback_status = "rollback_failed"
+        elif any(result["status"] in {"queued", "saved_for_reconnect"}
+                 for result in compensation_by_agent.values()):
+            rollback_status = "rollback_pending"
+        else:
+            rollback_status = "rolled_back"
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "status": rollback_status,
+                "delivery": {
+                    change["agent_id"]: result
+                    for change, result in zip(changes, deliveries)
+                },
+                "compensation": compensation_by_agent,
+            },
+        )
+
+
 async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> list[dict]:
     """Refresh active Remote USB agents after platform or tenant certification changes."""
     config_store = hub.state.system_state.get("agent_config", {}) or {}
@@ -307,11 +465,11 @@ async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> 
             continue
         if tenant_id and not same_tenant(owner_tenant, tenant_id):
             continue
-        tenants.setdefault(owner_tenant, []).append((agent_pk, entry, remote))
+        tenants.setdefault(owner_tenant, []).append((
+            agent_pk, copy.deepcopy(entry), copy.deepcopy(remote)))
 
     # Rebuild each tenant's effective certified list from the same shared helper.
     deliveries = list(failures)
-    dirty = False
     for owner_tenant, agents in tenants.items():
         approvals = await effective_usb_vidpids(hub.simulations_store, owner_tenant)
         vidpids = sorted({
@@ -329,7 +487,7 @@ async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> 
                 updated["exporter"] = exporter
                 changed = True
             importer = dict(updated.get("importer") or {})
-            sources = importer.get("sources") or []
+            sources = copy.deepcopy(importer.get("sources") or [])
             if not isinstance(sources, list) or any(not isinstance(item, dict) for item in sources):
                 deliveries.append({
                     "agent_id": updated.get("agent_id") or agent_pk,
@@ -355,17 +513,26 @@ async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> 
                     "message": "Saved parent spoke is no longer approved",
                 })
                 continue
-            entry["remote_usb"] = updated
-            dirty = True
-            result = await push_remote_usb_agent_config(
-                hub, updated.get("agent_id") or agent_pk, entry, spoke_id)
+            async with _remote_usb_update_lock():
+                if config_store.get(agent_pk) != entry:
+                    deliveries.append({
+                        "agent_id": updated.get("agent_id") or agent_pk,
+                        "status": "failed",
+                        "message": "Agent config changed during allowlist refresh",
+                    })
+                    continue
+                updated_entry = copy.deepcopy(entry)
+                updated_entry["remote_usb"] = updated
+                config_store[agent_pk] = updated_entry
+                hub.state._mark_dirty()
+                result = await push_remote_usb_agent_config(
+                    hub, updated_entry.get("agent_id") or agent_pk,
+                    updated_entry, spoke_id)
             deliveries.append({
                 "agent_id": updated.get("agent_id") or agent_pk,
                 **result,
             })
 
-    if dirty:
-        hub.state._mark_dirty()
     return deliveries
 
 
@@ -1668,21 +1835,37 @@ def register(app, hub, ctx):
         hub.state._mark_dirty()
         return {"status": "ok", "message": f"Agent '{agent_id}' renamed to '{display_name}'"}
 
-    def _remote_usb_selected_tenant(request, body):
-        """Require the requested tenant to match the hub's active tenant."""
-        if not _is_admin(_session_user(request)):
-            raise HTTPException(status_code=403, detail="Admin access required")
-        # The body/query tenant is user-controlled; only the completed tenant switch is authoritative.
-        active_tenant = (hub.state.system_state.get("active_tenant") or "").strip()
+    def _remote_usb_selected_tenant(request, body, *, write=False):
+        """Resolve Remote USB scope from the session or the admin tenant switch."""
+        sess = _session_user(request)
+        if not sess:
+            raise HTTPException(status_code=401, detail="Authentication required")
         requested_tenant = str(body.get("tenant_id") or "").strip()
-        if not active_tenant or not requested_tenant or not same_tenant(
-                active_tenant, requested_tenant):
-            raise HTTPException(
-                status_code=403,
-                detail="Switch to the tenant before managing Remote USB",
-            )
+        if _is_admin(sess):
+            # A global admin must switch tenants; never trust the request body alone.
+            selected_tenant = (hub.state.system_state.get("active_tenant") or "").strip()
+            if not selected_tenant or not requested_tenant or not same_tenant(
+                    selected_tenant, requested_tenant):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Switch to the tenant before managing Remote USB",
+                )
+        elif access.is_tenant_admin(sess):
+            # Resolve the tenant from the session and enforce its write/read scope.
+            selected_tenant = _resolve_tenant(request, requested_tenant)
+            scope = (access.write_scope if write else access.read_scope)(
+                sess, selected_tenant)
+            if (not requested_tenant or not selected_tenant
+                    or not same_tenant(selected_tenant, requested_tenant)
+                    or scope != "full"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="You may only manage Remote USB in your own tenant",
+                )
+        else:
+            raise HTTPException(status_code=403, detail="Tenant admin access required")
         try:
-            return _remote_usb_canonical_tenant(hub, active_tenant)
+            return _remote_usb_canonical_tenant(hub, selected_tenant)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1698,8 +1881,10 @@ def register(app, hub, ctx):
         if not same_tenant(owner, tenant_id):
             raise HTTPException(status_code=403, detail="Agent is not owned by the selected tenant")
         # Reject stale saved pair ownership before writing new config.
-        entry = (hub.state.system_state.get("agent_config", {}) or {}).get(
-            match["agent_pk"], {}) or {}
+        store = hub.state.system_state.get("agent_config", {}) or {}
+        entry = store.get(match["agent_pk"], {}) or {}
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=409, detail="Saved agent config is invalid")
         saved = entry.get("remote_usb") or {}
         saved_tenant = saved.get("owner_tenant_id")
         if saved_tenant and not same_tenant(saved_tenant, owner):
@@ -1707,7 +1892,7 @@ def register(app, hub, ctx):
                 status_code=409,
                 detail="Saved USB/IP ownership changed; unpair the existing configuration first",
             )
-        return match, owner, dict(entry)
+        return match, owner, copy.deepcopy(entry), copy.deepcopy(entry) if match["agent_pk"] in store else None
 
     @app.get("/api/pxmx/remote-usb")
     async def get_remote_usb(request: Request, tenant_id: str = ""):
@@ -1800,7 +1985,7 @@ def register(app, hub, ctx):
         data = await request.json()
         if not isinstance(data, dict):
             raise HTTPException(status_code=400, detail="A JSON object is required")
-        tenant_id = _remote_usb_selected_tenant(request, data)
+        tenant_id = _remote_usb_selected_tenant(request, data, write=True)
         exporter_id = str(data.get("exporter_agent_id") or "").strip()
         importer_id = str(data.get("importer_agent_id") or "").strip()
         if not exporter_id or not importer_id:
@@ -1818,9 +2003,9 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400, detail="Exporter and importer addresses must differ")
 
         # Both endpoints must have one live, tenant-validated parent spoke.
-        exporter, exporter_tenant, exporter_entry = await _remote_usb_pair_agent(
+        exporter, exporter_tenant, exporter_entry, previous_exporter = await _remote_usb_pair_agent(
             exporter_id, tenant_id)
-        importer, importer_tenant, importer_entry = await _remote_usb_pair_agent(
+        importer, importer_tenant, importer_entry, previous_importer = await _remote_usb_pair_agent(
             importer_id, tenant_id)
         if not same_tenant(exporter_tenant, importer_tenant):
             raise HTTPException(status_code=403, detail="USB/IP endpoints belong to different tenants")
@@ -1847,7 +2032,6 @@ def register(app, hub, ctx):
         if not vidpids:
             raise HTTPException(status_code=409, detail="No USB devices are certified for this tenant")
 
-        store = hub.state.system_state.setdefault("agent_config", {})
         exporter_remote = dict(exporter_entry.get("remote_usb") or {})
         importer_remote = dict(importer_entry.get("remote_usb") or {})
         exporter_cfg = dict(exporter_remote.get("exporter") or {})
@@ -1910,17 +2094,27 @@ def register(app, hub, ctx):
         })
         exporter_entry["remote_usb"] = exporter_remote
         importer_entry["remote_usb"] = importer_remote
-        store[exporter_pk] = exporter_entry
-        store[importer_pk] = importer_entry
-        hub.state._mark_dirty()
-
-        # Queue status is reported as pending, never as an acknowledged application.
-        deliveries = await asyncio.gather(
-            push_remote_usb_agent_config(
-                hub, exporter["agent_id"], exporter_entry, exporter["spoke_id"]),
-            push_remote_usb_agent_config(
-                hub, importer["agent_id"], importer_entry, importer["spoke_id"]),
-        )
+        # Persist only when both endpoint configs are ready for a paired update.
+        deliveries = await _apply_remote_usb_config_changes(hub, [
+            {
+                "agent_id": exporter["agent_id"],
+                "agent_pk": exporter_pk,
+                "spoke_id": exporter["spoke_id"],
+                "previous": previous_exporter,
+                "candidate": exporter_entry,
+                "changed_fields": {"client_simulation", "remote_usb"},
+                "roles": {"exporter"},
+            },
+            {
+                "agent_id": importer["agent_id"],
+                "agent_pk": importer_pk,
+                "spoke_id": importer["spoke_id"],
+                "previous": previous_importer,
+                "candidate": importer_entry,
+                "changed_fields": {"client_simulation", "remote_usb"},
+                "roles": {"importer"},
+            },
+        ])
         delivery = {
             exporter["agent_id"]: deliveries[0],
             importer["agent_id"]: deliveries[1],
@@ -1939,7 +2133,7 @@ def register(app, hub, ctx):
         data = await request.json()
         if not isinstance(data, dict):
             raise HTTPException(status_code=400, detail="A JSON object is required")
-        tenant_id = _remote_usb_selected_tenant(request, data)
+        tenant_id = _remote_usb_selected_tenant(request, data, write=True)
         exporter_id = str(data.get("exporter_agent_id") or "").strip()
         importer_id = str(data.get("importer_agent_id") or "").strip()
         if not exporter_id or not importer_id:
@@ -1949,8 +2143,14 @@ def register(app, hub, ctx):
         if exporter_pk == importer_pk:
             raise HTTPException(status_code=400, detail="Exporter and importer must be different agents")
         store = hub.state.system_state.setdefault("agent_config", {})
-        exporter_entry = dict(store.get(exporter_pk) or {})
-        importer_entry = dict(store.get(importer_pk) or {})
+        previous_exporter = copy.deepcopy(store.get(exporter_pk))
+        previous_importer = copy.deepcopy(store.get(importer_pk))
+        if (previous_exporter is None or previous_importer is None
+                or not isinstance(previous_exporter, dict)
+                or not isinstance(previous_importer, dict)):
+            raise HTTPException(status_code=404, detail="Saved pairing was not found for this tenant")
+        exporter_entry = copy.deepcopy(previous_exporter)
+        importer_entry = copy.deepcopy(previous_importer)
         exporter_remote = dict(exporter_entry.get("remote_usb") or {})
         importer_remote = dict(importer_entry.get("remote_usb") or {})
         if (not exporter_remote or not importer_remote
@@ -1993,22 +2193,32 @@ def register(app, hub, ctx):
         importer_cfg["sources"] = remaining_sources
         exporter_remote["exporter"] = exporter_cfg
         importer_remote["importer"] = importer_cfg
-        exporter_entry["remote_usb"] = exporter_remote
-        importer_entry["remote_usb"] = importer_remote
-        store[exporter_pk] = exporter_entry
-        store[importer_pk] = importer_entry
-        hub.state._mark_dirty()
-
         # The persisted owner-spoke ids are authoritative for revocation,
         # including while either agent is offline.
         exporter_target = exporter_remote.get("agent_id") or exporter_id
         importer_target = importer_remote.get("agent_id") or importer_id
-        deliveries = await asyncio.gather(
-            push_remote_usb_agent_config(
-                hub, exporter_target, exporter_entry, exporter_spoke),
-            push_remote_usb_agent_config(
-                hub, importer_target, importer_entry, importer_spoke),
-        )
+        exporter_entry["remote_usb"] = exporter_remote
+        importer_entry["remote_usb"] = importer_remote
+        deliveries = await _apply_remote_usb_config_changes(hub, [
+            {
+                "agent_id": exporter_target,
+                "agent_pk": exporter_pk,
+                "spoke_id": exporter_spoke,
+                "previous": previous_exporter,
+                "candidate": exporter_entry,
+                "changed_fields": {"remote_usb"},
+                "roles": {"exporter"},
+            },
+            {
+                "agent_id": importer_target,
+                "agent_pk": importer_pk,
+                "spoke_id": importer_spoke,
+                "previous": previous_importer,
+                "candidate": importer_entry,
+                "changed_fields": {"remote_usb"},
+                "roles": {"importer"},
+            },
+        ])
         delivery = {exporter_target: deliveries[0], importer_target: deliveries[1]}
         statuses = {result["status"] for result in deliveries}
         overall = (
