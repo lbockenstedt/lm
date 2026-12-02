@@ -124,6 +124,7 @@ async def effective_usb_vidpids(store: Any, tenant_id: str) -> list:
     """Return the deduplicated global-plus-tenant certified USB list."""
     out: list = []
     seen: set = set()
+    # Global approvals form the shared base list.
     for device in await store.get_global_usb_vidpids():
         vidpid = str(device.get("vidpid", "")).strip().lower()
         if vidpid and vidpid not in seen:
@@ -133,6 +134,7 @@ async def effective_usb_vidpids(store: Any, tenant_id: str) -> list:
                 "type": str(device.get("type") or "wireless"),
                 "label": str(device.get("label") or vidpid),
             })
+    # Append tenant approvals not already present globally.
     if tenant_id:
         config = await store.get_hub_config(tenant_id)
         raw = (config.get("hub_config") or {}).get("usb_vidpids")

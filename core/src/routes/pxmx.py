@@ -113,6 +113,7 @@ def _remote_usb_canonical_tenant(hub, value: Any) -> str:
 
 def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
     """Resolve an agent's owner from its explicit pin and verified parent spoke."""
+    # Read the saved agent pin and the verified parent-spoke binding.
     store = hub.state.system_state
     entry = (store.get("agent_config", {}) or {}).get(agent_pk, {}) or {}
     cs_cfg = entry.get("client_simulation") or {}
@@ -123,6 +124,7 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
     parent_raw = hub.state.get_spoke_tenant(parent_pk)
     if not parent_raw:
         raise ValueError("Owning spoke tenant is unknown")
+    # Canonicalize the parent before applying inheritance rules.
     try:
         parent_tenant = hub.state.tenant_key(parent_raw)
     except (TypeError, ValueError) as exc:
@@ -131,6 +133,7 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
         raise ValueError("Owning spoke tenant is not assigned")
 
     parent_shared = access.tenant_is_shared(parent_tenant)
+    # A pinned agent may differ from its parent only when that parent is shared.
     if pinned:
         agent_tenant = _remote_usb_canonical_tenant(hub, pinned_raw)
         if not parent_shared and not same_tenant(agent_tenant, parent_tenant):
@@ -144,6 +147,7 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
             raise ValueError("Agent tenant ownership is ambiguous") from exc
         if not inherited_tenant or not same_tenant(inherited_tenant, parent_tenant):
             raise ValueError("Unpinned agent tenant conflicts with its owning spoke")
+    # Shared spokes require explicit per-agent tenant ownership.
     if parent_shared:
         raise ValueError("An agent on a shared spoke must have an explicit tenant pin")
     return _remote_usb_canonical_tenant(hub, parent_tenant)
@@ -1684,6 +1688,7 @@ def register(app, hub, ctx):
 
     async def _remote_usb_pair_agent(agent_id, tenant_id):
         """Verify live parent and tenant ownership before changing an agent."""
+        # Require a unique live agent and resolve ownership from trusted state.
         match = await _find_live_remote_usb_agent(hub, agent_id)
         try:
             owner = _remote_usb_owner_tenant(
@@ -1692,6 +1697,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not same_tenant(owner, tenant_id):
             raise HTTPException(status_code=403, detail="Agent is not owned by the selected tenant")
+        # Reject stale saved pair ownership before writing new config.
         entry = (hub.state.system_state.get("agent_config", {}) or {}).get(
             match["agent_pk"], {}) or {}
         saved = entry.get("remote_usb") or {}

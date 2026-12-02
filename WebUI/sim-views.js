@@ -11286,7 +11286,7 @@ function csRemoteUsbPairs(agents) {
     for (const exporter of agents) {
         const remote = exporter.remote_usb || {};
         for (const importer of remote.paired_importers || []) {
-            const key = `${exporter.agent_id}:${importer.agent_id}`;
+            const key = exporter.agent_id + ':' + importer.agent_id;
             if (seen.has(key)) continue;
             seen.add(key);
             const importerAgent = byId.get(importer.agent_id);
