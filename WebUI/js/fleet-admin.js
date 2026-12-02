@@ -332,6 +332,17 @@ function lmToggleSpokeAgentActionMenu(triggerEl, itemKey) {
         }
     }
 
+    // Re-arm mTLS enrollment + reissue the hub client cert (cert-identity-mismatch
+    // after a reinstall). Hub-connected spokes/agents only; admin-gated server-side.
+    if (item.approved && !item.decommissioned && (item.kind === 'spoke' || item.kind === 'generic-agent')) {
+        actions.push({
+            label: 'Reprovision Cert',
+            icon: '🔐',
+            cls: 'text-amber-700 hover:bg-amber-50',
+            execute: () => mtlsProvision(item.id)
+        });
+    }
+
     // Decommission / Restore / Force Delete
     if (item.decommissioned) {
         actions.push({

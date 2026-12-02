@@ -904,6 +904,32 @@ def register(app, hub, ctx):
                        agent_id, summary)
         return {"status": "ok", **summary}
 
+    @app.post("/admin/ops/mtls-reprovision")
+    async def admin_ops_mtls_reprovision(request: Request):
+        """Re-arm mTLS enrollment and reissue the Hub-CA client cert for one spoke
+        — the same two calls as the admin-only ``POST /api/mtls/reprovision``
+        (single-spoke form), for an operator with the loopback token but no
+        WebUI session. Works for an offline spoke: it enrolls on its next
+        connect. Body: {"spoke_id": ...}. Idempotent."""
+        # Check both gates, then read the JSON body (a bad/missing body becomes {}).
+        _guard(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        sid = (body or {}).get("spoke_id")
+        if not sid:
+            raise HTTPException(status_code=400, detail="spoke_id required")
+        # Re-arm the one-shot re-enroll flag, then force a fresh cert.
+        try:
+            hub._mtls_allow_reenroll(hub._primary_key(sid))
+            result = await hub._provision_spoke_mtls_cert(sid, force=True)
+        except Exception as e:
+            logger.exception("admin_ops: mtls-reprovision failed for %s", sid)
+            raise HTTPException(status_code=500, detail=str(e))
+        logger.warning("admin_ops: mtls-reprovision driven via loopback for %s → %s", sid, result)
+        return {"spoke_id": sid, **(result or {})}
+
     # Trigger the fleet self-update (pull repos, update hub and spokes).
     @app.post("/admin/ops/self-update")
     async def admin_ops_self_update(request: Request):
