@@ -3947,7 +3947,7 @@ function _updateMetrics(statusData) {
         // reassuring; only the amber "pending" tone stays flat.
         const dotGlow = bad ? ' shadow-[0_0_6px_rgba(239,68,68,0.6)]'
             : (behind || updateAvail) ? '' : ' shadow-[0_0_6px_rgba(34,197,94,0.5)]';
-        versionEl.innerHTML = `<span class="inline-block w-2 h-2 rounded-full ${dotTone}${dotGlow} transition-all align-middle mr-1.5" title="${escapeHtml(title)}"></span>Version | ${escapeHtml(m.version)}`;
+        versionEl.innerHTML = `<span class="inline-block w-2 h-2 rounded-full ${dotTone}${dotGlow} transition-all align-middle mr-1.5" title="${escapeHtml(title)}"></span>Update Status`;  // version number intentionally not shown: updates key off the commit; the tooltip still names it
         window.__lmHubVersion = m.version;  // for File-a-Bug context (running version)
         window.__lmTargetVersion = target || null;  // on-disk VERSION, for the Update toast
         _checkWebuiVersionDrift(m.version);
