@@ -77,6 +77,8 @@ class _Hub:
         }
         self.agent_info = {}
         self.pushes = []
+        self.queried_spokes = []
+        self.scoped_spoke_queries = []
         self.fail_push = False
         self.fail_next_spoke = None
 
@@ -91,14 +93,22 @@ class _Hub:
     def get_all_spokes_by_type(self, module_type):
         """Return the connected spokes by advertised module type."""
         return {
-            "hypervisor": ["pxmx-spoke"],
+            "hypervisor": ["pxmx-spoke", "other-tenant-spoke"],
             "simulation": ["cs-spoke"],
         }.get(module_type, [])
+
+    def get_hypervisor_spokes_for_tenant(self, tenant_id):
+        """Return only the selected tenant's visible, approved agent spokes."""
+        self.scoped_spoke_queries.append(tenant_id)
+        return ["pxmx-spoke", "cs-spoke"] if tenant_id == "acme" else []
 
     async def request_response(self, spoke_id, command, payload, timeout=15.0):
         """Return the one live agent hosted by each connected spoke."""
         if command != "GET_AGENTS":
             raise AssertionError(f"Unexpected command: {command}")
+        self.queried_spokes.append(spoke_id)
+        if spoke_id == "other-tenant-spoke":
+            raise RuntimeError("unrelated tenant spoke is offline")
         agent_id = "exporter" if spoke_id == "pxmx-spoke" else "importer"
         return {"payload": {"data": {"agents": [{"agent_id": agent_id}]}}}
 
@@ -181,6 +191,19 @@ def test_pair_uses_certified_usb_and_exact_owning_spokes(monkeypatch):
     assert [
         item[2]["config"]["remote_usb_revision"] for item in hub.pushes
     ] == [1, 1]
+
+
+def test_pair_discovery_does_not_query_or_depend_on_other_tenant_spokes(monkeypatch):
+    """A failing unrelated spoke cannot deny a tenant's valid USB pairing."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+
+    response = client.post("/api/pxmx/remote-usb/pair", json=_pair_body())
+
+    assert response.status_code == 200
+    assert hub.scoped_spoke_queries == ["acme", "acme"]
+    assert hub.queried_spokes
+    assert "other-tenant-spoke" not in hub.queried_spokes
 
 
 def test_pair_delivery_failure_restores_config_and_compensates_both_agents(monkeypatch):

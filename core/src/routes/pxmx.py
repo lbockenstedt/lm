@@ -171,12 +171,11 @@ def _remote_usb_spoke_is_valid(hub, spoke_id: str) -> bool:
     return module_type in {"hypervisor", "simulation"}
 
 
-async def _find_live_remote_usb_agent(hub, agent_id: str) -> dict:
-    """Find one current agent parent by querying all connected agent spokes."""
+async def _find_live_remote_usb_agent(hub, agent_id: str, tenant_id: str) -> dict:
+    """Find one current agent parent using only spokes visible to the tenant."""
     agent_pk = hub._agent_primary_key(agent_id)
     spokes = list(dict.fromkeys(
-        hub.get_all_spokes_by_type("hypervisor")
-        + hub.get_all_spokes_by_type("simulation")
+        hub.get_hypervisor_spokes_for_tenant(tenant_id) or []
     ))
     matches = []
     failures = []
@@ -1871,8 +1870,8 @@ def register(app, hub, ctx):
 
     async def _remote_usb_pair_agent(agent_id, tenant_id):
         """Verify live parent and tenant ownership before changing an agent."""
-        # Require a unique live agent and resolve ownership from trusted state.
-        match = await _find_live_remote_usb_agent(hub, agent_id)
+        # Restrict live discovery to the selected tenant's visible parent spokes.
+        match = await _find_live_remote_usb_agent(hub, agent_id, tenant_id)
         try:
             owner = _remote_usb_owner_tenant(
                 hub, match["agent_pk"], match["spoke_id"])
