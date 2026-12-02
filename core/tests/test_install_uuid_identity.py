@@ -144,6 +144,9 @@ class _ReconcileHub:
         return main.LabManagerHub._arm_agent_guid_primary(
             self, agent_id, install_uuid, parent_spoke_id)
 
+    def _drop_stale_agent_aliases(self, install_uuid, keep_name):
+        return main.LabManagerHub._drop_stale_agent_aliases(self, install_uuid, keep_name)
+
     def _reconcile_agent_identity(self, new_id, install_uuid, hostname, parent_spoke_id):
         return main.LabManagerHub._reconcile_agent_identity(
             self, new_id, install_uuid, hostname, parent_spoke_id)
