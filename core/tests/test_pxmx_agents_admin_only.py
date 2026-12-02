@@ -24,7 +24,11 @@ from routes import pxmx
 
 class _State:
     def __init__(self):
-        self.system_state = {"agent_config": {}, "agent_display_names": {}}
+        self.system_state = {
+            "active_tenant": "acme",
+            "agent_config": {},
+            "agent_display_names": {},
+        }
 
     def _mark_dirty(self):
         pass

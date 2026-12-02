@@ -1665,11 +1665,20 @@ def register(app, hub, ctx):
         return {"status": "ok", "message": f"Agent '{agent_id}' renamed to '{display_name}'"}
 
     def _remote_usb_selected_tenant(request, body):
-        """Require an explicit, canonical dedicated tenant for USB pairing."""
+        """Require the requested tenant to match the hub's active tenant."""
         if not _is_admin(_session_user(request)):
             raise HTTPException(status_code=403, detail="Admin access required")
+        # The body/query tenant is user-controlled; only the completed tenant switch is authoritative.
+        active_tenant = (hub.state.system_state.get("active_tenant") or "").strip()
+        requested_tenant = str(body.get("tenant_id") or "").strip()
+        if not active_tenant or not requested_tenant or not same_tenant(
+                active_tenant, requested_tenant):
+            raise HTTPException(
+                status_code=403,
+                detail="Switch to the tenant before managing Remote USB",
+            )
         try:
-            return _remote_usb_canonical_tenant(hub, body.get("tenant_id"))
+            return _remote_usb_canonical_tenant(hub, active_tenant)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1702,8 +1711,25 @@ def register(app, hub, ctx):
         approvals = await effective_usb_vidpids(hub.simulations_store, tenant_id)
         roster = await pxmx_agents_payload(hub, tenant_id)
         store = hub.state.system_state.get("agent_config", {}) or {}
+        roster_items = list(roster.get("agents", []) or [])
+        live_ids = {
+            str(item.get("agent_id") or "")
+            for item in roster_items if item.get("agent_id")
+        }
+        # Keep saved pairings visible when their parent spoke is offline.
+        for item in roster.get("offline_agents", []) or []:
+            agent_id = str(item.get("agent_id") or "")
+            if not agent_id or agent_id in live_ids:
+                continue
+            entry = store.get(hub._agent_primary_key(agent_id), {}) or {}
+            remote = entry.get("remote_usb") or {}
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            if (exporter.get("enabled") or exporter.get("paired_importers")
+                    or importer.get("sources")):
+                roster_items.append(item)
         agents = []
-        for item in roster.get("agents", []) or []:
+        for item in roster_items:
             agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
             entry = store.get(agent_pk, {}) or {}
             cs_config = entry.get("client_simulation") or {}
@@ -1716,6 +1742,7 @@ def register(app, hub, ctx):
                 "agent_id": item.get("agent_id"),
                 "name": item.get("display_name") or item.get("hostname") or "Proxmox agent",
                 "hostname": item.get("hostname") or "",
+                "offline": item.get("offline") is True,
                 "remote_ip": item.get("remote_ip") or info.get("remote_ip") or "",
                 "client_simulation_enabled": cs_config.get("enabled") is True,
                 "remote_usb": {

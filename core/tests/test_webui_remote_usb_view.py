@@ -20,3 +20,9 @@ def test_remote_usb_api_rejects_malformed_success_responses():
     """Surface invalid JSON to the view's normal error feedback."""
     expected = "throw new Error('Remote USB response was not valid JSON')"
     assert expected in _LM_VIEW
+
+
+def test_remote_usb_pairing_form_is_not_refreshed_by_telemetry():
+    """Keep unsaved pairing form values intact during telemetry updates."""
+    no_refresh = _LM_VIEW.split("const CS_NO_REFRESH = new Set([", 1)[1].split("]);", 1)[0]
+    assert "'VM Server::Remote USB'" in no_refresh

@@ -14,6 +14,7 @@ class _State:
 
     def __init__(self):
         self.system_state = {
+            "active_tenant": "acme",
             "agent_config": {
                 "exporter": {
                     "client_simulation": {
@@ -224,6 +225,66 @@ def test_pair_rejects_non_rfc1918_address_before_any_spoke_lookup(monkeypatch):
 
     assert response.status_code == 400
     assert hub.pushes == []
+
+
+def test_pair_rejects_a_tenant_not_selected_on_the_hub(monkeypatch):
+    """A forged tenant id cannot bypass the hub's active tenant selection."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    response = client.post(
+        "/api/pxmx/remote-usb/pair",
+        json=_pair_body(tenant_id="other"),
+    )
+
+    assert response.status_code == 403
+    assert hub.pushes == []
+
+
+def test_saved_pair_stays_visible_and_unpairable_while_agents_are_offline(monkeypatch):
+    """Persisted pair rows keep the unpair control available without live agents."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+
+    async def offline_roster(_hub, _tenant_id):
+        """Return persisted last-known agents, with no live roster."""
+        return {
+            "agents": [],
+            "offline_agents": [
+                {"agent_id": "exporter", "display_name": "USB exporter", "offline": True},
+                {"agent_id": "importer", "display_name": "CS importer", "offline": True},
+            ],
+        }
+
+    async def unexpected_live_lookup(*_args, **_kwargs):
+        """Ensure offline unpair does not query a disconnected parent spoke."""
+        raise AssertionError("offline unpair must use persisted parent-spoke state")
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", offline_roster)
+    hub.request_response = unexpected_live_lookup
+    listed = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert listed.status_code == 200
+    agents = {item["agent_id"]: item for item in listed.json()["agents"]}
+    assert agents["exporter"]["offline"] is True
+    assert agents["importer"]["offline"] is True
+    assert agents["exporter"]["remote_usb"]["paired_importer_ids"] == ["importer"]
+    assert agents["importer"]["remote_usb"]["source_agent_ids"] == ["exporter"]
+
+    response = client.post(
+        "/api/pxmx/remote-usb/unpair",
+        json={
+            "tenant_id": "acme",
+            "exporter_agent_id": "exporter",
+            "importer_agent_id": "importer",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "acknowledged"
+    configs = hub.state.system_state["agent_config"]
+    assert configs["exporter"]["remote_usb"]["exporter"]["enabled"] is False
+    assert configs["importer"]["remote_usb"]["importer"]["sources"] == []
 
 
 def test_pair_refuses_unpinned_agent_on_shared_parent(monkeypatch):

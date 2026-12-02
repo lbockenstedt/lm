@@ -575,6 +575,7 @@ const CS_NO_REFRESH = new Set([
                                 // command_queue (instant); kept manual-refresh so
                                 // a busy spoke's live=1 re-fetch after a mutation
                                 // can't loop the telemetry auto-refresh.
+    'VM Server::Remote USB', // Pairing form — telemetry refresh would erase unsaved input.
 ]);
 
 function connectCSWebSocket() {
@@ -11290,9 +11291,11 @@ function csRemoteUsbPairs(agents) {
             seen.add(key);
             const importerAgent = byId.get(importer.agent_id);
             const status = `${remote.runtime_status || 'waiting'} / ${(importerAgent?.remote_usb || {}).runtime_status || 'waiting'}`;
+            const exporterName = `${exporter.name}${exporter.offline ? ' (offline)' : ''}`;
+            const importerName = `${importerAgent?.name || 'Agent unavailable'}${importerAgent?.offline ? ' (offline)' : ''}`;
             pairs.push(`<tr>
-              <td class="px-3 py-2">${csEscape(exporter.name)}</td>
-              <td class="px-3 py-2">${csEscape(importerAgent?.name || 'Agent unavailable')}</td>
+              <td class="px-3 py-2">${csEscape(exporterName)}</td>
+              <td class="px-3 py-2">${csEscape(importerName)}</td>
               <td class="px-3 py-2 font-mono text-xs">${csEscape(remote.exporter_address || '—')}</td>
               <td class="px-3 py-2 font-mono text-xs">${csEscape(importer.address || '—')}</td>
               <td class="px-3 py-2 text-xs">${csEscape(status)}</td>
@@ -11372,8 +11375,8 @@ async function csRenderVmServerVh() {
     if (!csRemoteUsbIsCurrent(tenant)) return;
     const agents = data.agents || [];
     const devices = data.certified_devices || [];
-    const exporterOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}">${csEscape(agent.name)}${agent.hostname ? ` — ${csEscape(agent.hostname)}` : ''}</option>`).join('');
-    const importerOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}"${agent.client_simulation_enabled ? '' : ' disabled'}>${csEscape(agent.name)}${agent.client_simulation_enabled ? '' : ' — Client-Sim disabled'}</option>`).join('');
+    const exporterOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}"${agent.offline ? ' disabled' : ''}>${csEscape(agent.name)}${agent.hostname ? ` — ${csEscape(agent.hostname)}` : ''}${agent.offline ? ' — offline' : ''}</option>`).join('');
+    const importerOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}"${agent.client_simulation_enabled && !agent.offline ? '' : ' disabled'}>${csEscape(agent.name)}${agent.offline ? ' — offline' : agent.client_simulation_enabled ? '' : ' — Client-Sim disabled'}</option>`).join('');
     const certified = devices.length
         ? `<div class="flex flex-wrap gap-2">${devices.map(device => `<span class="px-2 py-1 rounded bg-slate-100 text-xs">
             ${csEscape(device.label || device.vidpid)} <span class="font-mono">${csEscape(device.vidpid)}</span></span>`).join('')}</div>`
