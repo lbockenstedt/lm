@@ -4625,8 +4625,9 @@ async function _renderDashboardLists(allSpokes, approvedSpokes, connections) {
 function _statusCols(n) {
     // Never more columns than fit left of the status group (~200px each).
     const _g = document.getElementById('system-status-group');
+    // maxWidth is right-8; minus 16px padding. cols*190 + (cols-1)*32 must fit.
     const room = (_g ? _g.getBoundingClientRect().right : window.innerWidth) - 24;
-    const fit = Math.max(1, Math.floor(room / 200));
+    const fit = Math.max(1, Math.floor((room + 32) / 222));
     return Math.min(4, fit, Math.max(1, Math.ceil(n / 10)));
 }
 
