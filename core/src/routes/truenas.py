@@ -98,6 +98,35 @@ def register(app, hub, ctx):
         # True when that tenant has opted out of shared storage by having its own spoke.
         return access.tenant_left_shared(app.state.hub, tid, "storage")
 
+    def _appliance_visible_fn(request, sess):
+        """A predicate ``tid -> bool`` for appliances the viewer may see. The
+        viewer is the tenant they are acting as, so a global admin who switched
+        into a tenant sees exactly what that tenant sees (fleet rule 6.2): its
+        own appliances, plus shared ones unless the tenant has its own storage
+        or shared access is denied. An admin with no tenant selected sees the
+        whole fleet."""
+        view_tid = access.request_effective_tenant(sess, request)
+        # "default" is what the WebUI sends for an admin with no tenant picked
+        # (nw.js treats it as no selection), so it stays the fleet view.
+        admin_all = _is_admin(sess) and (
+            not view_tid or access.same_tenant(view_tid, access.ADMIN_TENANT_ID))
+        hide_shared = _shared_truenas_hidden(request)
+
+        def visible(tid):
+            """True when an appliance owned by tenant ``tid`` is shown to this viewer."""
+            if admin_all:
+                return True
+            # Unassigned appliances are admin-only, so never in a tenant view.
+            if not str(tid or "").strip():
+                return False
+            if access.tenant_is_shared(tid):
+                return not hide_shared
+            # Private appliances: only the tenant being viewed, for a
+            # multi-tenant user and a switched-in admin alike.
+            return access.same_tenant(tid, view_tid) and (
+                _is_admin(sess) or access.spoke_visible_to_session(sess, tid))
+        return visible
+
     def _authz_truenas_appliance(request, appliance_id, write=False):
         """Authorize + classify a per-appliance truenas op by the appliance's
         OWNING tenant. Returns ``(appliance, scope, spoke_id)``. Raises 404 /
@@ -117,6 +146,10 @@ def register(app, hub, ctx):
         sess = _session_user(request)
         tid = app_.get("tenant_id", "")
         scope = access.write_scope(sess, tid) if write else access.read_scope(sess, tid)
+        # Acting as a tenant, an appliance outside that view is off limits by id too.
+        if not _appliance_visible_fn(request, sess)(tid):
+            raise HTTPException(status_code=403,
+                                detail="You do not have access to this TrueNAS appliance")
         # Deny outright, or deny shared/limited access when this tenant hides shared storage.
         if scope == "deny" or (scope in ("filtered", "constrained") and _shared_truenas_hidden(request)):
             raise HTTPException(status_code=403,
@@ -144,27 +177,19 @@ def register(app, hub, ctx):
     # List the TrueNAS appliances the caller may see.
     @app.get("/api/truenas/appliances")
     async def truenas_list_appliances(request: Request, tenant: str = None):
-        """List the truenas fleet, tenant-scoped. Admin → the whole fleet.
-        Non-admin → own-tenant + shared appliances only. The hub config
+        """List the truenas fleet, tenant-scoped. Admin with no tenant selected →
+        the whole fleet. Anyone acting as a tenant (a global admin who switched
+        into it included) → that tenant's appliances plus shared ones, unless
+        the tenant has its own storage or denies shared access. The hub config
         (``truenas_appliances``, tenant-stamped) is the visibility gate; status
         and version come from the spoke's last background poll."""
-        # Who is asking and whether they are an admin.
+        # Who is asking.
         hub = app.state.hub
         sess = _session_user(request)
-        is_admin = _is_admin(sess)
-        # All configured appliances, and whether shared ones should be hidden from this viewer.
+        # All configured appliances.
         all_apps = (hub.state.system_state.get("global_config", {}) or {}) \
             .get("truenas_appliances", []) or []
-        hide_shared = not is_admin and _shared_truenas_hidden(request)
-
-        def _app_visible(tid):
-            """Return True if an appliance owned by tenant ``tid`` should be shown to this caller.
-            """
-            # Hide shared and unowned appliances when the tenant opted out of shared storage.
-            if hide_shared and (access.tenant_is_shared(tid) or not str(tid or "").strip()):
-                return False
-            # Admins see everything; others see their own and shared tenants' appliances.
-            return is_admin or access.spoke_visible_to_session(sess, tid)
+        _app_visible = _appliance_visible_fn(request, sess)
 
         # Configured appliances visible to the caller.
         visible = [a for a in all_apps if isinstance(a, dict) and _app_visible(a.get("tenant_id", ""))]
