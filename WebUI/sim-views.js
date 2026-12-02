@@ -11306,7 +11306,10 @@ function csRemoteUsbPairs(agents) {
             if (seen.has(key)) continue;
             seen.add(key);
             const importerAgent = byId.get(importer.agent_id);
-            const status = `${remote.runtime_status || 'waiting'} / ${(importerAgent?.remote_usb || {}).runtime_status || 'waiting'}`;
+            const exporterStatus = remote.runtime_status || 'not reported';
+            const importerStatus = importerAgent
+                ? importerAgent.remote_usb?.runtime_status || 'not reported' : 'unavailable';
+            const status = `${exporterStatus} / ${importerStatus}`;
             const exporterName = `${exporter.name}${exporter.offline ? ' (offline)' : ''}`;
             const importerName = `${importerAgent?.name || 'Agent unavailable'}${importerAgent?.offline ? ' (offline)' : ''}`;
             pairs.push(`<tr>
@@ -11358,11 +11361,18 @@ function csRemoteUsbBind(root) {
             const result = await csRemoteUsbRequest(`/api/pxmx/remote-usb/${action}`, {
                 method: 'POST', body: JSON.stringify(body),
             });
-            const delivery = Object.values(result.delivery || {});
-            const failed = delivery.some(item => item.status === 'failed');
-            const pending = delivery.some(item => item.status === 'queued'
-                || item.status === 'saved_for_reconnect');
-            if (failed) showToast('Remote USB settings were saved, but delivery failed on at least one host.', 'error');
+            const delivery = result.delivery && typeof result.delivery === 'object'
+                && !Array.isArray(result.delivery) ? Object.values(result.delivery) : [];
+            const knownDeliveryStatuses = new Set([
+                'acknowledged', 'queued', 'saved_for_reconnect', 'failed',
+            ]);
+            const incomplete = delivery.length !== 2
+                || delivery.some(item => !item || !knownDeliveryStatuses.has(item.status));
+            const failed = delivery.some(item => item?.status === 'failed');
+            const pending = delivery.some(item => item?.status === 'queued'
+                || item?.status === 'saved_for_reconnect');
+            if (incomplete) showToast('Remote USB delivery status is incomplete; verify both hosts.', 'error');
+            else if (failed) showToast('Remote USB settings were saved, but delivery failed on at least one host.', 'error');
             else if (pending) showToast('Remote USB settings were saved and queued for a host to reconnect.', 'info');
             else showToast(`Remote USB ${action === 'pair' ? 'pairing' : 'unpairing'} acknowledged by both host spokes.`, 'success');
             if (csRemoteUsbIsCurrent(body.tenant_id)) await csRenderVmServerVh();

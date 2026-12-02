@@ -35,6 +35,19 @@ def test_remote_usb_structured_rollback_errors_show_the_outcome():
     assert "csRemoteUsbErrorMessage(data && data.detail, fallback)" in _LM_VIEW
 
 
+def test_remote_usb_missing_delivery_status_is_not_reported_as_success():
+    """Require both known host outcomes before showing an acknowledged toast."""
+    assert "delivery.length !== 2" in _LM_VIEW
+    assert "knownDeliveryStatuses.has(item.status)" in _LM_VIEW
+    assert "delivery status is incomplete; verify both hosts." in _LM_VIEW
+
+
+def test_remote_usb_missing_runtime_status_is_not_reported_as_waiting():
+    """Distinguish unavailable or unreported agents from a waiting state."""
+    assert "remote.runtime_status || 'not reported'" in _LM_VIEW
+    assert ": 'unavailable'" in _LM_VIEW
+
+
 def test_remote_usb_docs_cover_setup_and_network_safety():
     """Keep operator docs explicit about first setup and USB/IP exposure."""
     cs_docs = (_LM_ROOT / "docs" / "cs.md").read_text()
