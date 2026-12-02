@@ -147,6 +147,7 @@ from repo_sync import RepoSyncMixin
 from hub_vnc_console import HubVncConsoleMixin
 from hub_cert_distribution import HubCertDistributionMixin
 from hub_identity import HubIdentityMixin
+from hub_agent_rename import HubAgentRenameMixin
 from hub_bug_store import HubBugStoreMixin
 from hub_spoke_registry import (
     SpokeRegistryMixin, nac_spoke_stale, instance_records_for_spoke, record_nac_push,
@@ -688,7 +689,7 @@ class _SpokeConn:
     mtls_enroll_only: bool = False
 
 
-class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, VmSyncMixin, FwDiscoverySyncMixin, NwDiscoverySyncMixin, TruenasDiscoverySyncMixin, NwCacheMixin, TruenasCacheMixin, SyslogCacheMixin, LeCacheMixin, WarmCacheMixin, DnsDhcpSyncMixin, HenetSyncMixin, RealtimeIpamNacSyncMixin, SearchIndexMixin, StalenessSweepMixin, SelfBackupMixin, KeyVaultSchedulerMixin, SpokeAlertMixin, FleetHealthAlertMixin, InstanceRelocateMixin, RepoSyncMixin, HubVncConsoleMixin, HubCertDistributionMixin, HubMtlsEnforcementMixin, HubIdentityMixin, HubBugStoreMixin, SpokeRegistryMixin, StatusPageMixin):
+class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, VmSyncMixin, FwDiscoverySyncMixin, NwDiscoverySyncMixin, TruenasDiscoverySyncMixin, NwCacheMixin, TruenasCacheMixin, SyslogCacheMixin, LeCacheMixin, WarmCacheMixin, DnsDhcpSyncMixin, HenetSyncMixin, RealtimeIpamNacSyncMixin, SearchIndexMixin, StalenessSweepMixin, SelfBackupMixin, KeyVaultSchedulerMixin, SpokeAlertMixin, FleetHealthAlertMixin, InstanceRelocateMixin, RepoSyncMixin, HubVncConsoleMixin, HubCertDistributionMixin, HubMtlsEnforcementMixin, HubIdentityMixin, HubAgentRenameMixin, HubBugStoreMixin, SpokeRegistryMixin, StatusPageMixin):
     """The LM Hub — central node of the zero-trust Hub-Spoke mesh.
 
     Owns the WebSocket control plane, the JSON state store, mutual auth/key
@@ -6146,9 +6147,23 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 allowed to fall through — do not change this.
         """
         # Unpack the relay envelope.
+        import access as _access
         relay_data = payload.get("data", {})
         agent_id = relay_data.get("agent_id")
         original_msg = relay_data.get("original_payload", {})
+
+        # Two live machines sharing one agent id: keep the first holder's state
+        # untouched, drop this frame, and ask the newcomer to take its tenant-
+        # prefixed id (the spoke's tenant is all we know about it).
+        _agent_uuid = (relay_data.get("install_uuid") or "").strip()
+        if agent_id and _agent_uuid and self._agent_id_collides(agent_id, _agent_uuid, spoke_id):
+            _stid = self.state.get_spoke_tenant(self._primary_key(spoke_id))
+            # A shared spoke hosts agents pinned to other tenants, so its tenant
+            # says nothing about this agent: stay blocked rather than guess.
+            if _stid and not _access.tenant_is_shared(_stid):
+                self._maybe_rename_agent(agent_id, _agent_uuid, spoke_id, _stid)
+            return True
+        self._note_agent_uuid_seen(_agent_uuid)
 
         # Reconcile agent identity (clone-and-rename detection) BEFORE any
         # per-agent processing, so a renamed node's agent_config/heartbeat/telemetry
@@ -6218,6 +6233,10 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # tenant — the agent's own config can drift from the spoke's binding.
         # Inherit the spoke's tenant onto the agent.
         self._inherit_agent_tenant(agent_id, spoke_id)
+
+        # A tenant-assigned (non-shared) agent takes the id <TENANT>-<base id>.
+        if agent_id and _agent_uuid:
+            self._rename_agent_for_tenant(agent_id, _agent_uuid, spoke_id, agent_pk)
 
         # Log the relay at debug.
         logger.debug(f"Relayed message from Agent {agent_id} via Spoke {spoke_id}: {original_msg.get('payload', {}).get('type')}")

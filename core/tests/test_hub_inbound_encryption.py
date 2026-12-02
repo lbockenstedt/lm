@@ -69,6 +69,18 @@ class _Hub:
     def _reconcile_spoke_identity(self, *a, **k):
         pass
 
+    def _rename_agent_for_tenant(self, *a, **k):
+        pass
+
+    def _agent_id_collides(self, *a, **k):
+        return False
+
+    def _note_agent_uuid_seen(self, *a, **k):
+        pass
+
+    def _maybe_rename_agent(self, *a, **k):
+        pass
+
     def _inherit_agent_tenant(self, *a, **k):
         pass
 
