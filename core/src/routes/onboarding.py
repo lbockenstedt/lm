@@ -222,7 +222,13 @@ def register(app, hub, ctx):
         try:
             summary = await _perform_agent_approval(hub, spoke_id, agent_id,
                                                      explicit_tenant=tenant)
+            if summary.get("requested_spoke_relay") == "failed":
+                # The pending row on the spoke the operator named would stay.
+                raise HTTPException(status_code=502, detail=(
+                    "Approved, but the approval could not be relayed to this spoke; retry."))
         # Unexpected failures are logged with a traceback and surfaced as a 500.
+        except HTTPException:
+            raise
         except Exception as e:  # noqa: BLE001
             logger.exception("approve_tenant_agent failed")
             raise HTTPException(status_code=500, detail=str(e))
