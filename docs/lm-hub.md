@@ -113,6 +113,8 @@ mTLS on the hub↔spoke↔agent legs is **opportunistic and permissive**: when e
 
 A spoke that authenticates but isn't yet approved stays connected in a **pending** state — it can still send a heartbeat, but every other command is refused — until one of three things happens: an admin approves it, it self-provisions with a valid onboarding PSK + tenant hint, or (multi-role agents) its base agent parent is already approved, in which case it auto-approves through the parent.
 
+A Proxmox host agent can dial two agent-hosting spokes at once and sit pending on each. Approving a pending row relays the approval to the spoke the agent is connected through and also to the spoke the operator approved it on (when that spoke is online), so the pending row clears.
+
 **Two very different ways the hub talks to a spoke:**
 - **`request_response(spoke_id, command_type, data, timeout=5.0)`** is end-to-end — it sends a signed command and actually waits for the spoke's reply, returning it to the caller. Used anywhere the caller needs the spoke's answer, e.g. issuing a VNC console ticket/RFB password. A timeout returns `{"status": "ERROR", "message": "Timed out waiting for spoke response"}` rather than raising.
 - **`send_to_spoke_command(...)`** is fire-and-forget — it sends the message but never registers a pending request, so the spoke's ack is simply dropped. Used for latency-sensitive one-way traffic (VNC frame relay) where waiting for an ack would stall the browser.

@@ -17,6 +17,7 @@ import asyncio
 
 import access
 import routes.pxmx as pxmx_routes
+import routes.setup as setup_routes
 from routes.setup import _perform_agent_approval
 
 
@@ -249,3 +250,63 @@ def test_approval_busts_the_agents_cache_so_it_shows_immediately():
     _run(_perform_agent_approval(hub, "spoke-1", "agent-1", explicit_tenant="tenantA"))
     assert pxmx_routes._AGENTS_CACHE["data"] is None
     assert pxmx_routes._AGENTS_CACHE["ts"] == 0.0
+
+
+def _record_deliveries(monkeypatch):
+    """Replace the relay with a recorder of the spokes it was sent to."""
+    sent = []
+
+    async def _fake(hub, target_spoke, agent_id):
+        sent.append(target_spoke)
+        return "pushed"
+    monkeypatch.setattr(setup_routes, "_deliver_agent_approval", _fake)
+    return sent
+
+
+def test_approval_also_relays_to_the_requested_spoke_when_it_differs(monkeypatch):
+    """The agent_info index resolves to the spoke the agent is connected through,
+    but the operator approved the row on another live spoke: that spoke must get
+    APPROVAL_SUCCESS too or its pending row never clears."""
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.active_connections = {"spoke-1": object(), "spoke-2": object()}
+    _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert sent == ["spoke-1", "spoke-2"]
+
+
+def test_approval_queues_for_known_offline_requested_spoke_and_skips_unknown(monkeypatch):
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.state.system_state["module_metadata"] = {"spoke-2": {}}
+    _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert sent == ["spoke-1", "spoke-2"]
+    sent.clear()
+    summary = _run(_perform_agent_approval(hub, "spoke-9", "agent-1"))
+    assert sent == ["spoke-1"] and summary["requested_spoke_relay"] is None
+
+
+def test_requested_spoke_relay_failure_is_reported(monkeypatch):
+    async def _boom(hub, target_spoke, agent_id):
+        if target_spoke == "spoke-2":
+            raise RuntimeError("x")
+        return "pushed"
+    monkeypatch.setattr(setup_routes, "_deliver_agent_approval", _boom)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.active_connections = {"spoke-2": object()}
+    summary = _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert summary["requested_spoke_relay"] == "failed"
+
+
+def test_offline_requested_spoke_known_by_primary_key_is_queued(monkeypatch):
+    """The operator may name the spoke by its original id while the hub keys its
+    metadata by the GUID primary key; the offline spoke must still be queued."""
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub._primary_key = lambda sid: {"old-id": "guid-2"}.get(sid, sid)
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.state.system_state["module_metadata"] = {"guid-2": {}}
+    _run(_perform_agent_approval(hub, "old-id", "agent-1"))
+    assert sent == ["spoke-1", "old-id"]

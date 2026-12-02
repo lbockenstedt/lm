@@ -354,6 +354,17 @@ def test_approve_agent_delegates_with_explicit_tenant(monkeypatch):
     assert calls == [("spoke-1", "agent-1", "tenantA")]
 
 
+def test_approve_agent_reports_failed_requested_spoke_relay(monkeypatch):
+    async def _fake_approve(hub, spoke_id, agent_id, explicit_tenant=None):
+        return {"agent_id": agent_id, "requested_spoke_relay": "failed"}
+
+    monkeypatch.setattr(setup_routes, "_perform_agent_approval", _fake_approve)
+    c, hub = _build(_tenant_admin(["tenantA"]))
+    hub.add_spoke("spoke-1", "tenantA", module_type="hypervisor")
+    r = c.post("/tenant/tenantA/agents/spoke-1/agent-1/approve")
+    assert r.status_code == 502
+
+
 def test_approve_agent_rejects_spoke_bound_to_another_tenant(monkeypatch):
     calls = []
 
