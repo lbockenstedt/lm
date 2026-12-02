@@ -529,6 +529,18 @@ async def _perform_agent_approval(hub, spoke_id: str, agent_id: str,
             "(no longer dropped). If the agent stays pending, verify the "
             "agent-hosting spoke (hypervisor/simulation) comes back online.",
             target_spoke, agent_id, _disp)
+    # The agent_info index points at the spoke the agent is CONNECTED through, but
+    # a host agent can also sit pending on a second agent-hosting spoke (it dials
+    # both). The operator approved THAT row, so also relay to the requested spoke;
+    # otherwise the pending row never clears. Only a live spoke (no queueing for
+    # an arbitrary id), and never a guess: it is the spoke the caller named.
+    if (_resolved and spoke_id and hub._primary_key(spoke_id) != hub._primary_key(target_spoke)
+            and hub._primary_key(spoke_id) in hub.active_connections):
+        try:
+            await _deliver_agent_approval(hub, spoke_id, agent_id)
+        except Exception as exc:
+            logger.warning("approve_agent: relay to requested spoke '%s' for agent '%s' failed: %s",
+                           spoke_id, agent_id, exc)
     # Summary for the caller.
     return {"agent_id": agent_id, "target_spoke": target_spoke,
             "spoke_connected": connected, "disposition": _disp,

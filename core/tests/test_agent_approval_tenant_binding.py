@@ -17,6 +17,7 @@ import asyncio
 
 import access
 import routes.pxmx as pxmx_routes
+import routes.setup as setup_routes
 from routes.setup import _perform_agent_approval
 
 
@@ -249,3 +250,34 @@ def test_approval_busts_the_agents_cache_so_it_shows_immediately():
     _run(_perform_agent_approval(hub, "spoke-1", "agent-1", explicit_tenant="tenantA"))
     assert pxmx_routes._AGENTS_CACHE["data"] is None
     assert pxmx_routes._AGENTS_CACHE["ts"] == 0.0
+
+
+def _record_deliveries(monkeypatch):
+    """Replace the relay with a recorder of the spokes it was sent to."""
+    sent = []
+
+    async def _fake(hub, target_spoke, agent_id):
+        sent.append(target_spoke)
+        return "pushed"
+    monkeypatch.setattr(setup_routes, "_deliver_agent_approval", _fake)
+    return sent
+
+
+def test_approval_also_relays_to_the_requested_spoke_when_it_differs(monkeypatch):
+    """The agent_info index resolves to the spoke the agent is connected through,
+    but the operator approved the row on another live spoke: that spoke must get
+    APPROVAL_SUCCESS too or its pending row never clears."""
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.active_connections = {"spoke-1": object(), "spoke-2": object()}
+    _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert sent == ["spoke-1", "spoke-2"]
+
+
+def test_approval_skips_requested_spoke_that_is_not_connected(monkeypatch):
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert sent == ["spoke-1"]
