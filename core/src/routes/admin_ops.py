@@ -894,6 +894,12 @@ def register(app, hub, ctx):
         # Approve; failures become a 500, and the spoke cache is always busted afterwards.
         try:
             summary = await _perform_agent_approval(hub, spoke_id, agent_id)
+            if summary.get("requested_spoke_relay") == "failed":
+                # The pending row on the spoke the operator named would stay.
+                raise HTTPException(status_code=502, detail=(
+                    "Approved, but the approval could not be relayed to this spoke; retry."))
+        except HTTPException:
+            raise
         except Exception as e:
             logger.exception("admin_ops: approve-agent failed for %s", agent_id)
             raise HTTPException(status_code=500, detail=str(e))
