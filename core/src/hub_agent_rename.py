@@ -149,11 +149,61 @@ class HubAgentRenameMixin:
             for name in [n for n, g in alias.items()
                          if g == install_uuid and n != agent_id]:
                 del alias[name]
+        base = (self.state.system_state.get("agent_base_ids") or {}).get(install_uuid)
         cs = ((self.state.system_state.get("agent_config") or {})
               .get(agent_pk, {}).get("client_simulation") or {})
         tid = cs.get("tenant_id")
+        # Rate-limited per (agent, current id) so a later rename is swept too.
+        swept = self._agent_rename_state().setdefault("swept", {})
+        now = time.time()
+        key = (install_uuid, agent_id)
+        if base and base != agent_id and now - swept.get(key, 0.0) >= RENAME_RETRY_S:
+            swept[key] = now
+            self._purge_stale_agent_rows(install_uuid, base, agent_id,
+                                         tid or self.state.get_spoke_tenant(spoke_id))
         if tid:
             self._maybe_rename_agent(agent_id, install_uuid, spoke_id, tid)
+
+    def _purge_stale_agent_rows(self, install_uuid: str, old_id: str, new_id: str,
+                                tenant_id: Optional[str] = None) -> None:
+        """Drop never-used registry rows left under a renamed agent's old names.
+
+        Approving an agent under a name it later gave up leaves a registration
+        that can never report in. Only a row whose id matches the old or new
+        name (case-insensitive) is a candidate, and it is removed only when it
+        is in the agent's tenant (or has none), is not the agent's own guid,
+        holds no socket or session key, is not a relayed agent and has never
+        been seen, so a live or other tenant's record is never touched.
+        """
+        names = {n.upper() for n in (old_id, new_id) if n}
+        state = self.state.system_state
+        ids = set(state.get("module_metadata") or {}) | set(state.get("approved_modules") or {}) \
+            | set(state.get("known_modules") or [])
+        keys = set((self.key_manager.keys or {}).keys())
+        seen = dict(self.heartbeat.last_seen or {})
+        relayed = {str(r).upper() for r in self._relayed_agent_ids()}
+        # A relayed agent is tracked under "<spoke pk>:<agent pk>" heartbeat keys.
+        seen_tails = {str(k).rsplit(":", 1)[-1].upper() for k, v in seen.items() if v}
+        for sid in sorted(ids):
+            if sid == install_uuid or str(sid).upper() not in names:
+                continue
+            row = (state.get("module_metadata") or {}).get(sid) or {}
+            # A row that records another machine's install uuid is not ours.
+            if row.get("install_uuid") and row["install_uuid"] != install_uuid:
+                continue
+            row_tenant = row.get("tenant_id")
+            if row_tenant and not _access.same_tenant(row_tenant, tenant_id):
+                continue
+            pk = self._primary_key(sid)
+            if sid in self.active_connections or pk in self.active_connections \
+                    or sid in keys or pk in keys or seen.get(sid) or seen.get(pk) \
+                    or str(sid).upper() in relayed or str(sid).upper() in seen_tails:
+                continue
+            self.approved_modules.pop(pk, None)
+            # save=False: this runs on the relay path, so no synchronous disk write.
+            self.state.remove_module(sid, save=False)
+            logger.info("[identity] removed stale registration %s after agent "
+                        "%s was renamed to %s", sid, old_id, new_id)
 
     async def _rename_agent_task(self, agent_id: str, install_uuid: str,
                                  spoke_id: str, desired: str, base: str) -> None:
