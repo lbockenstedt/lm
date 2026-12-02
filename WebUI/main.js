@@ -4623,7 +4623,9 @@ async function _renderDashboardLists(allSpokes, approvedSpokes, connections) {
 // _statusCols(n) — column count for a footer Module Status list: about 10 rows per
 // column, 1-4 columns, so a long list spreads sideways instead of scrolling off screen.
 function _statusCols(n) {
-    return Math.min(4, Math.max(1, Math.ceil(n / 10)));
+    // Never more columns than fit the viewport (~200px each, 92vw popup).
+    const fit = Math.max(1, Math.floor((window.innerWidth * 0.92 - 16) / 200));
+    return Math.min(4, fit, Math.max(1, Math.ceil(n / 10)));
 }
 
 // _statusGrid(rowsHtml, n) — wrap n status rows in an n-aware multi-column grid.
@@ -4737,6 +4739,13 @@ function renderSpokeIndicators() {
         }).join('');
     }
     // Cap the popup to the viewport; the grid widens it, so scrolling is the last resort.
+    // Pinned to the viewport's right edge, flush above the footer (no hover gap),
+    // so it can't run off the left edge and the scrollbar stays reachable.
+    const _ft = document.querySelector('footer');
+    tooltipEl.style.position = 'fixed';
+    tooltipEl.style.right = '8px';
+    tooltipEl.style.bottom = ((_ft && _ft.offsetHeight) || 32) + 'px';
+    tooltipEl.style.marginBottom = '0';
     tooltipEl.style.maxWidth = '92vw';
     tooltipEl.style.maxHeight = '70vh';
     tooltipEl.style.overflowY = 'auto';
