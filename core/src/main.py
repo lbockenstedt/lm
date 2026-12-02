@@ -6236,11 +6236,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
 
         # A tenant-assigned (non-shared) agent takes the id <TENANT>-<base id>.
         if agent_id and _agent_uuid:
-            _cs = ((self.state.system_state.get("agent_config") or {})
-                   .get(agent_pk, {}).get("client_simulation") or {})
-            _tid = _cs.get("tenant_id")
-            if _tid and not _access.tenant_is_shared(_tid):
-                self._maybe_rename_agent(agent_id, _agent_uuid, spoke_id, _tid)
+            self._rename_agent_for_tenant(agent_id, _agent_uuid, spoke_id, agent_pk)
 
         # Log the relay at debug.
         logger.debug(f"Relayed message from Agent {agent_id} via Spoke {spoke_id}: {original_msg.get('payload', {}).get('type')}")
