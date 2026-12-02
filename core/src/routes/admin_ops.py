@@ -928,7 +928,8 @@ def register(app, hub, ctx):
             logger.exception("admin_ops: mtls-reprovision failed for %s", sid)
             raise HTTPException(status_code=500, detail=str(e))
         logger.warning("admin_ops: mtls-reprovision driven via loopback for %s → %s", sid, result)
-        return {"spoke_id": sid, **(result or {})}
+        # Enrollment is armed even when issuance now failed (offline spoke): it enrolls on its next connect.
+        return {"spoke_id": sid, "enrollment_armed": True, **(result or {})}
 
     # Trigger the fleet self-update (pull repos, update hub and spokes).
     @app.post("/admin/ops/self-update")

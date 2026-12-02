@@ -334,7 +334,7 @@ function lmToggleSpokeAgentActionMenu(triggerEl, itemKey) {
 
     // Re-arm mTLS enrollment + reissue the hub client cert (cert-identity-mismatch
     // after a reinstall). Hub-connected spokes/agents only; admin-gated server-side.
-    if (item.approved && !item.decommissioned && (item.kind === 'spoke' || item.kind === 'generic-agent')) {
+    if (item.approved && !item.decommissioned && !item.roleName && (item.kind === 'spoke' || item.kind === 'generic-agent')) {
         actions.push({
             label: 'Reprovision Cert',
             icon: '🔐',
