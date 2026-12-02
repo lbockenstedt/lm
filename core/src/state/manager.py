@@ -506,7 +506,7 @@ class StateManager:
         self.system_state.setdefault("module_names", {})[module_id] = module_metadata[module_id]["display_name"]
         self._mark_dirty()
 
-    def remove_module(self, module_id: str):
+    def remove_module(self, module_id: str, save: bool = True):
         """Symmetric counterpart to register_module: drop a spoke/agent and all
         of its persisted metadata. Used by the "Delete" action in Setup → Spokes
         & Agents to remove a dead/unwanted registration entirely."""
@@ -524,7 +524,11 @@ class StateManager:
         ds = self.system_state.get("decommissioned_spokes", [])
         if module_id in ds:
             ds.remove(module_id)
-        self.save_state()
+        # An event-loop caller passes save=False and lets the deferred writer persist.
+        if save:
+            self.save_state()
+        else:
+            self._mark_dirty()
 
     # ── Decommission (soft retire) ─────────────────────────────────────────
     # See the system_state["decommissioned_*"] comment for semantics. Spokes +
