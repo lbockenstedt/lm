@@ -124,6 +124,7 @@ from .helpers import (  # noqa: F401
     _usb_dev_vidpid, _reclassify_host_usb, _usb_keys_summary,
     _usb_structure_dump, _usb_provisioning_status_payload,
     _cached_command_queue,
+    _merge_command_queues,
     bridge_undeliverable_message,
 )
 
@@ -1092,14 +1093,59 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
                 off[sid] = off.get(sid, True) and disabled
         return {sid for sid, all_off in off.items() if all_off}
 
-    async def _cs_forward_all(tenant_id: str, cmd_type: str, payload: dict,
-                              timeout: float = 15.0, skip_disabled: bool = False) -> list:
-        """Forward a CS_* command to EVERY Client-Sim spoke bound to the tenant,
-        concurrently. Returns ``[(spoke_id, data|None)]`` — a failed/absent spoke
-        yields None so callers merge what they got (tenant-wide aggregation for a
-        multi-spoke tenant, e.g. cs-svr-02/03/04). Empty list = no spokes.
-        ``skip_disabled`` leaves out spokes whose servers all have Client-Sim
-        off, so fleet commands aren't queued for servers that will never run them."""
+    async def _cs_forward_queue_edit(tenant_id: str, cmd_type: str, payload: dict) -> dict:
+        """Send a command-queue edit (delete / clear) to EVERY Client-Sim spoke of
+        the tenant: each spoke holds only the commands for its own agents, so the
+        elected spoke alone cannot reach the rest. A spoke that does not hold the
+        command answers ERROR, so the edit succeeds when at least one spoke
+        applied it; otherwise the first refusal is raised like ``_cs_forward``."""
+        # A tenant is required: no tenant would fan out to every tenant's spokes.
+        if not tenant_id:
+            raise HTTPException(status_code=400, detail="select a tenant first")
+        results = await _cs_forward_all(tenant_id, cmd_type, payload)
+        if not results:
+            raise HTTPException(status_code=503, detail="No spoke connected")
+        # Split the replies into applied, "not mine" (a spoke that does not hold
+        # the command answers ERROR) and failed (no reply, or a timeout).
+        ok, refused, failed = [], [], []
+        for sid, d in results:
+            if not isinstance(d, dict):
+                failed.append(sid)
+            elif d.get("status") != "ERROR":
+                ok.append(d)
+            elif not (cmd_type == "CS_DELETE_COMMAND"
+                      and str(d.get("message") or "").strip().lower() == "command not found"):
+                # A timeout, an older spoke's "Unknown command" or any refusal
+                # leaves commands in place. Only a delete may be answered
+                # "command not found" (the cs spoke's reply) by a spoke that
+                # does not hold the command.
+                failed.append(sid)
+            else:
+                refused.append(d)
+        if not ok:
+            if failed:
+                raise HTTPException(status_code=504 if refused == [] else 502,
+                                    detail=f"{cmd_type} failed on {len(failed)} spoke(s)")
+            raise HTTPException(status_code=404, detail=str(refused[0].get("message") or "refused"))
+        merged = dict(ok[0])
+        for key in ("cleared", "removed"):
+            if any(key in d for d in ok):
+                merged[key] = sum(int(d.get(key) or 0) for d in ok)
+        # An edit is only complete when every spoke answered: a command may
+        # still sit on the spoke that did not, so report it as an error (the
+        # WebUI shows the message) rather than a success.
+        if failed:
+            names = ", ".join(hub._spoke_label(sid) if hasattr(hub, "_spoke_label") else sid
+                              for sid in failed)
+            raise HTTPException(
+                status_code=502,
+                detail=f"{cmd_type}: applied on {len(ok)} spoke(s) but {names} did not answer; "
+                       "retry once it is back")
+        return merged
+
+    def _cs_spoke_ids(tenant_id: str) -> list:
+        """Every Client-Sim spoke bound to the tenant (plural lookup, falling
+        back to the elected spoke). Empty list = no spokes."""
         # Prefer the plural spoke lookup.
         sids: list = []
         get_spokes = getattr(hub, "get_client_sim_spokes", None)
@@ -1112,6 +1158,17 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         if not sids:
             sid = hub.get_client_sim_spoke(tenant_id) if hasattr(hub, "get_client_sim_spoke") else None
             sids = [sid] if sid else []
+        return sids
+
+    async def _cs_forward_all(tenant_id: str, cmd_type: str, payload: dict,
+                              timeout: float = 15.0, skip_disabled: bool = False) -> list:
+        """Forward a CS_* command to EVERY Client-Sim spoke bound to the tenant,
+        concurrently. Returns ``[(spoke_id, data|None)]`` — a failed/absent spoke
+        yields None so callers merge what they got (tenant-wide aggregation for a
+        multi-spoke tenant, e.g. cs-svr-02/03/04). Empty list = no spokes.
+        ``skip_disabled`` leaves out spokes whose servers all have Client-Sim
+        off, so fleet commands aren't queued for servers that will never run them."""
+        sids = _cs_spoke_ids(tenant_id)
         if skip_disabled:
             off = _cs_spokes_all_disabled()
             sids = [s for s in sids if s not in off]
@@ -5439,30 +5496,46 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
     @app.get("/sim/api/{tenant}/proxmx/commands")
     async def cs_list_commands(tenant: str, tenant_id: str = Depends(get_tenant_id),
                                live: bool = False):
-        """List the spoke's command queue (cached unless live=1)."""
-        # Find the spoke; none means an empty list.
-        sid = hub.get_client_sim_spoke(tenant_id) if hasattr(hub, "get_client_sim_spoke") else None
-        if not sid:
+        """List the tenant's command queue, merged across every Client-Sim spoke
+        bound to it (cached unless live=1). Each spoke holds the commands filed
+        under the agents connected to it, so reading only the elected broker's
+        queue hid the rest."""
+        # Find the spokes; no tenant (admin without a selection) or none means
+        # an empty list, never every tenant's queue.
+        sids = _cs_spoke_ids(tenant_id) if tenant_id else []
+        if not sids:
             return {"commands": [], "spoke_connected": False}
-        # Serve from the cached CS_TELEMETRY payload (the cs spoke includes its
-        # command queue in every ~10s telemetry frame) so the VM Server →
-        # Command Queue view loads instantly instead of a live 15s
-        # request_response that stalls when the spoke is busy. The WebUI passes
-        # live=1 after a Send/Delete/Clear (the spoke just responded, so the
-        # round-trip is fast) to reflect the mutation immediately; cold start
-        # (no cached queue yet) also falls back to the live fetch.
-        if not live:
-            cq = _cached_command_queue(hub, sid)
-            if cq is not None:
-                return {"commands": cq, "spoke_connected": True}
-        # Live fetch; transport errors give 502.
-        try:
-            result = await hub.request_response(sid, "CS_GET_COMMANDS", {}, timeout=15.0)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"list failed: {exc}")
-        # Unwrap the reply and return it.
-        data = result.get("payload", {}).get("data", result) if isinstance(result, dict) else result
-        return data if isinstance(data, dict) else {"commands": []}
+        # Serve each spoke's queue from its cached CS_TELEMETRY payload (the cs
+        # spoke includes its command queue in every ~10s telemetry frame) so the
+        # VM Server → Command Queue view loads instantly instead of a live 15s
+        # request_response that stalls when a spoke is busy. The WebUI passes
+        # live=1 after a Send/Delete/Clear to reflect the mutation immediately;
+        # only a spoke with no cached queue (cold start) or a live request is
+        # fetched live, so one unreachable spoke never hides the others' queues.
+        queues, live_sids = [], []
+        for sid in sids:
+            cq = None if live else _cached_command_queue(hub, sid)
+            if cq is None:
+                live_sids.append(sid)
+            else:
+                queues.append(cq)
+        unreachable = 0
+        if live_sids:
+            results = await asyncio.gather(*[
+                hub.request_response(sid, "CS_GET_COMMANDS", {}, timeout=15.0)
+                for sid in live_sids], return_exceptions=True)
+            for r in results:
+                d = r.get("payload", {}).get("data", r) if isinstance(r, dict) else None
+                if isinstance(d, dict) and d.get("status") != "ERROR" and isinstance(d.get("commands"), list):
+                    queues.append(d["commands"])
+                else:
+                    unreachable += 1
+        if not queues:
+            raise HTTPException(status_code=502, detail="list failed: no spoke answered")
+        out = {"commands": _merge_command_queues(queues), "spoke_connected": True}
+        if unreachable:
+            out["unreachable_spokes"] = unreachable
+        return out
 
     @app.get("/sim/api/{tenant}/cs-bridge-status")
     async def cs_bridge_status(tenant: str, tenant_id: str = Depends(get_tenant_id)):
@@ -5836,9 +5909,9 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
     @app.delete("/sim/api/{tenant}/proxmx/commands")
     async def cs_clear_commands(tenant: str, target: str = "",
                                 tenant_id: str = Depends(get_tenant_id)):
-        """Clear the spoke's command queue, optionally for one target only."""
-        # Forward to the spoke.
-        return await _cs_forward(tenant_id, "CS_CLEAR_COMMANDS", {"target": target or ""})
+        """Clear the tenant's command queue on every cs spoke, optionally for one target only."""
+        # Forward to every spoke.
+        return await _cs_forward_queue_edit(tenant_id, "CS_CLEAR_COMMANDS", {"target": target or ""})
 
     @app.delete("/sim/api/{tenant}/proxmx/commands/pending")
     async def cs_expire_pending(tenant: str, target: str,
@@ -5849,15 +5922,15 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         # The target is required.
         if not target:
             raise HTTPException(status_code=400, detail="missing 'target'")
-        # Forward to the spoke.
-        return await _cs_forward(tenant_id, "CS_CLEAR_COMMANDS", {"target": target})
+        # Forward to every spoke.
+        return await _cs_forward_queue_edit(tenant_id, "CS_CLEAR_COMMANDS", {"target": target})
 
     @app.delete("/sim/api/{tenant}/proxmx/commands/{cmd_id}")
     async def cs_delete_command(tenant: str, cmd_id: str,
                                 tenant_id: str = Depends(get_tenant_id)):
-        """Remove a single queued command (per-row delete)."""
-        # Forward to the spoke.
-        return await _cs_forward(tenant_id, "CS_DELETE_COMMAND", {"id": cmd_id})
+        """Remove a single queued command (per-row delete) from whichever spoke holds it."""
+        # Forward to every spoke.
+        return await _cs_forward_queue_edit(tenant_id, "CS_DELETE_COMMAND", {"id": cmd_id})
 
     @app.post("/sim/api/{tenant}/usb-vidpids")
     async def cs_usb_vidpids(request: Request, tenant: str,
