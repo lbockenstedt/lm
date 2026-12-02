@@ -538,6 +538,7 @@ async def _perform_agent_approval(hub, spoke_id: str, agent_id: str,
     _req_pk = hub._primary_key(spoke_id) if spoke_id else None
     if (_resolved and _req_pk and _req_pk != hub._primary_key(target_spoke)
             and (_req_pk in hub.active_connections
+                 or _req_pk in hub.state.system_state.get("module_metadata", {})
                  or spoke_id in hub.state.system_state.get("module_metadata", {}))):
         try:
             requested_relay = await _deliver_agent_approval(hub, spoke_id, agent_id)

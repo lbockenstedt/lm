@@ -298,3 +298,15 @@ def test_requested_spoke_relay_failure_is_reported(monkeypatch):
     hub.active_connections = {"spoke-2": object()}
     summary = _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
     assert summary["requested_spoke_relay"] == "failed"
+
+
+def test_offline_requested_spoke_known_by_primary_key_is_queued(monkeypatch):
+    """The operator may name the spoke by its original id while the hub keys its
+    metadata by the GUID primary key; the offline spoke must still be queued."""
+    sent = _record_deliveries(monkeypatch)
+    hub = FakeHub()
+    hub._primary_key = lambda sid: {"old-id": "guid-2"}.get(sid, sid)
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.state.system_state["module_metadata"] = {"guid-2": {}}
+    _run(_perform_agent_approval(hub, "old-id", "agent-1"))
+    assert sent == ["spoke-1", "old-id"]
