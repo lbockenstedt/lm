@@ -143,10 +143,13 @@ def test_failed_rename_is_retried_after_the_gap():
     assert "agent_base_ids" not in hub.state.system_state
 
 
-def test_drop_stale_aliases_keeps_only_the_new_name():
+def test_old_aliases_dropped_once_the_renamed_agent_reconnects():
     hub = _Hub()
+    _rename(hub)
     hub.agent_id_alias.update({"pxmx": "u1", "LRB-pxmx": "u1", "keep": "u2"})
-    hub._drop_stale_agent_aliases("u1", "LRB-pxmx")
+    hub._rename_agent_for_tenant("pxmx", "u1", "spoke-lrb", "u1")
+    assert "pxmx" in hub.agent_id_alias                 # not yet on the new id
+    hub._rename_agent_for_tenant("LRB-pxmx", "u1", "spoke-lrb", "u1")
     assert hub.agent_id_alias == {"LRB-pxmx": "u1", "keep": "u2"}
 
 

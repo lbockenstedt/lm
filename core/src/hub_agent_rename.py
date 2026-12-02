@@ -52,7 +52,7 @@ class HubAgentRenameMixin:
         st = getattr(self, "_agent_rename_st", None)
         if st is None:
             st = {"seen": {}, "last": {}, "inflight": set(),
-                  "unsupported": set(), "logged": {}}
+                  "unsupported": set(), "logged": {}, "renamed": {}}
             self._agent_rename_st = st
         return st
 
@@ -133,6 +133,25 @@ class HubAgentRenameMixin:
         asyncio.create_task(self._rename_agent_task(
             agent_id, install_uuid, spoke_id, desired, base))
 
+    def _rename_agent_for_tenant(self, agent_id: str, install_uuid: str,
+                                 spoke_id: str, agent_pk: str) -> None:
+        """Rename the agent when its own config puts it in a non-shared tenant."""
+        import access as _access
+        # The agent reconnected under the id the hub gave it: free its old names
+        # so another machine can use the plain id.
+        renamed = self._agent_rename_state()["renamed"]
+        if renamed.get(install_uuid) == agent_id:
+            del renamed[install_uuid]
+            alias = self.agent_id_alias
+            for name in [n for n, g in alias.items()
+                         if g == install_uuid and n != agent_id]:
+                del alias[name]
+        cs = ((self.state.system_state.get("agent_config") or {})
+              .get(agent_pk, {}).get("client_simulation") or {})
+        tid = cs.get("tenant_id")
+        if tid and not _access.tenant_is_shared(tid):
+            self._maybe_rename_agent(agent_id, install_uuid, spoke_id, tid)
+
     async def _rename_agent_task(self, agent_id: str, install_uuid: str,
                                  spoke_id: str, desired: str, base: str) -> None:
         """Send SET_AGENT_ID through the spoke relay and record the outcome."""
@@ -150,6 +169,7 @@ class HubAgentRenameMixin:
                 # Keep the base so a later tenant change prefixes it afresh.
                 self.state.system_state.setdefault("agent_base_ids", {})[install_uuid] = base
                 self.state._mark_dirty()
+                st["renamed"][install_uuid] = desired
                 self.record_spoke_event(spoke_id, "agent_renamed",
                                         f"agent {agent_id} → {desired}")
             elif "unknown command" in message.lower():
