@@ -4620,6 +4620,17 @@ async function _renderDashboardLists(allSpokes, approvedSpokes, connections) {
     }
 }
 
+// _statusCols(n) — column count for a footer Module Status list: about 10 rows per
+// column, 1-4 columns, so a long list spreads sideways instead of scrolling off screen.
+function _statusCols(n) {
+    return Math.min(4, Math.max(1, Math.ceil(n / 10)));
+}
+
+// _statusGrid(rowsHtml, n) — wrap n status rows in an n-aware multi-column grid.
+function _statusGrid(rowsHtml, n) {
+    return `<div class="grid gap-x-8" style="grid-template-columns:repeat(${_statusCols(n)},minmax(190px,auto))">${rowsHtml}</div>`;
+}
+
 function renderSpokeIndicators() {
     const hubDot = document.getElementById('hub-status-dot');
     const moduleDot = document.getElementById('module-status-dot');
@@ -4721,11 +4732,15 @@ function renderSpokeIndicators() {
             if (!inGroup.length) return '';
             return `<div class="mt-2 pt-2 border-t border-white/15">
             <div class="text-xs opacity-60 mb-1">${esc(label)}</div>
-            ${inGroup.map(row).join('')}
+            ${_statusGrid(inGroup.map(row).join(''), inGroup.length)}
         </div>`;
         }).join('');
     }
-    tooltipEl.innerHTML = tooltipHtml + alertHtml;
+    // Cap the popup to the viewport; the grid widens it, so scrolling is the last resort.
+    tooltipEl.style.maxWidth = '92vw';
+    tooltipEl.style.maxHeight = '70vh';
+    tooltipEl.style.overflowY = 'auto';
+    tooltipEl.innerHTML = _statusGrid(tooltipHtml, statuses.length) + alertHtml;
 }
 
 async function setView(viewId) {
