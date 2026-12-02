@@ -4623,8 +4623,10 @@ async function _renderDashboardLists(allSpokes, approvedSpokes, connections) {
 // _statusCols(n) — column count for a footer Module Status list: about 10 rows per
 // column, 1-4 columns, so a long list spreads sideways instead of scrolling off screen.
 function _statusCols(n) {
-    // Never more columns than fit the viewport (~200px each, 92vw popup).
-    const fit = Math.max(1, Math.floor((window.innerWidth * 0.92 - 16) / 200));
+    // Never more columns than fit left of the status group (~200px each).
+    const _g = document.getElementById('system-status-group');
+    const room = (_g ? _g.getBoundingClientRect().right : window.innerWidth) - 24;
+    const fit = Math.max(1, Math.floor(room / 200));
     return Math.min(4, fit, Math.max(1, Math.ceil(n / 10)));
 }
 
@@ -4739,14 +4741,11 @@ function renderSpokeIndicators() {
         }).join('');
     }
     // Cap the popup to the viewport; the grid widens it, so scrolling is the last resort.
-    // Pinned to the viewport's right edge, flush above the footer (no hover gap),
-    // so it can't run off the left edge and the scrollbar stays reachable.
-    const _ft = document.querySelector('footer');
-    tooltipEl.style.position = 'fixed';
-    tooltipEl.style.right = '8px';
-    tooltipEl.style.bottom = ((_ft && _ft.offsetHeight) || 32) + 'px';
+    // Stays anchored to the status group (so the hover path is unbroken); no gap
+    // above the footer, and the width never exceeds the room left of the group.
     tooltipEl.style.marginBottom = '0';
-    tooltipEl.style.maxWidth = '92vw';
+    const _grp = document.getElementById('system-status-group');
+    tooltipEl.style.maxWidth = Math.max(220, (_grp ? _grp.getBoundingClientRect().right : window.innerWidth) - 8) + 'px';
     tooltipEl.style.maxHeight = '70vh';
     tooltipEl.style.overflowY = 'auto';
     tooltipEl.innerHTML = _statusGrid(tooltipHtml, statuses.length) + alertHtml;
