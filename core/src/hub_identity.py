@@ -989,16 +989,6 @@ class HubIdentityMixin:
         # — same box, same install_uuid). Mirrors _arm_guid_primary.
         if install_uuid:
             self._arm_agent_guid_primary(new_id, install_uuid, parent_spoke_id)
-            # A renamed agent leaves its old names behind; free them so another
-            # machine can use the plain id.
-            if self.agent_id_alias.get(new_id) == install_uuid:
-                self._drop_stale_agent_aliases(install_uuid, new_id)
-
-    def _drop_stale_agent_aliases(self, install_uuid: str, keep_name: str) -> None:
-        """Forget the old names of a renamed agent so another machine can use them."""
-        alias = self.agent_id_alias
-        for name in [n for n, g in alias.items() if g == install_uuid and n != keep_name]:
-            del alias[name]
 
     def _migrate_agent_identity(self, old_id: str, new_id: str,
                                 parent_spoke_id: Optional[str]) -> None:

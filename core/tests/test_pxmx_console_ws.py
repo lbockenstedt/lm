@@ -66,6 +66,18 @@ class _FakeHub:
         self.simulations_cache = {}
         self.active_connections = set()
 
+    def _rename_agent_for_tenant(self, *a, **k):
+        pass
+
+    def _agent_id_collides(self, *a, **k):
+        return False
+
+    def _note_agent_uuid_seen(self, *a, **k):
+        pass
+
+    def _maybe_rename_agent(self, *a, **k):
+        pass
+
     def get_vnc_session(self, sid):
         return self._vnc.get(sid)
 

@@ -41,6 +41,20 @@ class _FakeState:
         return "tenant-A"
 
 
+class _NoRename:
+    def _rename_agent_for_tenant(self, *a, **k):
+        pass
+
+    def _agent_id_collides(self, *a, **k):
+        return False
+
+    def _note_agent_uuid_seen(self, *a, **k):
+        pass
+
+    def _maybe_rename_agent(self, *a, **k):
+        pass
+
+
 class _FakeHub:
     """Minimal hub: real relay methods bound on, ``request_response`` blocks
     on ``relay_block`` (simulating a cs spoke that never replies — exactly the
@@ -101,6 +115,9 @@ class _FakeHub:
 
 
 def _bind(hub):
+    for _n in ("_agent_id_collides", "_note_agent_uuid_seen", "_maybe_rename_agent",
+               "_rename_agent_for_tenant"):
+        setattr(hub, _n, getattr(_NoRename, _n).__get__(hub))
     """Bind the real LabManagerHub relay methods onto the fake hub."""
     hub._handle_agent_relay_up = LabManagerHub._handle_agent_relay_up.__get__(hub)
     hub._inherit_agent_tenant = LabManagerHub._inherit_agent_tenant.__get__(hub)
