@@ -1959,6 +1959,24 @@ def tenant_has_own_nac(hub, tenant_id) -> bool:
     return tenant_has_own_spoke(hub, t, "nac")
 
 
+def tenant_has_own_storage(hub, tenant_id) -> bool:
+    """``tenant_id`` has its own TrueNAS: a ``truenas_appliances`` record
+    stamped with the tenant (bound to any spoke or to none) or a storage spoke
+    bound to it. Such a tenant no longer sees the shared TrueNAS, the way
+    ``tenant_has_own_nac`` counts ClearPass records."""
+    # Admin, shared, or blank tenants never own a TrueNAS.
+    t = _norm_tenant_id(tenant_id)
+    if not t or t == ADMIN_TENANT_ID or tenant_is_shared(t):
+        return False
+    # Any appliance record of this tenant?
+    gc = _dict_attr(getattr(hub, "state", None), "system_state").get("global_config")
+    for rec in (gc.get("truenas_appliances") if isinstance(gc, dict) else None) or []:
+        if isinstance(rec, dict) and _norm_tenant_id(rec.get("tenant_id")) == t:
+            return True
+    # Or a storage spoke of its own.
+    return tenant_has_own_spoke(hub, t, "storage")
+
+
 def firewall_dhcp_prefixes(hub, tenant_id, prefixes):
     """The prefixes global search's firewall DHCP leg filters on. A shared
     firewall serves the common routing domain (``shared_slice_prefixes``), so a
@@ -2012,6 +2030,8 @@ def tenant_left_shared(hub, tenant_id, module_type) -> bool:
         return tenant_has_own_firewall(hub, tenant_id)
     if mt == "nac":
         return tenant_has_own_nac(hub, tenant_id)
+    if mt == "storage":
+        return tenant_has_own_storage(hub, tenant_id)
     return tenant_has_own_spoke(hub, tenant_id, module_type)
 
 

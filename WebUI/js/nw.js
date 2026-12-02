@@ -2222,7 +2222,7 @@ async function loadTruenasData(subMenu) {
 
         let fleet = [];
         try {
-            const dr = await fetch(`/api/truenas/appliances`);
+            const dr = await fetch(`/api/truenas/appliances${tenantQs}`);
             if (dr.ok) fleet = _fleetRows(await dr.json());
         } catch (e) { /* spoke down handled below */ }
         if (!fleet.length) {
