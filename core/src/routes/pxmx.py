@@ -609,17 +609,21 @@ def bust_pxmx_agents_cache():
 
 def _agents_cache_for_scope(scope_key):
     """Return the full or tenant-specific agent roster cache."""
+    # Keep unscoped callers on the persisted full-roster cache.
     if scope_key is None:
         return _AGENTS_CACHE
+    # Normalize the key and reuse an existing per-tenant entry.
     key = str(scope_key)
     cache = _AGENTS_SCOPED_CACHE.get(key)
     if cache is None:
+        # Seed a cold tenant entry from the complete warm-start cache when available.
         cache = {
             "data": _AGENTS_CACHE["data"],
             "ts": _AGENTS_CACHE["ts"],
             "refreshing": False,
         }
         _AGENTS_SCOPED_CACHE[key] = cache
+        # Bound cache growth without evicting entries with a refresh in flight.
         _prune(
             _AGENTS_SCOPED_CACHE,
             _TTL_CACHE_MAX,
