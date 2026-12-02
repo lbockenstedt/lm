@@ -28,7 +28,8 @@
 #                  inherits this template's PSK (carryover).
 #   --reset-identity  Re-install without carrying over this box's SPOKE_SECRET,
 #                  HUB_SECRET and INSTALL_UUID (LOADED_ROLES is kept); pass
-#                  --secret/--hub-secret for new values. The hub keys approval by
+#                  --secret/--hub-secret for new values; the old mTLS client
+#                  cert/key are deleted so the hub can issue a new one. The hub keys approval by
 #                  --id, so the SAME --id is recorded as a "reimaged" spoke and
 #                  stays approved; use a NEW --id (or remove the spoke in the hub
 #                  first) to onboard as a new, pending spoke.
@@ -467,7 +468,14 @@ done
 INSTALL_UUID_LINE=""
 if [[ -f "$ENV_FILE" ]]; then
     if [[ "$RESET_IDENTITY" == true ]]; then
-        echo "Resetting identity (--reset-identity): secrets and install UUID are not preserved. Use a new --id to register as a new spoke."
+        # A client cert is issued for the old identity; left behind it is refused as
+        # cert-identity-mismatch, so drop it and let the hub issue one for the new one.
+        _stale_certs() { find "$INSTALL_DIR" -maxdepth 3 -type f \( -name 'mtls-hub-client.*' -o -name 'mtls-client.*' \) -path '*/certs/*'; }
+        _stale_certs | while IFS= read -r _f; do rm -f "$_f"; done
+        if [[ -n "$(_stale_certs)" ]]; then
+            echo "❌ --reset-identity could not delete the old mTLS client cert(s):"; _stale_certs; exit 1
+        fi
+        echo "Resetting identity (--reset-identity): secrets and install UUID are not preserved. Use a new --id to register as a new spoke. Stale mTLS client certs are removed."
     fi
     if [[ "$RESET_IDENTITY" != true ]] && grep -q "^SPOKE_SECRET=" "$ENV_FILE"; then
         EXISTING=$(grep "^SPOKE_SECRET=" "$ENV_FILE" | cut -d= -f2-)

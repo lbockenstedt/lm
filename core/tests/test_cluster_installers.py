@@ -425,17 +425,25 @@ def test_dhcp_installer_demo_subnet_strip_tolerates_empty_or_bad_conf():
 
 
 def test_agent_installer_reset_identity_drops_secrets_but_keeps_roles(tmp_path):
-    """--reset-identity must skip the preserve block for secrets and INSTALL_UUID, not for LOADED_ROLES."""
+    """--reset-identity skips preserving secrets and INSTALL_UUID (not LOADED_ROLES) and deletes old mTLS client certs."""
     import subprocess
     src = _read(os.path.join(ROOT, "agent", "install_agent.sh"))
     start = src.index('INSTALL_UUID_LINE=""\nif [[ -f "$ENV_FILE" ]]')
     block = src[start:src.index("\nfi\n", src.index("Preserving existing install UUID")) + 4]
     env = tmp_path / ".env"
     env.write_text("SPOKE_SECRET=old\nHUB_SECRET=oldhub\nINSTALL_UUID=u-1\nLOADED_ROLES=simulation\n")
+    certs = tmp_path / "cs" / "certs"
+    certs.mkdir(parents=True)
+    for n in ("mtls-hub-client.crt", "mtls-hub-client.key", "mtls-client.crt", "mtls-client.key", "hub.crt"):
+        (certs / n).write_text("x")
     out = {}
     for flag in ("false", "true"):
-        script = f'ENV_FILE={env}; RESET_IDENTITY={flag}; SPOKE_SECRET=; HUB_SECRET=; STARTUP_ROLES_CSV=\n{block}\n' \
+        script = f'INSTALL_DIR={tmp_path}; ENV_FILE={env}; RESET_IDENTITY={flag}; SPOKE_SECRET=; HUB_SECRET=; STARTUP_ROLES_CSV=\n{block}\n' \
                  'echo "$SPOKE_SECRET|$HUB_SECRET|$INSTALL_UUID_LINE|$STARTUP_ROLES_CSV"\n'
         out[flag] = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+        if flag == "false":
+            assert (certs / "mtls-hub-client.crt").exists()
     assert out["false"] == "old|oldhub|INSTALL_UUID=u-1|simulation"
     assert out["true"] == "|||simulation"
+    # The old client cert/key go; the server cert stays.
+    assert sorted(p.name for p in certs.iterdir()) == ["hub.crt"]
