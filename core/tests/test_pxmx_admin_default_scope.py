@@ -53,6 +53,7 @@ def _hub():
         state=_State(),
         get_all_spokes_by_type=lambda t: (["s_lrb", "s_shared", "s_none"]
                                           if t == "hypervisor" else []),
+        get_hypervisor_spokes_for_tenant=lambda _tid: ["s_lrb", "s_shared", "s_none"],
     )
 
 
@@ -62,6 +63,7 @@ def _seeded(monkeypatch):
     without needing a live spoke fan-out."""
     monkeypatch.setattr(access, "_SHARED_TENANT_ID", "sharedtenant", raising=False)
     monkeypatch.setattr(pxmx, "_offline_relay_agents", lambda hub, ids: [])
+    pxmx._AGENTS_SCOPED_CACHE.clear()
     monkeypatch.setitem(pxmx._AGENTS_CACHE, "data", {
         "agents": list(_AGENTS), "pending_agents": [], "spoke_connected": True,
     })

@@ -35,6 +35,10 @@ class _State:
         }
         self.tenant_state = {"tenants": {"acme": {"name": "Acme"}}}
 
+    def is_agent_decommissioned(self, _agent_id):
+        """Return the active state used by live-roster fixtures."""
+        return False
+
     def tenant_key(self, tenant_id):
         """Resolve only a stored tenant or the built-in Admin tenant."""
         tenant_id = str(tenant_id or "").strip()
@@ -76,6 +80,11 @@ class _Hub:
             "pxmx-spoke": "hypervisor", "cs-spoke": "simulation",
         }
         self.agent_info = {}
+        self.agent_aliases = {}
+        self.heartbeat = SimpleNamespace(
+            last_seen={},
+            get_status=lambda _key: SimpleNamespace(value="RED"),
+        )
         self.pushes = []
         self.queried_spokes = []
         self.scoped_spoke_queries = []
@@ -84,7 +93,7 @@ class _Hub:
 
     def _agent_primary_key(self, agent_id):
         """Use agent IDs directly as primary keys."""
-        return agent_id
+        return self.agent_aliases.get(agent_id, agent_id)
 
     def _primary_key(self, spoke_id):
         """Use spoke IDs directly as primary keys."""
@@ -101,6 +110,10 @@ class _Hub:
         """Return only the selected tenant's visible, approved agent spokes."""
         self.scoped_spoke_queries.append(tenant_id)
         return ["pxmx-spoke", "cs-spoke"] if tenant_id == "acme" else []
+
+    def get_spoke_events(self, *_args, **_kwargs):
+        """Return no identity events for the pairing fixtures."""
+        return []
 
     async def request_response(self, spoke_id, command, payload, timeout=15.0):
         """Return the one live agent hosted by each connected spoke."""
@@ -140,6 +153,8 @@ class _Hub:
 def _client(monkeypatch, hub, admin=True, session=None):
     """Register PXMX routes with a fixed session and explicit admin policy."""
     monkeypatch.setattr(access, "_SHARED_TENANT_ID", "shared", raising=False)
+    pxmx._AGENTS_CACHE.update(data=None, ts=0.0, refreshing=False)
+    pxmx._AGENTS_SCOPED_CACHE.clear()
     app = FastAPI()
     app.state.hub = hub
     async def _filter_tenant(request, data, module, ip_fields, explicit=None, **kwargs):
@@ -204,6 +219,44 @@ def test_pair_discovery_does_not_query_or_depend_on_other_tenant_spokes(monkeypa
     assert hub.scoped_spoke_queries == ["acme", "acme"]
     assert hub.queried_spokes
     assert "other-tenant-spoke" not in hub.queried_spokes
+
+
+def test_remote_usb_roster_queries_only_tenant_visible_spokes(monkeypatch):
+    """The pairing form never refreshes GET_AGENTS from another tenant's spoke."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    assert hub.scoped_spoke_queries == ["acme"]
+    assert set(hub.queried_spokes) == {"pxmx-spoke", "cs-spoke"}
+    assert "other-tenant-spoke" not in hub.queried_spokes
+
+
+def test_allowlist_refresh_uses_relay_alias_after_agent_guid_migration(monkeypatch):
+    """Revocation pushes target the relay-visible name, not the GUID primary key."""
+    import asyncio
+
+    hub = _Hub()
+    hub.agent_aliases = {
+        "exporter": "exporter-guid",
+        "importer": "importer-guid",
+    }
+    initial = hub.state.system_state["agent_config"]
+    hub.state.system_state["agent_config"] = {
+        hub._agent_primary_key(agent_id): config
+        for agent_id, config in initial.items()
+    }
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    hub.pushes.clear()
+    hub.simulations_store.devices = []
+
+    result = asyncio.run(pxmx.refresh_remote_usb_allowlist(hub, "acme"))
+
+    assert [item["status"] for item in result] == ["acknowledged", "acknowledged"]
+    assert {item[2]["agent_id"] for item in hub.pushes} == {"exporter", "importer"}
 
 
 def test_pair_delivery_failure_restores_config_and_compensates_both_agents(monkeypatch):

@@ -59,6 +59,7 @@ _USBIP_VIDPID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
 # and a CONCURRENT fan-out (asyncio.gather) so a forced refresh costs
 # max(5s) instead of N×5s. One hub per process → a module-level cache is fine.
 _AGENTS_CACHE: dict = {"data": None, "ts": 0.0, "refreshing": False}
+_AGENTS_SCOPED_CACHE: dict = {}
 _AGENTS_FRESH_S = 5.0    # serve cached payload verbatim while younger than this
 _AGENTS_STALE_S = 30.0   # still servable (background refresh kicks in here)
 # Per-loop lock: a module-level asyncio.Lock() binds to the first event loop
@@ -528,7 +529,7 @@ async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> 
                 config_store[agent_pk] = updated_entry
                 hub.state._mark_dirty()
                 result = await push_remote_usb_agent_config(
-                    hub, updated_entry.get("agent_id") or agent_pk,
+                    hub, updated.get("agent_id") or agent_pk,
                     updated_entry, spoke_id)
             deliveries.append({
                 "agent_id": updated.get("agent_id") or agent_pk,
@@ -599,8 +600,33 @@ def bust_pxmx_agents_cache():
     try:
         _AGENTS_CACHE["data"] = None
         _AGENTS_CACHE["ts"] = 0.0
+        for scoped_cache in _AGENTS_SCOPED_CACHE.values():
+            scoped_cache["data"] = None
+            scoped_cache["ts"] = 0.0
     except Exception:  # noqa: BLE001
         pass
+
+
+def _agents_cache_for_scope(scope_key):
+    """Return the full or tenant-specific agent roster cache."""
+    if scope_key is None:
+        return _AGENTS_CACHE
+    key = str(scope_key)
+    cache = _AGENTS_SCOPED_CACHE.get(key)
+    if cache is None:
+        cache = {
+            "data": _AGENTS_CACHE["data"],
+            "ts": _AGENTS_CACHE["ts"],
+            "refreshing": False,
+        }
+        _AGENTS_SCOPED_CACHE[key] = cache
+        _prune(
+            _AGENTS_SCOPED_CACHE,
+            _TTL_CACHE_MAX,
+            lambda value: value["ts"],
+            keep=lambda value: value["refreshing"],
+        )
+    return cache
 
 
 def _agents_lock() -> "asyncio.Lock":
@@ -926,33 +952,34 @@ def _purge_agent_state(hub, agent_id):
     return dirty
 
 
-async def cached_agents(hub, agent_spokes):
-    """The aggregated agents payload, stale-while-revalidate: served from
-    ``_AGENTS_CACHE`` while younger than ``_AGENTS_STALE_S`` (past
-    ``_AGENTS_FRESH_S`` one background refresh starts); a live fan-out only
-    when there is no servable cache."""
+async def cached_agents(hub, agent_spokes, scope_key=None):
+    """Serve the full or tenant-specific agent roster with stale-while-revalidate."""
+    cache = _agents_cache_for_scope(scope_key)
     # Age of the cached payload (None when there is none).
-    cached = _AGENTS_CACHE["data"]
-    age = (time.time() - _AGENTS_CACHE["ts"]) if cached is not None else None
+    cached = cache["data"]
+    age = (time.time() - cache["ts"]) if cached is not None else None
     # Inside the stale window → serve instantly; past fresh-TTL, kick ONE
     # background refresh (the ``not refreshing`` guard avoids a pile-up).
     if cached is not None and age is not None and age < _AGENTS_STALE_S:
-        if age >= _AGENTS_FRESH_S and not _AGENTS_CACHE["refreshing"]:
-            asyncio.create_task(_maybe_refresh_agents(hub, agent_spokes))
+        if age >= _AGENTS_FRESH_S and not cache["refreshing"]:
+            asyncio.create_task(_maybe_refresh_agents(
+                hub, agent_spokes, scope_key=scope_key))
         return cached
     # No servable cache → forced refresh. The lock serializes concurrent
     # first-loaders into a single fan-out; each re-checks under the lock.
-    return await _maybe_refresh_agents(hub, agent_spokes, force=True) \
+    return await _maybe_refresh_agents(
+        hub, agent_spokes, force=True, scope_key=scope_key) \
         or {"agents": [], "pending_agents": [], "spoke_connected": True}
 
 
-async def _maybe_refresh_agents(hub, agent_spokes, force=False):
+async def _maybe_refresh_agents(hub, agent_spokes, force=False, scope_key=None):
     """Under ``_agents_lock``: serve the cached payload if it's still fresh
     (unless ``force``); otherwise recompute it concurrently and store.
     Serializing here collapses N simultaneous page-loads into a single
     GET_AGENTS fan-out — later waiters re-check under the lock and return the
     just-refreshed payload instead of re-fanning. Returns the served payload
-    (fresh, recomputed, or stale-on-failure). Module-level for testability.
+    (fresh, recomputed, or stale-on-failure). Tenant-scoped calls use a
+    separate entry and refresh only their visible spokes.
 
     ``force`` means "the caller already decided the cache is unservable and
     wants a refresh" — but it does NOT bypass a genuinely-fresh result. If a
@@ -961,33 +988,31 @@ async def _maybe_refresh_agents(hub, agent_spokes, force=False):
     of serializing here. So the fresh-cache re-check below is unconditional."""
     # Only one refresh at a time (per event loop).
     async with _agents_lock():
+        cache = _agents_cache_for_scope(scope_key)
         # A fresh enough cached payload is served as-is.
-        cached = _AGENTS_CACHE["data"]
-        age = (time.time() - _AGENTS_CACHE["ts"]) if cached is not None else None
+        cached = cache["data"]
+        age = (time.time() - cache["ts"]) if cached is not None else None
         if cached is not None and age is not None and age < _AGENTS_FRESH_S:
             return cached
         # Flag the refresh so other callers do not start another one.
-        _AGENTS_CACHE["refreshing"] = True
+        cache["refreshing"] = True
         try:
             # Rebuild the payload from every spoke and store it with a timestamp.
             result = await _aggregate_agents(hub, agent_spokes)
-            _AGENTS_CACHE["data"] = result
-            _AGENTS_CACHE["ts"] = time.time()
-            try:  # warm-start snapshot (off-thread) so the Agents tile seeds on restart
-                # Snapshot writer and hub encryption, so the cache is saved encrypted.
-                from tenant_sharded import snapshot_save
-                from security.encryption import hub_encryption
-                import os as _os
-                # Write the snapshot in a worker thread so the event loop is not blocked by disk
-                # I/O.
-                await asyncio.to_thread(
-                    snapshot_save,
-                    _os.path.join(hub.state.data_dir, "pxmx", "agents_cache.json"),
-                    {"data": result, "ts": _AGENTS_CACHE["ts"]},
-                    encrypt=lambda s: hub_encryption.encrypt(s))
-            # A failed snapshot only costs the warm start; ignore it.
-            except Exception:  # noqa: BLE001
-                pass
+            cache["data"] = result
+            cache["ts"] = time.time()
+            if scope_key is None:
+                try:  # warm-start snapshot for the full fleet roster
+                    from tenant_sharded import snapshot_save
+                    from security.encryption import hub_encryption
+                    import os as _os
+                    await asyncio.to_thread(
+                        snapshot_save,
+                        _os.path.join(hub.state.data_dir, "pxmx", "agents_cache.json"),
+                        {"data": result, "ts": cache["ts"]},
+                        encrypt=lambda s: hub_encryption.encrypt(s))
+                except Exception:  # noqa: BLE001 — snapshot only affects warm start
+                    pass
             return result
         # A failed refresh is logged and the previous (stale) payload is served instead.
         except Exception:
@@ -995,7 +1020,7 @@ async def _maybe_refresh_agents(hub, agent_spokes, force=False):
             return cached  # serve stale rather than blanking the tile
         # Always clear the refreshing flag, whatever happened.
         finally:
-            _AGENTS_CACHE["refreshing"] = False
+            cache["refreshing"] = False
 
 
 async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
@@ -1078,30 +1103,32 @@ async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
 
 
 async def pxmx_agents_payload(hub, tid):
-    """Aggregates GET_AGENTS across EVERY agent-hosting spoke (hypervisor=pxmx,
-    simulation=cs — both subclass AgentHostingControlPlane), not just pxmx: a
-    Proxmox host agent can dial a cs spoke's ``/ws/agent`` directly (the
-    split-topology work), and those agents would otherwise be invisible here
-    entirely. Each agent is tagged with its own owning spoke_id so approve/
-    revoke route correctly regardless of which spoke it's actually connected
-    to. ``tid`` is an ALREADY-RESOLVED tenant id (``None`` == the unscoped
-    programmatic roster; ``"default"`` == the ADMIN tenant scope, i.e.
-    UNASSIGNED + explicitly-default + shared agents only) — the caller (the
-    ``/api/pxmx/agents`` route via ``_resolve_tenant``, or the
-    tenant-self-service ``/tenant/{tenant}/agents`` route in onboarding.py)
-    owns picking it; this function only filters.
+    """Aggregate GET_AGENTS from the global or tenant-visible agent spokes.
+    For a selected tenant, query only approved hypervisor/simulation spokes
+    visible to it, including shared spokes allowed by its shared-access mode.
+    A Proxmox host agent can dial a cs spoke's ``/ws/agent`` directly, so both
+    module types still contribute to the tenant's roster. Each agent is tagged
+    with its owning spoke so approve/revoke route correctly regardless of
+    topology. ``tid`` is an ALREADY-RESOLVED tenant id (``None`` means the
+    unscoped programmatic roster); the caller owns picking it.
 
-    Serves a stale-while-revalidate cache (``_AGENTS_CACHE``): fresh within
-    ``_AGENTS_FRESH_S`` (instant serve), servable-stale until
-    ``_AGENTS_STALE_S`` (instant serve + one background refresh), and a forced
-    refresh only when there's no servable cache. This keeps Setup → Spokes &
-    Agents (and My Devices) instant on repeat loads and stops a single slow /
-    reconnecting spoke from blocking the tile every page view. Module-level
-    (not a route closure) so both callers share the ONE cache."""
-    # Every hypervisor and simulation spoke, de-duplicated in order.
-    agent_spokes = list(dict.fromkeys(
-        hub.get_all_spokes_by_type("hypervisor") + hub.get_all_spokes_by_type("simulation")
-    ))
+    The full roster and each tenant roster use stale-while-revalidate cache
+    entries; the full cache remains the persisted warm-start snapshot. A
+    tenant's scoped cache may seed from that complete snapshot, then refreshes
+    only spokes visible to that tenant.
+    """
+    # Scope the fan-out before any spoke receives GET_AGENTS.
+    if tid:
+        agent_spokes = list(dict.fromkeys(
+            hub.get_hypervisor_spokes_for_tenant(tid) or []
+        ))
+        cache_scope = str(tid)
+    else:
+        agent_spokes = list(dict.fromkeys(
+            hub.get_all_spokes_by_type("hypervisor")
+            + hub.get_all_spokes_by_type("simulation")
+        ))
+        cache_scope = None
 
     if not agent_spokes:
         # Empty live roster, flagged as "no spoke connected".
@@ -1110,7 +1137,7 @@ async def pxmx_agents_payload(hub, tid):
         # seen + deleted (was: empty, agents invisible/undeletable).
         live = {"agents": [], "pending_agents": [], "spoke_connected": False}
     else:
-        live = await cached_agents(hub, agent_spokes)
+        live = await cached_agents(hub, agent_spokes, scope_key=cache_scope)
 
     # Ids already shown as live or pending, so the offline roster skips them.
     # Append the offline relayed-agent roster (reconstructed from persisted
@@ -2443,12 +2470,7 @@ def register(app, hub, ctx):
             changed = hub.state.decommission_agent(apk)
             if changed:
                 logger.info("Agent '%s' decommissioned (soft-retire).", agent_id)
-            # Drop the agents cache so the tile shows the change immediately.
-            try:
-                _AGENTS_CACHE["data"] = None
-                _AGENTS_CACHE["ts"] = 0.0
-            except Exception:  # noqa: BLE001
-                pass
+            bust_pxmx_agents_cache()
             # Report whether anything actually changed.
             return {"status": "ok", "decommissioned": True, "changed": changed}
         # Any failure is logged and returned as a 500.
@@ -2470,12 +2492,7 @@ def register(app, hub, ctx):
             changed = hub.state.restore_agent(apk)
             if changed:
                 logger.info("Agent '%s' restored from decommission.", agent_id)
-            # Drop the agents cache so the tile shows the change immediately.
-            try:
-                _AGENTS_CACHE["data"] = None
-                _AGENTS_CACHE["ts"] = 0.0
-            except Exception:  # noqa: BLE001
-                pass
+            bust_pxmx_agents_cache()
             # Report whether anything actually changed.
             return {"status": "ok", "decommissioned": False, "changed": changed}
         # Any failure is logged and returned as a 500.
@@ -2566,12 +2583,7 @@ def register(app, hub, ctx):
             hub.warm_drop("pxmx_vms", ("",))  # memory + on-disk file
         except Exception:  # noqa: BLE001
             pass
-        # Drop the agents cache too.
-        try:
-            _AGENTS_CACHE["data"] = None
-            _AGENTS_CACHE["ts"] = 0.0
-        except Exception:  # noqa: BLE001
-            pass
+        bust_pxmx_agents_cache()
         # Report what was done.
         return {"status": "ok", "purged_agent": purged, "hidden": hidden_added or bool(node),
                 "message": ("Server hidden from the Hypervisors view + cached VMs cleared"
