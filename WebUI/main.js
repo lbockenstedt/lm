@@ -3947,7 +3947,7 @@ function _updateMetrics(statusData) {
         // reassuring; only the amber "pending" tone stays flat.
         const dotGlow = bad ? ' shadow-[0_0_6px_rgba(239,68,68,0.6)]'
             : (behind || updateAvail) ? '' : ' shadow-[0_0_6px_rgba(34,197,94,0.5)]';
-        versionEl.innerHTML = `<span class="inline-block w-2 h-2 rounded-full ${dotTone}${dotGlow} transition-all align-middle mr-1.5" title="${escapeHtml(title)}"></span>Version | ${escapeHtml(m.version)}`;
+        versionEl.innerHTML = `<span class="inline-block w-2 h-2 rounded-full ${dotTone}${dotGlow} transition-all align-middle mr-1.5" title="${escapeHtml(title)}"></span>Update Status`;  // version number intentionally not shown: updates key off the commit; the tooltip still names it
         window.__lmHubVersion = m.version;  // for File-a-Bug context (running version)
         window.__lmTargetVersion = target || null;  // on-disk VERSION, for the Update toast
         _checkWebuiVersionDrift(m.version);
@@ -4620,6 +4620,22 @@ async function _renderDashboardLists(allSpokes, approvedSpokes, connections) {
     }
 }
 
+// _statusCols(n) — column count for a footer Module Status list: about 10 rows per
+// column, 1-4 columns, so a long list spreads sideways instead of scrolling off screen.
+function _statusCols(n) {
+    // Never more columns than fit left of the status group (~200px each).
+    const _g = document.getElementById('system-status-group');
+    // maxWidth is right-8; minus 16px padding. cols*190 + (cols-1)*32 must fit.
+    const room = (_g ? _g.getBoundingClientRect().right : window.innerWidth) - 24;
+    const fit = Math.max(1, Math.floor((room + 32) / 222));
+    return Math.min(4, fit, Math.max(1, Math.ceil(n / 10)));
+}
+
+// _statusGrid(rowsHtml, n) — wrap n status rows in an n-aware multi-column grid.
+function _statusGrid(rowsHtml, n) {
+    return `<div class="grid gap-x-8" style="grid-template-columns:repeat(${_statusCols(n)},minmax(190px,auto))">${rowsHtml}</div>`;
+}
+
 function renderSpokeIndicators() {
     const hubDot = document.getElementById('hub-status-dot');
     const moduleDot = document.getElementById('module-status-dot');
@@ -4721,11 +4737,19 @@ function renderSpokeIndicators() {
             if (!inGroup.length) return '';
             return `<div class="mt-2 pt-2 border-t border-white/15">
             <div class="text-xs opacity-60 mb-1">${esc(label)}</div>
-            ${inGroup.map(row).join('')}
+            ${_statusGrid(inGroup.map(row).join(''), inGroup.length)}
         </div>`;
         }).join('');
     }
-    tooltipEl.innerHTML = tooltipHtml + alertHtml;
+    // Cap the popup to the viewport; the grid widens it, so scrolling is the last resort.
+    // Stays anchored to the status group (so the hover path is unbroken); no gap
+    // above the footer, and the width never exceeds the room left of the group.
+    tooltipEl.style.marginBottom = '0';
+    const _grp = document.getElementById('system-status-group');
+    tooltipEl.style.maxWidth = Math.max(220, (_grp ? _grp.getBoundingClientRect().right : window.innerWidth) - 8) + 'px';
+    tooltipEl.style.maxHeight = '70vh';
+    tooltipEl.style.overflowY = 'auto';
+    tooltipEl.innerHTML = _statusGrid(tooltipHtml, statuses.length) + alertHtml;
 }
 
 async function setView(viewId) {
