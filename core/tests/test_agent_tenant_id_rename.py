@@ -43,12 +43,20 @@ class _Hub(har.HubAgentRenameMixin, HubIdentityMixin):
         self.events = []
         self.sent = []
         self.reply = reply or {"payload": {"data": {"status": "SUCCESS"}}}
+        self.key_manager = type("KM", (), {"keys": {}})()
+        self.heartbeat = type("HB", (), {"last_seen": {}})()
+        self.active_connections = {}
+        self.approved_modules = {}
+        self.relayed = set()
 
     def record_spoke_event(self, spoke_id, event, detail=""):
         self.events.append((spoke_id, event, detail))
 
     def _primary_key(self, spoke_id):
         return spoke_id
+
+    def _relayed_agent_ids(self):
+        return self.relayed
 
     async def request_response(self, spoke_id, cmd, data, timeout=None):
         self.sent.append((spoke_id, cmd, data))
@@ -185,3 +193,49 @@ def test_colliding_frame_on_shared_spoke_renames_with_shared_prefix():
         return res
     assert asyncio.run(go()) is True
     assert hub.sent[0][2]["data"]["agent_id"] == "SHARED-pxmx"
+
+
+def test_renamed_agent_clears_its_never_used_registrations():
+    """A registration left under the agent's old name goes; live or keyed rows stay."""
+    class _KM:
+        keys = {"KEYED-PXMX": "k"}
+
+    class _HB:
+        last_seen = {"SEEN-PXMX": 5.0}
+
+    hub = _Hub()
+    hub.key_manager, hub.heartbeat, hub.active_connections = _KM(), _HB(), {}
+    hub.approved_modules = {"PXMX": True}
+    removed = []
+    hub.state.remove_module = lambda sid, save=True: removed.append((sid, save))
+    hub.state.system_state.update(
+        agent_base_ids={"u1": "pxmx"},
+        module_metadata={"PXMX": {}, "u1": {}, "OTHER": {}})
+    hub._rename_agent_for_tenant("LRB-pxmx", "u1", "spoke-lrb", "u1")
+    assert removed == [("PXMX", False)] and "PXMX" not in hub.approved_modules
+    hub.state.system_state["module_metadata"] = {"KEYED-PXMX": {}}
+    hub._agent_rename_state()["swept"].clear()
+    hub.state.system_state["agent_base_ids"] = {"u1": "keyed-pxmx"}
+    hub._rename_agent_for_tenant("LRB-keyed-pxmx", "u1", "spoke-lrb", "u1")
+    assert removed == [("PXMX", False)]
+    # Another tenant's never-seen row with the same name is left alone.
+    hub.state.system_state["module_metadata"] = {"OTHER-T": {"tenant_id": "t-stme"}}
+    hub.state.system_state["agent_base_ids"] = {"u1": "other-t"}
+    hub._agent_rename_state()["swept"].clear()
+    hub._rename_agent_for_tenant("LRB-other-t", "u1", "spoke-lrb", "u1")
+    assert removed == [("PXMX", False)]
+    # A row that names another machine's install uuid is left alone.
+    hub.state.system_state["module_metadata"] = {"OWNED": {"install_uuid": "u2"}}
+    hub.state.system_state["agent_base_ids"] = {"u1": "owned"}
+    hub._agent_rename_state()["swept"].clear()
+    hub._rename_agent_for_tenant("LRB-owned", "u1", "spoke-lrb", "u1")
+    assert removed == [("PXMX", False)]
+    # A relayed agent's registration (composite heartbeat key or relay set) stays.
+    for extra in ({"seen": {"spoke:LIVE-PXMX": 9.0}}, {"relayed": {"live-pxmx"}}):
+        hub.heartbeat.last_seen = extra.get("seen", {})
+        hub.relayed = extra.get("relayed", set())
+        hub.state.system_state["module_metadata"] = {"LIVE-PXMX": {}}
+        hub.state.system_state["agent_base_ids"] = {"u1": "live-pxmx"}
+        hub._agent_rename_state()["swept"].clear()
+        hub._rename_agent_for_tenant("LRB-live-pxmx", "u1", "spoke-lrb", "u1")
+    assert removed == [("PXMX", False)]
