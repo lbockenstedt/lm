@@ -172,7 +172,7 @@ def test_colliding_relay_frame_is_dropped_and_asks_for_the_rename():
     assert hub.sent and hub.sent[0][2]["data"]["agent_id"] == "LRB-pxmx"
 
 
-def test_colliding_frame_on_shared_spoke_stays_blocked_without_rename():
+def test_colliding_frame_on_shared_spoke_renames_with_shared_prefix():
     hub = _Hub()
     hub.agent_id_alias["pxmx"] = "u1"
     hub._note_agent_uuid_seen("u1")
@@ -181,6 +181,7 @@ def test_colliding_frame_on_shared_spoke_stays_blocked_without_rename():
     async def go():
         res = await main.LabManagerHub._handle_agent_relay_up(hub, "spoke-shared", {}, payload)
         await asyncio.sleep(0)
+        await asyncio.sleep(0)
         return res
     assert asyncio.run(go()) is True
-    assert hub.sent == []
+    assert hub.sent[0][2]["data"]["agent_id"] == "SHARED-pxmx"
