@@ -532,20 +532,25 @@ async def _perform_agent_approval(hub, spoke_id: str, agent_id: str,
     # The agent_info index points at the spoke the agent is CONNECTED through, but
     # a host agent can also sit pending on a second agent-hosting spoke (it dials
     # both). The operator approved THAT row, so also relay to the requested spoke;
-    # otherwise the pending row never clears. Only a live spoke (no queueing for
-    # an arbitrary id), and never a guess: it is the spoke the caller named.
-    if (_resolved and spoke_id and hub._primary_key(spoke_id) != hub._primary_key(target_spoke)
-            and hub._primary_key(spoke_id) in hub.active_connections):
+    # otherwise the pending row never clears. Only a spoke the hub knows (no
+    # queueing for an arbitrary id); an offline one is queued for its reconnect.
+    requested_relay = None
+    _req_pk = hub._primary_key(spoke_id) if spoke_id else None
+    if (_resolved and _req_pk and _req_pk != hub._primary_key(target_spoke)
+            and (_req_pk in hub.active_connections
+                 or spoke_id in hub.state.system_state.get("module_metadata", {}))):
         try:
-            await _deliver_agent_approval(hub, spoke_id, agent_id)
+            requested_relay = await _deliver_agent_approval(hub, spoke_id, agent_id)
         except Exception as exc:
+            requested_relay = "failed"
             logger.warning("approve_agent: relay to requested spoke '%s' for agent '%s' failed: %s",
                            spoke_id, agent_id, exc)
     # Summary for the caller.
     return {"agent_id": agent_id, "target_spoke": target_spoke,
             "spoke_connected": connected, "disposition": _disp,
             "tenant_inherited": tenant_to_bind or None,
-            "cs_auto_enabled": auto_enable_cs}
+            "cs_auto_enabled": auto_enable_cs,
+            "requested_spoke_relay": requested_relay}
 
 
 def _bust_spokes_cache():
@@ -1234,7 +1239,13 @@ def register(app, hub, ctx):
         hub = app.state.hub
         # Approve; any failure is reported as a 500.
         try:
-            await _perform_agent_approval(hub, spoke_id, agent_id)
+            summary = await _perform_agent_approval(hub, spoke_id, agent_id)
+            if summary.get("requested_spoke_relay") == "failed":
+                # The pending row on the spoke the operator clicked would stay.
+                raise HTTPException(status_code=502, detail=(
+                    "Approved, but the approval could not be relayed to this spoke; retry."))
+        except HTTPException:
+            raise
         except Exception as e:
             logger.exception("approve_agent_under_spoke failed")
             raise HTTPException(status_code=500, detail=str(e))

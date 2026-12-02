@@ -275,9 +275,26 @@ def test_approval_also_relays_to_the_requested_spoke_when_it_differs(monkeypatch
     assert sent == ["spoke-1", "spoke-2"]
 
 
-def test_approval_skips_requested_spoke_that_is_not_connected(monkeypatch):
+def test_approval_queues_for_known_offline_requested_spoke_and_skips_unknown(monkeypatch):
     sent = _record_deliveries(monkeypatch)
     hub = FakeHub()
     hub.agent_info["agent-1"] = "spoke-1"
+    hub.state.system_state["module_metadata"] = {"spoke-2": {}}
     _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
-    assert sent == ["spoke-1"]
+    assert sent == ["spoke-1", "spoke-2"]
+    sent.clear()
+    summary = _run(_perform_agent_approval(hub, "spoke-9", "agent-1"))
+    assert sent == ["spoke-1"] and summary["requested_spoke_relay"] is None
+
+
+def test_requested_spoke_relay_failure_is_reported(monkeypatch):
+    async def _boom(hub, target_spoke, agent_id):
+        if target_spoke == "spoke-2":
+            raise RuntimeError("x")
+        return "pushed"
+    monkeypatch.setattr(setup_routes, "_deliver_agent_approval", _boom)
+    hub = FakeHub()
+    hub.agent_info["agent-1"] = "spoke-1"
+    hub.active_connections = {"spoke-2": object()}
+    summary = _run(_perform_agent_approval(hub, "spoke-2", "agent-1"))
+    assert summary["requested_spoke_relay"] == "failed"
