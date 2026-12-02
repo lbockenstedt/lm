@@ -269,9 +269,11 @@ def _next_remote_usb_revision(entry: dict) -> int:
 
 def _remote_usb_compensation_entry(entry: dict, roles: set[str]) -> dict:
     """Build a rollback push that clears roles absent from the previous config."""
+    # Snapshot the saved config without changing the caller's transaction state.
     result = copy.deepcopy(entry)
     remote = result.get("remote_usb")
     remote = copy.deepcopy(remote) if isinstance(remote, dict) else {}
+    # Supply explicit neutral role values so receivers clear partially applied state.
     defaults = {
         "exporter": {
             "enabled": False, "address": "", "allowed_clients": [],
@@ -279,6 +281,7 @@ def _remote_usb_compensation_entry(entry: dict, roles: set[str]) -> dict:
         },
         "importer": {"sources": []},
     }
+    # Restore any prior settings for each role, then return the compensation config.
     for role in roles:
         previous = remote.get(role)
         role_config = dict(defaults[role])
