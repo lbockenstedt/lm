@@ -558,6 +558,26 @@ def _usb_provisioning_status_payload(cfg: Dict[str, Any],
             "cs_enabled_agent_count": cs_enabled_agent_count}
 
 
+def _merge_command_queues(queues):
+    """Merge several spokes' command queues into one list, first copy of each
+    command id winning. A tenant can have several cs spokes, each holding the
+    commands filed under the agents connected to it, so the Command Queue view
+    must show them all, not just the elected broker's. Entries without an id are
+    kept as they are."""
+    # Keep the first copy of each command id, preserving order.
+    seen: set = set()
+    out: list = []
+    for q in queues:
+        for cmd in q or []:
+            cid = cmd.get("id") if isinstance(cmd, dict) else None
+            if cid is not None:
+                if cid in seen:
+                    continue
+                seen.add(cid)
+            out.append(cmd)
+    return out
+
+
 def _cached_command_queue(hub_obj, sid):
     """The cs spoke's command queue from its cached CS_TELEMETRY payload, or
     None if not cached (cold start / spoke reconnecting). The cs spoke includes
