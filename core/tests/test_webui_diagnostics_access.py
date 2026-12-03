@@ -1,6 +1,7 @@
 """WebUI access and placement invariants for System diagnostics."""
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -69,33 +70,41 @@ def test_module_status_tooltip_does_not_claim_healthy_when_alerts_exist():
         _function("function _statusGrid("),
         _function("function renderSpokeIndicators("),
         """
-const elements = Object.fromEntries([
+const ids = [
     'hub-status-dot', 'module-status-dot', 'module-status-container',
     'system-status-tooltip', 'system-status-group'
-].map(id => [id, {
-    className: '',
-    style: {},
-    innerHTML: '',
-    classList: { toggle() {} },
-    addEventListener() {},
-    getBoundingClientRect() { return { right: 1200 }; }
-}]));
-globalThis.document = { getElementById: id => elements[id] || null };
-globalThis.window = {
-    hubOnline: true,
-    innerWidth: 1200,
-    spokeHealth: { s1: { online: true, error: false, name: 'Spoke 1' } },
-    activeAlerts: [{
-        source: 'spoke_out_of_contact', tier: 'warning',
-        spoke_id: 's1', name: 'Spoke 1'
-    }]
-};
+];
+function render(spokeHealth, activeAlerts) {
+    const elements = Object.fromEntries(ids.map(id => [id, {
+        className: '',
+        style: {},
+        innerHTML: '',
+        classList: { toggle() {} },
+        addEventListener() {},
+        getBoundingClientRect() { return { right: 1200 }; }
+    }]));
+    globalThis.document = { getElementById: id => elements[id] || null };
+    globalThis.window = { hubOnline: true, innerWidth: 1200, spokeHealth, activeAlerts };
+    renderSpokeIndicators();
+    return elements['system-status-tooltip'].innerHTML;
+}
 globalThis.isAdmin = () => false;
 globalThis.escapeHtml = value => String(value);
-renderSpokeIndicators();
-console.log(elements['system-status-tooltip'].innerHTML);
+const warning = [{
+    source: 'spoke_out_of_contact', tier: 'warning',
+    spoke_id: 's1', name: 'Spoke 1'
+}];
+console.log(JSON.stringify({
+    healthyWithAlert: render(
+        { s1: { online: true, error: false, name: 'Spoke 1' } }, warning
+    ),
+    noRealtimeSpokes: render({}, warning)
+}));
 """,
     ))
     result = subprocess.run(["node", "-e", source], capture_output=True, text=True, check=True)
-    assert "Out-of-contact alerts" in result.stdout
-    assert "No errors or warnings" not in result.stdout
+    tooltips = json.loads(result.stdout)
+    assert "Out-of-contact alerts" in tooltips["healthyWithAlert"]
+    assert "No errors or warnings" not in tooltips["healthyWithAlert"]
+    assert "Out-of-contact alerts" in tooltips["noRealtimeSpokes"]
+    assert "No spokes connected" not in tooltips["noRealtimeSpokes"]

@@ -4661,7 +4661,11 @@ function renderSpokeIndicators() {
     hubDot.className = `w-2 h-2 rounded-full ${hubColor} transition-all`;
 
     const statuses = Object.entries(window.spokeHealth);
-    if (statuses.length === 0) {
+    const alerts = Array.isArray(window.activeAlerts) ? window.activeAlerts : [];
+    const hasVisibleAlerts = alerts.some(a => [
+        'spoke_out_of_contact', 'agent_out_of_contact', 'fleet_availability',
+    ].includes(a.source || 'spoke_out_of_contact'));
+    if (statuses.length === 0 && !hasVisibleAlerts) {
         moduleDot.className = 'w-2 h-2 rounded-full bg-slate-500 transition-all';
         tooltipEl.innerHTML = `<div class="text-center italic opacity-60">No spokes connected</div>`;
         return;
@@ -4695,8 +4699,8 @@ function renderSpokeIndicators() {
     });
 
     let overallColor = 'bg-yellow-500';
-    if (allGreen) overallColor = 'bg-green-500';
-    else if (allRed) overallColor = 'bg-red-500';
+    if (statuses.length > 0 && allGreen) overallColor = 'bg-green-500';
+    else if (statuses.length > 0 && allRed) overallColor = 'bg-red-500';
 
     moduleDot.className = `w-2 h-2 rounded-full ${overallColor} transition-all`;
 
@@ -4705,7 +4709,6 @@ function renderSpokeIndicators() {
     // spoke has been out of contact >=5m (warning) / >=30m (error). A sustained
     // spoke/agent outage also turns the module dot red so an operator scanning
     // the header notices it.
-    const alerts = Array.isArray(window.activeAlerts) ? window.activeAlerts : [];
     let alertHtml = '';
     if (alerts.length) {
         // MODULE STATUS reports SPOKE AND AGENT health — nothing else may colour
