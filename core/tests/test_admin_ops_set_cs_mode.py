@@ -105,6 +105,21 @@ def test_disabling_is_possible_too():
     assert apply_cs_mode_entry(entry, False)["client_simulation"]["enabled"] is False
 
 
+def test_active_remote_usb_blocks_tenant_change_and_importer_disable():
+    entry = {
+        "client_simulation": {"enabled": True, "tenant_id": "lrb"},
+        "remote_usb": {
+            "owner_tenant_id": "lrb",
+            "exporter": {"enabled": False},
+            "importer": {"sources": [{"agent_id": "exporter"}]},
+        },
+    }
+    with pytest.raises(ValueError, match="Unpair Remote USB"):
+        apply_cs_mode_entry(entry, True, "other-tenant")
+    with pytest.raises(ValueError, match="Unpair Remote USB"):
+        apply_cs_mode_entry(entry, False)
+
+
 def test_helper_does_not_mutate_its_input():
     entry = {"client_simulation": {"enabled": False, "usb_config": {"slots": 1}}}
     snapshot = {"client_simulation": {"enabled": False, "usb_config": {"slots": 1}}}

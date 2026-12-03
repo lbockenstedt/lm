@@ -149,6 +149,21 @@ def apply_cs_mode_entry(entry, enabled, tenant_id=_UNSET):
     # Copy the entry and its client_simulation sub-dict so the input is never mutated.
     new_entry = dict(entry or {})
     cs_cfg = dict(new_entry.get("client_simulation") or {})
+    remote = new_entry.get("remote_usb") or {}
+    exporter = remote.get("exporter") or {}
+    importer = remote.get("importer") or {}
+    remote_active = exporter.get("enabled") is True or bool(importer.get("sources"))
+    if remote_active:
+        # A stale exporter peer allowlist can outlive an importer tenant move.
+        if (tenant_id is not _UNSET
+                and not same_tenant(remote.get("owner_tenant_id"),
+                                    raw_tenant_id(tenant_id) or None)):
+            raise ValueError("Unpair Remote USB before changing this agent's tenant")
+        # The importer runtime requires CS to stay enabled.
+        if importer.get("sources") and not bool(enabled):
+            raise ValueError(
+                "Unpair Remote USB before disabling Client Simulation on this importer"
+            )
     # Always apply the requested on/off state.
     cs_cfg["enabled"] = bool(enabled)
     # Only touch the tenant when the caller explicitly passed one (None/"" means clear).
@@ -721,7 +736,10 @@ def register(app, hub, ctx):
         agent_pk = hub._agent_primary_key(agent_id)
         before = dict(store.get(agent_pk, {}))
         # Compute the merged entry, store it and mark state for saving.
-        entry = apply_cs_mode_entry(before, enabled, tenant_id)
+        try:
+            entry = apply_cs_mode_entry(before, enabled, tenant_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         store[agent_pk] = entry
         hub.state._mark_dirty()
 

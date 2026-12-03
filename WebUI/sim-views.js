@@ -575,6 +575,7 @@ const CS_NO_REFRESH = new Set([
                                 // command_queue (instant); kept manual-refresh so
                                 // a busy spoke's live=1 re-fetch after a mutation
                                 // can't loop the telemetry auto-refresh.
+    'VM Server::Remote USB', // Pairing form — telemetry refresh would erase unsaved input.
 ]);
 
 function connectCSWebSocket() {
@@ -11252,15 +11253,195 @@ async function csRenderVmServerPci() {
     </div>`);
 }
 
-// ── VirtualHere — status + device table (data not in relay yet) ─────────────
+const _csRemoteUsbBoundRoots = new WeakSet();
+
+// Keep async USB loads from rendering over a different page or tenant.
+function csRemoteUsbIsCurrent(tenant) {
+    return typeof currentView !== 'undefined' && currentView === 'cs'
+        && typeof currentSubView !== 'undefined' && currentSubView === 'VM Server'
+        && typeof currentSubChild !== 'undefined' && currentSubChild === 'Remote USB'
+        && csTenantRaw() === tenant;
+}
+
+// Turn structured rollback outcomes into a useful notification.
+function csRemoteUsbErrorMessage(detail, fallback) {
+    if (typeof detail === 'string') return detail;
+    if (detail && typeof detail === 'object') {
+        const status = String(detail.status || 'failed').replace(/_/g, ' ');
+        const failures = [
+            ...Object.values(detail.delivery || {}),
+            ...Object.values(detail.compensation || {}),
+        ].filter(item => item && item.status === 'failed')
+            .map(item => item.message).filter(Boolean);
+        return `Remote USB update ${status}${failures.length ? `: ${failures.join('; ')}` : ''}`;
+    }
+    return fallback;
+}
+
+// Fetch the hub route and surface its structured errors to the operator.
+async function csRemoteUsbRequest(url, options = {}) {
+    const response = await setupFetch(url, options);
+    const text = await response.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; }
+    catch {
+        if (response.ok) throw new Error('Remote USB response was not valid JSON');
+    }
+    if (!response.ok) {
+        const fallback = (data && data.message) || `${response.status} ${response.statusText}`;
+        throw new Error(csRemoteUsbErrorMessage(data && data.detail, fallback));
+    }
+    return data;
+}
+
+// Render current exporter/importer relationships without exposing raw agent ids.
+function csRemoteUsbPairs(agents) {
+    const byId = new Map(agents.map(agent => [agent.agent_id, agent]));
+    const seen = new Set();
+    const pairs = [];
+    for (const exporter of agents) {
+        const remote = exporter.remote_usb || {};
+        for (const importer of remote.paired_importers || []) {
+            const key = exporter.agent_id + ':' + importer.agent_id;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const importerAgent = byId.get(importer.agent_id);
+            const exporterStatus = remote.runtime_status || 'not reported';
+            const importerStatus = importerAgent
+                ? importerAgent.remote_usb?.runtime_status || 'not reported' : 'unavailable';
+            const status = `${exporterStatus} / ${importerStatus}`;
+            const exporterName = `${exporter.name}${exporter.offline ? ' (offline)' : ''}`;
+            const importerName = `${importerAgent?.name || 'Agent unavailable'}${importerAgent?.offline ? ' (offline)' : ''}`;
+            pairs.push(`<tr>
+              <td class="px-3 py-2">${csEscape(exporterName)}</td>
+              <td class="px-3 py-2">${csEscape(importerName)}</td>
+              <td class="px-3 py-2 font-mono text-xs">${csEscape(remote.exporter_address || '—')}</td>
+              <td class="px-3 py-2 font-mono text-xs">${csEscape(importer.address || '—')}</td>
+              <td class="px-3 py-2 text-xs">${csEscape(status)}</td>
+              <td class="px-3 py-2 text-right"><button type="button" class="hpe-btn hpe-btn-secondary text-xs"
+                data-remote-usb-action="unpair" data-exporter-id="${csEscape(exporter.agent_id)}"
+                data-importer-id="${csEscape(importer.agent_id)}">Unpair</button></td>
+            </tr>`);
+        }
+    }
+    return pairs.length ? `<div class="overflow-x-auto"><table class="w-full text-sm">
+      <thead><tr class="text-left text-xs text-slate-500"><th class="px-3 py-2">Exporter</th>
+      <th class="px-3 py-2">Client-Sim importer</th><th class="px-3 py-2">Exporter address</th>
+      <th class="px-3 py-2">Importer address</th><th class="px-3 py-2">USB/IP status</th><th></th></tr></thead>
+      <tbody>${pairs.join('')}</tbody></table></div>`
+        : csEmpty('No Remote USB pairs configured.', 'Pair a certified USB exporter with a Client-Sim host.');
+}
+
+// Bind one delegated handler to the persistent Simulations content root.
+function csRemoteUsbBind(root) {
+    if (!root || _csRemoteUsbBoundRoots.has(root)) return;
+    _csRemoteUsbBoundRoots.add(root);
+    root.addEventListener('click', async event => {
+        const button = event.target.closest('[data-remote-usb-action]');
+        if (!button || !root.contains(button)) return;
+        const action = button.getAttribute('data-remote-usb-action');
+        const body = { tenant_id: csTenantRaw() };
+        if (action === 'pair') {
+            body.exporter_agent_id = csEl('cs-remote-usb-exporter')?.value || '';
+            body.importer_agent_id = csEl('cs-remote-usb-importer')?.value || '';
+            body.exporter_address = csEl('cs-remote-usb-exporter-address')?.value || '';
+            body.importer_address = csEl('cs-remote-usb-importer-address')?.value || '';
+            if (!body.exporter_agent_id || !body.importer_agent_id
+                    || !body.exporter_address.trim() || !body.importer_address.trim()) {
+                showToast('Select both hosts and enter their private IPv4 addresses.', 'error');
+                return;
+            }
+        } else if (action === 'unpair') {
+            body.exporter_agent_id = button.getAttribute('data-exporter-id') || '';
+            body.importer_agent_id = button.getAttribute('data-importer-id') || '';
+        } else return;
+
+        button.disabled = true;
+        try {
+            const result = await csRemoteUsbRequest(`/api/pxmx/remote-usb/${action}`, {
+                method: 'POST', body: JSON.stringify(body),
+            });
+            const delivery = result.delivery && typeof result.delivery === 'object'
+                && !Array.isArray(result.delivery) ? Object.values(result.delivery) : [];
+            const knownDeliveryStatuses = new Set([
+                'acknowledged', 'queued', 'saved_for_reconnect', 'failed',
+            ]);
+            const incomplete = delivery.length !== 2
+                || delivery.some(item => !item || !knownDeliveryStatuses.has(item.status));
+            const failed = delivery.some(item => item?.status === 'failed');
+            const pending = delivery.some(item => item?.status === 'queued'
+                || item?.status === 'saved_for_reconnect');
+            if (failed) showToast('Remote USB settings were saved, but delivery failed on at least one host.', 'error');
+            else if (incomplete) showToast('Remote USB delivery status is incomplete; verify both hosts.', 'error');
+            else if (pending) showToast('Remote USB settings were saved and queued for a host to reconnect.', 'info');
+            else showToast(`Remote USB ${action === 'pair' ? 'pairing' : 'unpairing'} acknowledged by both host spokes.`, 'success');
+            if (csRemoteUsbIsCurrent(body.tenant_id)) await csRenderVmServerVh();
+        } catch (error) {
+            showToast(error.message || 'Remote USB operation failed.', 'error');
+        } finally {
+            if (root.contains(button)) button.disabled = false;
+        }
+    });
+}
+
+// ── Remote USB — certified device pairing via Linux USB/IP ───────────────────
 async function csRenderVmServerVh() {
     csSetToolbar('');
-    await csVmLoad().catch((e) => { console.error('csRenderVmServerVh: csVmLoad failed (non-fatal, placeholder view)', e); });
+    const tenant = csTenantRaw();
+    let data;
+    try {
+        data = await csRemoteUsbRequest(
+            `/api/pxmx/remote-usb?tenant_id=${encodeURIComponent(tenant)}`);
+    } catch (error) {
+        if (csRemoteUsbIsCurrent(tenant)) {
+            csSet(`<div>${csVmHostBanner()}${csErrorBox('Could not load Remote USB', error)}</div>`);
+        }
+        return;
+    }
+    if (!csRemoteUsbIsCurrent(tenant)) return;
+    const agents = data.agents || [];
+    const devices = data.certified_devices || [];
+    const exporterOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}"${agent.offline ? ' disabled' : ''}>${csEscape(agent.name)}${agent.hostname ? ` — ${csEscape(agent.hostname)}` : ''}${agent.offline ? ' — offline' : ''}</option>`).join('');
+    const importerOptions = agents.map(agent => `<option value="${csEscape(agent.agent_id)}"${agent.client_simulation_enabled && !agent.offline ? '' : ' disabled'}>${csEscape(agent.name)}${agent.offline ? ' — offline' : agent.client_simulation_enabled ? '' : ' — Client-Sim disabled'}</option>`).join('');
+    const certified = devices.length
+        ? `<div class="flex flex-wrap gap-2">${devices.map(device => `<span class="px-2 py-1 rounded bg-slate-100 text-xs">
+            ${csEscape(device.label || device.vidpid)} <span class="font-mono">${csEscape(device.vidpid)}</span></span>`).join('')}</div>`
+        : csEmpty('No USB devices are certified for this tenant.', 'Certify a USB VID:PID in the Client-Sim USB approvals first.');
     csSet(`<div>${csVmHostBanner()}
-      <p class="text-xs font-bold text-slate-500 mb-2">VirtualHere</p>
-      ${csEmpty('VirtualHere server/device state is not part of the CS telemetry relay yet.',
-                'Once the spoke exposes vh_devices in its telemetry, the grouped device table renders here.')}
+      <div class="hpe-card rounded-lg p-5 shadow-sm mb-4">
+        <h3 class="text-base font-bold mb-2">Remote USB</h3>
+        <p class="text-sm text-amber-700 mb-4">USB/IP is unauthenticated and unencrypted. Use only a trusted private LAN or VPN; never expose TCP 3240 to the public internet. Confirm both addresses are directly reachable before pairing.</p>
+        <p class="text-xs text-slate-500 mb-4">Existing Proxmox agents pull feature updates on their normal cycle (first check after 2 minutes, then every 10 minutes). USB/IP tools are installed by the agent when the feature is first enabled. Allow TCP 3240 only between the paired hosts in any Proxmox or network firewall.</p>
+        <p class="text-xs font-bold text-slate-500 mb-2">Certified devices exported from the selected tenant</p>${certified}
+      </div>
+      <div class="hpe-card rounded-lg p-5 shadow-sm mb-4">
+        <h3 class="text-base font-bold mb-3">Pair a USB exporter with a Client-Sim host</h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <label class="text-sm">USB exporter
+            <select id="cs-remote-usb-exporter" class="hpe-input w-full mt-1" required>
+              <option value="">Select a Proxmox agent</option>${exporterOptions}</select>
+          </label>
+          <label class="text-sm">Exporter private IPv4 address
+            <input id="cs-remote-usb-exporter-address" class="hpe-input w-full mt-1" placeholder="10.x.x.x, 172.16–31.x.x or 192.168.x.x" required>
+          </label>
+          <label class="text-sm">Client-Sim importer
+            <select id="cs-remote-usb-importer" class="hpe-input w-full mt-1" required>
+              <option value="">Select a CS-enabled Proxmox agent</option>${importerOptions}</select>
+          </label>
+          <label class="text-sm">Importer private IPv4 address
+            <input id="cs-remote-usb-importer-address" class="hpe-input w-full mt-1" placeholder="10.x.x.x, 172.16–31.x.x or 192.168.x.x" required>
+          </label>
+        </div>
+        <p class="text-xs text-slate-500 mt-3">The hub uses the entered addresses, not the observed WebSocket peer IP. Only platform-certified VID:PIDs are exported.</p>
+        <div class="flex justify-end mt-4"><button type="button" class="hpe-btn hpe-btn-primary"
+          data-remote-usb-action="pair">Pair devices</button></div>
+      </div>
+      <div class="hpe-card rounded-lg p-5 shadow-sm">
+        <h3 class="text-base font-bold mb-3">Configured pairs</h3>
+        ${csRemoteUsbPairs(agents)}
+      </div>
     </div>`);
+    csRemoteUsbBind(csEl('cs-content'));
 }
 
 // ── Command Queue ───────────────────────────────────────────────────────────
@@ -12968,7 +13149,7 @@ window.CS_CHILD_RENDERERS['VM Server::Terminal']     = csRenderVmServerTerminal;
 window.CS_CHILD_RENDERERS['VM Server::USB']           = csRenderVmServerUsb;
 window.CS_CHILD_RENDERERS['VM Server::PCI']           = csRenderVmServerPci;
 window.CS_CHILD_RENDERERS['VM Server::IoT']           = csRenderVmServerIot;
-window.CS_CHILD_RENDERERS['VM Server::VirtualHere']   = csRenderVmServerVh;
+window.CS_CHILD_RENDERERS['VM Server::Remote USB']    = csRenderVmServerVh;
 window.CS_CHILD_RENDERERS['VM Server::Command Queue'] = csRenderVmServerQueue;
 window.CS_CHILD_RENDERERS['VM Server::Details']       = csRenderVmServerDetails;
 // VM Server :: Clients / Central / API Server children removed from the nav

@@ -17,6 +17,8 @@ pxmx is what lets the LM WebUI see and control your Proxmox VE hosts: node stats
 
 Under the hood it also runs the Client-Simulation (cs) **auto-provisioning brain** — the logic that clones/tears down sim VMs to keep USB dongles matched to running VMs — and it keeps NetBox's VM inventory in sync for IPAM.
 
+Proxmox agents also provide **Remote USB** through Linux USB/IP. When paired from the LM WebUI, an exporter binds only certified VID:PIDs and accepts only its configured importer peers; a Client-Sim-enabled importer attaches those devices locally. The agent installs `usbip` and `nftables` on first activation and reconciles the configuration in the background. Existing agents receive the feature through the normal self-update cycle.
+
 ## Entrypoints
 
 - **Spoke:** `python3 -m src.control_plane` (`PxmxControlPlane`), systemd `lm-pxmx.service`, `User=svc_lm`. Installer `install_pxmx.sh` (clones to `/opt/lm/pxmx`, `.env`, `lm-pxmx.service`, self-update rollback watchdog + sudoers, generates `agent_secret` at `/etc/lm-agent/config.json`).
