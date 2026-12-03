@@ -1,8 +1,14 @@
 """Proxmox agents/nodes/VMs + aggregate + VM-detail + console-create routes."""
 # asyncio for concurrent fan-out to spokes, locks and the fan-out semaphore.
 import asyncio
+# Deep-copy persisted config snapshots before composing a pairing transaction.
+import copy
+# USB/IP endpoints are constrained to private IPv4 management addresses.
+import ipaddress
 # Regex check of Proxmox node names sent by the WebUI.
 import re
+# Type hints used by the pure validation helpers.
+from typing import Any, Optional
 
 # List of every tenant id, used when warming per-tenant caches.
 from access import all_tenant_ids, raw_tenant_id, same_tenant, tenant_among
@@ -14,6 +20,8 @@ from api import (
 )
 # Spots an older agent's "unknown command" reply.
 from static_ip_reservations import is_unknown_command
+# Reuse the exact global-plus-tenant certified VID:PID calculation used by CS.
+from simulations.helpers import effective_usb_vidpids
 # Background warm-cache job type, and the marker meaning "visible to every admin".
 from warm_cache import ALL_SCOPE, CacheJob
 # iLO <-> hypervisor serial links, for the hardware health on Diagnostics.
@@ -37,6 +45,7 @@ except ImportError:  # imported as part of the core.src.routes package
 
 # A Proxmox node name the hub will relay to an agent (hostname label; no shell metacharacters).
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
+_USBIP_VIDPID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
 
 # Module-level cache of the aggregated agents payload: data, when it was built, and whether a
 # refresh is running.
@@ -50,6 +59,7 @@ _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$")
 # and a CONCURRENT fan-out (asyncio.gather) so a forced refresh costs
 # max(5s) instead of N×5s. One hub per process → a module-level cache is fine.
 _AGENTS_CACHE: dict = {"data": None, "ts": 0.0, "refreshing": False}
+_AGENTS_SCOPED_CACHE: dict = {}
 _AGENTS_FRESH_S = 5.0    # serve cached payload verbatim while younger than this
 _AGENTS_STALE_S = 30.0   # still servable (background refresh kicks in here)
 # Per-loop lock: a module-level asyncio.Lock() binds to the first event loop
@@ -58,6 +68,7 @@ _AGENTS_STALE_S = 30.0   # still servable (background refresh kicks in here)
 # correct mutual exclusion within a loop (one uvicorn loop in production)
 # without cross-loop coupling.
 _agents_locks: dict = {}
+_remote_usb_locks: dict = {}
 
 # At most 8 spoke requests in flight at once for the aggregate fan-outs.
 # Bounded fan-out for the aggregate /agents, /vms, hypervisor-tile gathers so
@@ -71,6 +82,520 @@ _FANOUT_SEM = asyncio.Semaphore(8)
 # (warm_cache.cache_read; see pxmx_nodes_job / pxmx_vms_job). Drive health keeps
 # its own short TTL memo + 6h background feed (run_pxmx_drive_health_loop).
 _DRIVE_HEALTH_CACHE: dict = {}
+
+
+def _remote_usb_private_ipv4(value: Any) -> str:
+    """Normalize an RFC1918 IPv4 address or reject an unsafe USB/IP endpoint."""
+    try:
+        address = ipaddress.ip_address(str(value or "").strip())
+    except ValueError as exc:
+        raise ValueError("A valid private IPv4 address is required") from exc
+    if (address.version != 4 or not address.is_private
+            or address.is_loopback or address.is_link_local
+            or address.is_multicast or address.is_reserved):
+        raise ValueError("USB/IP endpoints must use RFC1918 IPv4 addresses")
+    if not any(address in ipaddress.ip_network(network) for network in (
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError("USB/IP endpoints must use RFC1918 IPv4 addresses")
+    return str(address)
+
+
+def _remote_usb_canonical_tenant(hub, value: Any) -> str:
+    """Resolve a real tenant id and reject blank, shared, admin or unknown values."""
+    tenant_id = raw_tenant_id(value)
+    if not tenant_id:
+        raise ValueError("Agent tenant ownership is unknown")
+    try:
+        tenant_id = hub.state.tenant_key(tenant_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Agent tenant ownership is ambiguous") from exc
+    if (not tenant_id or access.tenant_is_shared(tenant_id)
+            or same_tenant(tenant_id, access.ADMIN_TENANT_ID)):
+        raise ValueError("Agent tenant ownership is not a dedicated tenant")
+    return tenant_id
+
+
+def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
+    """Resolve an agent's owner from its explicit pin and verified parent spoke."""
+    # Read the saved agent pin and the verified parent-spoke binding.
+    store = hub.state.system_state
+    entry = (store.get("agent_config", {}) or {}).get(agent_pk, {}) or {}
+    cs_cfg = entry.get("client_simulation") or {}
+    pinned = cs_cfg.get("tenant_pinned") is True
+    pinned_raw = raw_tenant_id(cs_cfg.get("tenant_id"))
+
+    parent_pk = hub._primary_key(parent_spoke)
+    parent_raw = hub.state.get_spoke_tenant(parent_pk)
+    if not parent_raw:
+        raise ValueError("Owning spoke tenant is unknown")
+    # Canonicalize the parent before applying inheritance rules.
+    try:
+        parent_tenant = hub.state.tenant_key(parent_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Owning spoke tenant is ambiguous") from exc
+    if not parent_tenant or same_tenant(parent_tenant, access.ADMIN_TENANT_ID):
+        raise ValueError("Owning spoke tenant is not assigned")
+
+    parent_shared = access.tenant_is_shared(parent_tenant)
+    # A pinned agent may differ from its parent only when that parent is shared.
+    if pinned:
+        agent_tenant = _remote_usb_canonical_tenant(hub, pinned_raw)
+        if not parent_shared and not same_tenant(agent_tenant, parent_tenant):
+            raise ValueError("Agent tenant conflicts with its dedicated owning spoke")
+        return agent_tenant
+
+    if pinned_raw:
+        try:
+            inherited_tenant = hub.state.tenant_key(pinned_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Agent tenant ownership is ambiguous") from exc
+        if not inherited_tenant or not same_tenant(inherited_tenant, parent_tenant):
+            raise ValueError("Unpinned agent tenant conflicts with its owning spoke")
+    # Shared spokes require explicit per-agent tenant ownership.
+    if parent_shared:
+        raise ValueError("An agent on a shared spoke must have an explicit tenant pin")
+    return _remote_usb_canonical_tenant(hub, parent_tenant)
+
+
+def _remote_usb_saved_config_for_tenant(
+        hub, agent_pk: str, item: Optional[dict],  # noqa: UP045 -- Python 3.9
+        entry: dict, tenant_id: str) -> dict:
+    """Expose pairing data only when its saved parent and tenant owner are verified."""
+    if not isinstance(entry, dict):
+        return {}
+    remote = entry.get("remote_usb")
+    if not isinstance(remote, dict) or not remote.get("owner_tenant_id"):
+        return {}
+    parent_spoke = str(remote.get("owner_spoke_id") or "")
+    if not parent_spoke or not _remote_usb_spoke_is_valid(hub, parent_spoke):
+        return {}
+    if item is not None:
+        current_spoke = str(item.get("spoke_id") or "")
+        if (not current_spoke
+                or hub._primary_key(current_spoke) != hub._primary_key(parent_spoke)):
+            return {}
+    try:
+        owner = _remote_usb_owner_tenant(hub, agent_pk, parent_spoke)
+    except ValueError:
+        return {}
+    if (same_tenant(owner, tenant_id)
+            and same_tenant(remote["owner_tenant_id"], owner)):
+        return remote
+    return {}
+
+
+def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict,
+                              store: dict, tenant_id: str,
+                              roster_agent_pks: set,
+                              unavailable_peer_ids: dict) -> list:
+    """Keep verified same-tenant peers visible even when their agents are offline."""
+    if not isinstance(peers, list):
+        return []
+    visible = []
+    for peer in peers:
+        if not isinstance(peer, dict) or not peer.get("agent_id"):
+            continue
+        agent_pk = hub._agent_primary_key(str(peer["agent_id"]))
+        # Never replace a failed current-owner check with the saved owner.
+        if agent_pk not in remote_configs and agent_pk not in roster_agent_pks:
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, None, entry, tenant_id)
+            if remote:
+                remote_configs[agent_pk] = remote
+        if agent_pk in remote_configs:
+            if agent_pk not in roster_agent_pks:
+                unavailable_peer_ids[agent_pk] = str(peer["agent_id"])
+            visible.append(peer)
+    return visible
+
+
+def _remote_usb_spoke_is_valid(hub, spoke_id: str) -> bool:
+    """Check that a stored USB/IP parent is an approved agent-hosting spoke."""
+    spoke_pk = hub._primary_key(spoke_id)
+    approved = getattr(hub, "approved_modules", {}) or {}
+    if approved.get(spoke_pk) is not True:
+        return False
+    metadata = hub.state.system_state.get("module_metadata", {}) or {}
+    module = metadata.get(spoke_pk) or metadata.get(spoke_id) or {}
+    module_type = (
+        (getattr(hub, "spoke_module_types", {}) or {}).get(spoke_pk)
+        or module.get("module_type")
+    )
+    return module_type in {"hypervisor", "simulation"}
+
+
+async def _find_live_remote_usb_agent(hub, agent_id: str, tenant_id: str,
+                                      spokes=None) -> dict:
+    """Find one current agent parent using only spokes visible to the tenant."""
+    agent_pk = hub._agent_primary_key(agent_id)
+    spokes = list(dict.fromkeys(spokes if spokes is not None else (
+        hub.get_hypervisor_spokes_for_tenant(tenant_id) or []
+    )))
+    matches = []
+    failures = []
+
+    async def _read_agents(spoke_id):
+        """Fetch the live agent list from one connected parent spoke."""
+        try:
+            async with _FANOUT_SEM:
+                response = await hub.request_response(
+                    spoke_id, "GET_AGENTS", {}, timeout=15.0)
+            data = (response.get("payload", {}).get("data", response)
+                    if isinstance(response, dict) else {})
+            if not isinstance(data, dict) or data.get("status") == "ERROR":
+                raise RuntimeError("GET_AGENTS returned an invalid response")
+            return spoke_id, data.get("agents", []) or []
+        except Exception as exc:  # noqa: BLE001 — incomplete discovery cannot prove uniqueness
+            return spoke_id, exc
+
+    results = await asyncio.gather(*(_read_agents(spoke) for spoke in spokes))
+    for spoke_id, result in results:
+        if isinstance(result, Exception):
+            failures.append(spoke_id)
+            continue
+        for item in result:
+            if not isinstance(item, dict):
+                continue
+            reported_id = str(item.get("agent_id") or "")
+            if reported_id and hub._agent_primary_key(reported_id) == agent_pk:
+                matches.append({
+                    "agent_pk": agent_pk,
+                    "agent_id": reported_id,
+                    "spoke_id": hub._primary_key(spoke_id),
+                    "agent": item,
+                })
+    if failures:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not verify every connected Proxmox agent spoke",
+        )
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Agent identity is ambiguous across spokes")
+    if not matches:
+        raise HTTPException(status_code=404, detail="Agent is not currently connected")
+    match = matches[0]
+    if not _remote_usb_spoke_is_valid(hub, match["spoke_id"]):
+        raise HTTPException(status_code=409, detail="Agent parent is not an approved Proxmox spoke")
+    entry = (hub.state.system_state.get("agent_config", {}) or {}).get(agent_pk, {}) or {}
+    remote = entry.get("remote_usb") or {}
+    previous_spoke = remote.get("owner_spoke_id")
+    active = bool((remote.get("exporter") or {}).get("enabled"))
+    active = active or bool((remote.get("importer") or {}).get("sources"))
+    if active and previous_spoke and hub._primary_key(previous_spoke) != match["spoke_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Agent moved from its saved USB/IP parent; unpair it before reconfiguring",
+        )
+    return match
+
+
+def _remote_usb_runtime_config(entry: dict) -> dict:
+    """Project only persisted runtime settings into an agent config push."""
+    config = {
+        key: entry[key]
+        for key in ("client_simulation", "remote_usb", "managed_crontab")
+        if key in entry
+    }
+    if "remote_usb_revision" in entry:
+        config["remote_usb_revision"] = entry["remote_usb_revision"]
+    return config
+
+
+def _remote_usb_update_lock() -> asyncio.Lock:
+    """Return a lock scoped to the current event loop for USB config writes."""
+    loop = asyncio.get_running_loop()
+    lock = _remote_usb_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _remote_usb_locks[loop] = lock
+    return lock
+
+
+def _next_remote_usb_revision(entry: dict) -> int:
+    """Advance the persisted per-agent revision used to reject stale queued configs."""
+    current = entry.get("remote_usb_revision", 0)
+    if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+        raise ValueError("Saved Remote USB config revision is invalid")
+    revision = current + 1
+    entry["remote_usb_revision"] = revision
+    return revision
+
+
+def _remote_usb_compensation_entry(entry: dict, roles: set[str]) -> dict:
+    """Build a rollback push that clears roles absent from the previous config."""
+    # Snapshot the saved config without changing the caller's transaction state.
+    result = copy.deepcopy(entry)
+    remote = result.get("remote_usb")
+    remote = copy.deepcopy(remote) if isinstance(remote, dict) else {}
+    # Supply explicit neutral role values so receivers clear partially applied state.
+    defaults = {
+        "exporter": {
+            "enabled": False, "address": "", "allowed_clients": [],
+            "vidpids": [], "paired_importers": [],
+        },
+        "importer": {"sources": []},
+    }
+    # Restore any prior settings for each role, then return the compensation config.
+    for role in roles:
+        previous = remote.get(role)
+        role_config = dict(defaults[role])
+        if isinstance(previous, dict):
+            role_config.update(previous)
+        remote[role] = role_config
+    result["remote_usb"] = remote
+    return result
+
+
+async def push_remote_usb_agent_config(hub, agent_id: str, entry: dict,
+                                       owning_spoke: str, *,
+                                       bump_revision: bool = True,
+                                       remote_usb_override: Optional[dict] = None) -> dict:
+    """Deliver Remote USB settings to the exact persisted parent, with honest status."""
+    if bump_revision:
+        try:
+            _next_remote_usb_revision(entry)
+        except ValueError as exc:
+            return {"status": "failed", "queued": False, "acknowledged": False,
+                    "message": str(exc)}
+    hub.state._mark_dirty()
+    runtime_config = _remote_usb_runtime_config(entry)
+    if remote_usb_override is not None:
+        runtime_config["remote_usb"] = copy.deepcopy(remote_usb_override)
+    payload = {
+        "agent_id": agent_id,
+        "config": runtime_config,
+    }
+    try:
+        push = getattr(hub, "push_or_queue_to_spoke", None)
+        if callable(push):
+            outcome = await push(owning_spoke, "SET_AGENT_CONFIG", payload)
+            queued = bool(outcome.get("queued"))
+            response = outcome.get("result") or {}
+        else:
+            response = await hub.request_response(
+                owning_spoke, "SET_AGENT_CONFIG", payload)
+            queued = False
+        data = (response.get("payload", {}).get("data", response)
+                if isinstance(response, dict) else {})
+        if queued:
+            return {"status": "queued", "queued": True, "acknowledged": False}
+        if isinstance(data, dict) and data.get("status") == "SUCCESS":
+            return {"status": "acknowledged", "queued": False, "acknowledged": True}
+        message = str((data or {}).get("message") or "Spoke rejected Remote USB config")
+        if "agent not connected" in message.lower():
+            return {"status": "saved_for_reconnect", "queued": False,
+                    "acknowledged": False}
+        logger.warning("Remote USB config push failed for agent %s via %s: %s",
+                       agent_id, owning_spoke, message)
+        return {"status": "failed", "queued": False, "acknowledged": False,
+                "message": message[:240]}
+    except Exception as exc:  # noqa: BLE001 — report failed delivery to the caller
+        logger.warning("Remote USB config push failed for agent %s via %s: %s",
+                       agent_id, owning_spoke, exc)
+        return {"status": "failed", "queued": False, "acknowledged": False,
+                "message": str(exc)[:240]}
+
+
+async def _apply_remote_usb_config_changes(hub, changes: list[dict]) -> list[dict]:
+    """Persist and deliver a multi-agent USB config change with compensation."""
+    async with _remote_usb_update_lock():
+        store = hub.state.system_state.setdefault("agent_config", {})
+        # Reject stale candidates instead of overwriting another config update.
+        for change in changes:
+            current = store.get(change["agent_pk"])
+            if current != change["previous"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Agent config changed while Remote USB was being updated; retry",
+                )
+            revision = (change["candidate"] or {}).get("remote_usb_revision", 0)
+            if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+                raise HTTPException(status_code=409, detail="Saved Remote USB config revision is invalid")
+        for change in changes:
+            store[change["agent_pk"]] = copy.deepcopy(change["candidate"])
+        hub.state._mark_dirty()
+
+        deliveries = await asyncio.gather(*(
+            push_remote_usb_agent_config(
+                hub, change["agent_id"], store[change["agent_pk"]],
+                change["spoke_id"])
+            for change in changes
+        ))
+        if not any(result["status"] == "failed" for result in deliveries):
+            hub.state._mark_dirty()
+            return deliveries
+
+        # Restore only fields this transaction changed, retaining other updates
+        # and the higher revision needed to invalidate any queued old command.
+        for change in changes:
+            current = dict(store.get(change["agent_pk"]) or {})
+            previous = change["previous"] or {}
+            for field in change["changed_fields"]:
+                if field in previous:
+                    current[field] = copy.deepcopy(previous[field])
+                else:
+                    current.pop(field, None)
+            store[change["agent_pk"]] = current
+        hub.state._mark_dirty()
+
+        compensation_entries = []
+        compensation_errors = {}
+        for change in changes:
+            current = store[change["agent_pk"]]
+            try:
+                _next_remote_usb_revision(current)
+            except ValueError as exc:
+                compensation_errors[change["agent_id"]] = {
+                    "status": "failed",
+                    "queued": False,
+                    "acknowledged": False,
+                    "message": str(exc),
+                }
+                continue
+            compensation_entries.append((
+                change,
+                _remote_usb_compensation_entry(current, change["roles"]),
+            ))
+        hub.state._mark_dirty()
+        compensation_results = await asyncio.gather(*(
+            push_remote_usb_agent_config(
+                hub,
+                change["agent_id"],
+                store[change["agent_pk"]],
+                change["spoke_id"],
+                bump_revision=False,
+                remote_usb_override=entry["remote_usb"],
+            )
+            for change, entry in compensation_entries
+        ))
+        compensation_by_agent = {
+            change["agent_id"]: result
+            for (change, _entry), result in zip(compensation_entries, compensation_results)
+        }
+        compensation_by_agent.update(compensation_errors)
+        hub.state._mark_dirty()
+        if any(result["status"] == "failed" for result in compensation_by_agent.values()):
+            rollback_status = "rollback_failed"
+        elif any(result["status"] in {"queued", "saved_for_reconnect"}
+                 for result in compensation_by_agent.values()):
+            rollback_status = "rollback_pending"
+        else:
+            rollback_status = "rolled_back"
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "status": rollback_status,
+                "delivery": {
+                    change["agent_id"]: result
+                    for change, result in zip(changes, deliveries)
+                },
+                "compensation": compensation_by_agent,
+            },
+        )
+
+
+async def refresh_remote_usb_allowlist(hub, tenant_id: Optional[str] = None) -> list[dict]:
+    """Refresh active Remote USB agents after platform or tenant certification changes."""
+    config_store = hub.state.system_state.get("agent_config", {}) or {}
+    tenants: dict[str, list[tuple[str, dict, dict]]] = {}
+    failures = []
+
+    # Group active exporter/importer configs by their previously validated tenant.
+    for agent_pk, entry in config_store.items():
+        if not isinstance(entry, dict):
+            continue
+        remote = entry.get("remote_usb") or {}
+        exporter = remote.get("exporter") or {}
+        importer = remote.get("importer") or {}
+        if not exporter.get("enabled") and not importer.get("sources"):
+            continue
+        try:
+            owner_tenant = _remote_usb_canonical_tenant(
+                hub, remote.get("owner_tenant_id"))
+        except ValueError as exc:
+            failures.append({
+                "agent_id": remote.get("agent_id") or agent_pk,
+                "status": "failed",
+                "message": str(exc),
+            })
+            continue
+        if tenant_id and not same_tenant(owner_tenant, tenant_id):
+            continue
+        tenants.setdefault(owner_tenant, []).append((
+            agent_pk, copy.deepcopy(entry), copy.deepcopy(remote)))
+
+    # Rebuild each tenant's effective certified list from the same shared helper.
+    deliveries = list(failures)
+    for owner_tenant, agents in tenants.items():
+        approvals = await effective_usb_vidpids(hub.simulations_store, owner_tenant)
+        vidpids = sorted({
+            str(item.get("vidpid") or "").strip().lower()
+            for item in approvals
+            if isinstance(item, dict)
+            and _USBIP_VIDPID_RE.fullmatch(str(item.get("vidpid") or "").strip().lower())
+        })
+        for agent_pk, entry, remote in agents:
+            updated = dict(remote)
+            changed = False
+            exporter = dict(updated.get("exporter") or {})
+            if exporter.get("enabled") and exporter.get("vidpids") != vidpids:
+                exporter["vidpids"] = vidpids
+                updated["exporter"] = exporter
+                changed = True
+            importer = dict(updated.get("importer") or {})
+            sources = copy.deepcopy(importer.get("sources") or [])
+            if not isinstance(sources, list) or any(not isinstance(item, dict) for item in sources):
+                deliveries.append({
+                    "agent_id": updated.get("agent_id") or agent_pk,
+                    "status": "failed",
+                    "message": "Saved importer source state is invalid",
+                })
+                continue
+            for source in sources:
+                if source.get("vidpids") != vidpids:
+                    source["vidpids"] = vidpids
+                    changed = True
+            if changed and sources:
+                importer["sources"] = sources
+                updated["importer"] = importer
+            if not changed:
+                continue
+
+            spoke_id = str(updated.get("owner_spoke_id") or "")
+            if not spoke_id or not _remote_usb_spoke_is_valid(hub, spoke_id):
+                deliveries.append({
+                    "agent_id": updated.get("agent_id") or agent_pk,
+                    "status": "failed",
+                    "message": "Saved parent spoke is no longer approved",
+                })
+                continue
+            async with _remote_usb_update_lock():
+                if config_store.get(agent_pk) != entry:
+                    deliveries.append({
+                        "agent_id": updated.get("agent_id") or agent_pk,
+                        "status": "failed",
+                        "message": "Agent config changed during allowlist refresh",
+                    })
+                    continue
+                updated_entry = copy.deepcopy(entry)
+                updated_entry["remote_usb"] = updated
+                config_store[agent_pk] = updated_entry
+                hub.state._mark_dirty()
+                result = await push_remote_usb_agent_config(
+                    hub, updated.get("agent_id") or agent_pk,
+                    updated_entry, spoke_id)
+                if result.get("status") == "failed":
+                    # Keep the old policy so a failed revocation remains retryable.
+                    # Preserve the bumped revision in case the spoke applied it.
+                    updated_entry["remote_usb"] = copy.deepcopy(remote)
+                    hub.state._mark_dirty()
+            deliveries.append({
+                "agent_id": updated.get("agent_id") or agent_pk,
+                **result,
+            })
+
+    return deliveries
 
 
 class _SpokeConnectionError(RuntimeError):
@@ -134,8 +659,37 @@ def bust_pxmx_agents_cache():
     try:
         _AGENTS_CACHE["data"] = None
         _AGENTS_CACHE["ts"] = 0.0
+        for scoped_cache in _AGENTS_SCOPED_CACHE.values():
+            scoped_cache["data"] = None
+            scoped_cache["ts"] = 0.0
     except Exception:  # noqa: BLE001
         pass
+
+
+def _agents_cache_for_scope(scope_key):
+    """Return the full or tenant-specific agent roster cache."""
+    # Keep unscoped callers on the persisted full-roster cache.
+    if scope_key is None:
+        return _AGENTS_CACHE
+    # Normalize the key and reuse an existing per-tenant entry.
+    key = str(scope_key)
+    cache = _AGENTS_SCOPED_CACHE.get(key)
+    if cache is None:
+        # Seed a cold tenant entry from the complete warm-start cache when available.
+        cache = {
+            "data": _AGENTS_CACHE["data"],
+            "ts": _AGENTS_CACHE["ts"],
+            "refreshing": False,
+        }
+        _AGENTS_SCOPED_CACHE[key] = cache
+        # Bound cache growth without evicting entries with a refresh in flight.
+        _prune(
+            _AGENTS_SCOPED_CACHE,
+            _TTL_CACHE_MAX,
+            lambda value: value["ts"],
+            keep=lambda value: value["refreshing"],
+        )
+    return cache
 
 
 def _agents_lock() -> "asyncio.Lock":
@@ -461,33 +1015,34 @@ def _purge_agent_state(hub, agent_id):
     return dirty
 
 
-async def cached_agents(hub, agent_spokes):
-    """The aggregated agents payload, stale-while-revalidate: served from
-    ``_AGENTS_CACHE`` while younger than ``_AGENTS_STALE_S`` (past
-    ``_AGENTS_FRESH_S`` one background refresh starts); a live fan-out only
-    when there is no servable cache."""
+async def cached_agents(hub, agent_spokes, scope_key=None):
+    """Serve the full or tenant-specific agent roster with stale-while-revalidate."""
+    cache = _agents_cache_for_scope(scope_key)
     # Age of the cached payload (None when there is none).
-    cached = _AGENTS_CACHE["data"]
-    age = (time.time() - _AGENTS_CACHE["ts"]) if cached is not None else None
+    cached = cache["data"]
+    age = (time.time() - cache["ts"]) if cached is not None else None
     # Inside the stale window → serve instantly; past fresh-TTL, kick ONE
     # background refresh (the ``not refreshing`` guard avoids a pile-up).
     if cached is not None and age is not None and age < _AGENTS_STALE_S:
-        if age >= _AGENTS_FRESH_S and not _AGENTS_CACHE["refreshing"]:
-            asyncio.create_task(_maybe_refresh_agents(hub, agent_spokes))
+        if age >= _AGENTS_FRESH_S and not cache["refreshing"]:
+            asyncio.create_task(_maybe_refresh_agents(
+                hub, agent_spokes, scope_key=scope_key))
         return cached
     # No servable cache → forced refresh. The lock serializes concurrent
     # first-loaders into a single fan-out; each re-checks under the lock.
-    return await _maybe_refresh_agents(hub, agent_spokes, force=True) \
+    return await _maybe_refresh_agents(
+        hub, agent_spokes, force=True, scope_key=scope_key) \
         or {"agents": [], "pending_agents": [], "spoke_connected": True}
 
 
-async def _maybe_refresh_agents(hub, agent_spokes, force=False):
+async def _maybe_refresh_agents(hub, agent_spokes, force=False, scope_key=None):
     """Under ``_agents_lock``: serve the cached payload if it's still fresh
     (unless ``force``); otherwise recompute it concurrently and store.
     Serializing here collapses N simultaneous page-loads into a single
     GET_AGENTS fan-out — later waiters re-check under the lock and return the
     just-refreshed payload instead of re-fanning. Returns the served payload
-    (fresh, recomputed, or stale-on-failure). Module-level for testability.
+    (fresh, recomputed, or stale-on-failure). Tenant-scoped calls use a
+    separate entry and refresh only their visible spokes.
 
     ``force`` means "the caller already decided the cache is unservable and
     wants a refresh" — but it does NOT bypass a genuinely-fresh result. If a
@@ -496,33 +1051,31 @@ async def _maybe_refresh_agents(hub, agent_spokes, force=False):
     of serializing here. So the fresh-cache re-check below is unconditional."""
     # Only one refresh at a time (per event loop).
     async with _agents_lock():
+        cache = _agents_cache_for_scope(scope_key)
         # A fresh enough cached payload is served as-is.
-        cached = _AGENTS_CACHE["data"]
-        age = (time.time() - _AGENTS_CACHE["ts"]) if cached is not None else None
+        cached = cache["data"]
+        age = (time.time() - cache["ts"]) if cached is not None else None
         if cached is not None and age is not None and age < _AGENTS_FRESH_S:
             return cached
         # Flag the refresh so other callers do not start another one.
-        _AGENTS_CACHE["refreshing"] = True
+        cache["refreshing"] = True
         try:
             # Rebuild the payload from every spoke and store it with a timestamp.
             result = await _aggregate_agents(hub, agent_spokes)
-            _AGENTS_CACHE["data"] = result
-            _AGENTS_CACHE["ts"] = time.time()
-            try:  # warm-start snapshot (off-thread) so the Agents tile seeds on restart
-                # Snapshot writer and hub encryption, so the cache is saved encrypted.
-                from tenant_sharded import snapshot_save
-                from security.encryption import hub_encryption
-                import os as _os
-                # Write the snapshot in a worker thread so the event loop is not blocked by disk
-                # I/O.
-                await asyncio.to_thread(
-                    snapshot_save,
-                    _os.path.join(hub.state.data_dir, "pxmx", "agents_cache.json"),
-                    {"data": result, "ts": _AGENTS_CACHE["ts"]},
-                    encrypt=lambda s: hub_encryption.encrypt(s))
-            # A failed snapshot only costs the warm start; ignore it.
-            except Exception:  # noqa: BLE001
-                pass
+            cache["data"] = result
+            cache["ts"] = time.time()
+            if scope_key is None:
+                try:  # warm-start snapshot for the full fleet roster
+                    from tenant_sharded import snapshot_save
+                    from security.encryption import hub_encryption
+                    import os as _os
+                    await asyncio.to_thread(
+                        snapshot_save,
+                        _os.path.join(hub.state.data_dir, "pxmx", "agents_cache.json"),
+                        {"data": result, "ts": cache["ts"]},
+                        encrypt=lambda s: hub_encryption.encrypt(s))
+                except Exception:  # noqa: BLE001 — snapshot only affects warm start
+                    pass
             return result
         # A failed refresh is logged and the previous (stale) payload is served instead.
         except Exception:
@@ -530,7 +1083,7 @@ async def _maybe_refresh_agents(hub, agent_spokes, force=False):
             return cached  # serve stale rather than blanking the tile
         # Always clear the refreshing flag, whatever happened.
         finally:
-            _AGENTS_CACHE["refreshing"] = False
+            cache["refreshing"] = False
 
 
 async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
@@ -556,10 +1109,33 @@ async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
     # Track whether the config was delivered live or queued for later.
     pushed = False
     queued = False
-    # Owning spoke: the given one, else the spoke the agent is connected through, else any
-    # hypervisor spoke.
-    owning_spoke = owning_spoke or hub.get_spoke_for_agent(agent_id, fallback_hypervisor=False) \
-        or hub.get_hypervisor_spoke()
+    # Preserve Remote USB and other managed runtime keys when an older config
+    # route sends only a partial update.
+    agent_pk = hub._agent_primary_key(agent_id)
+    stored = (hub.state.system_state.get("agent_config", {}) or {}).get(agent_pk, {}) or {}
+    runtime_cfg = _remote_usb_runtime_config(stored)
+    for key, value in (push_cfg or {}).items():
+        if isinstance(value, dict) and isinstance(runtime_cfg.get(key), dict):
+            runtime_cfg[key] = {**runtime_cfg[key], **value}
+        else:
+            runtime_cfg[key] = value
+    # A configured USB/IP agent always uses its saved parent; never fall back
+    # to an unrelated hypervisor when the live association is missing.
+    remote = stored.get("remote_usb") or {}
+    if remote.get("owner_spoke_id"):
+        saved_parent = remote.get("owner_spoke_id")
+        if (not saved_parent or not _remote_usb_spoke_is_valid(hub, saved_parent)
+                or (owning_spoke and hub._primary_key(owning_spoke)
+                    != hub._primary_key(saved_parent))):
+            logger.warning("Refusing config push for Remote USB agent %s without its exact saved parent",
+                           agent_id)
+            return pushed, queued
+        owning_spoke = saved_parent
+    else:
+        # Otherwise use the current agent parent, falling back only for legacy
+        # config writes that predate the authoritative Remote USB binding.
+        owning_spoke = owning_spoke or hub.get_spoke_for_agent(agent_id, fallback_hypervisor=False) \
+            or hub.get_hypervisor_spoke()
     # Nothing to push to when no spoke can be found.
     if owning_spoke:
         try:
@@ -568,7 +1144,7 @@ async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
             if callable(push):
                 outcome = await push(owning_spoke, "SET_AGENT_CONFIG", {
                     "agent_id": agent_id,
-                    "config": push_cfg,
+                    "config": runtime_cfg,
                 })
                 # Unwrap the reply; a queued push or a SUCCESS reply both count as delivered.
                 queued = bool(outcome.get("queued"))
@@ -579,7 +1155,7 @@ async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
             else:
                 res = await hub.request_response(owning_spoke, "SET_AGENT_CONFIG", {
                     "agent_id": agent_id,
-                    "config": push_cfg,
+                    "config": runtime_cfg,
                 })
                 rdata = res.get("payload", {}).get("data", res) if isinstance(res, dict) else res
                 pushed = rdata.get("status") == "SUCCESS"
@@ -590,30 +1166,32 @@ async def push_pxmx_agent_config(hub, agent_id, push_cfg, owning_spoke=None):
 
 
 async def pxmx_agents_payload(hub, tid):
-    """Aggregates GET_AGENTS across EVERY agent-hosting spoke (hypervisor=pxmx,
-    simulation=cs — both subclass AgentHostingControlPlane), not just pxmx: a
-    Proxmox host agent can dial a cs spoke's ``/ws/agent`` directly (the
-    split-topology work), and those agents would otherwise be invisible here
-    entirely. Each agent is tagged with its own owning spoke_id so approve/
-    revoke route correctly regardless of which spoke it's actually connected
-    to. ``tid`` is an ALREADY-RESOLVED tenant id (``None`` == the unscoped
-    programmatic roster; ``"default"`` == the ADMIN tenant scope, i.e.
-    UNASSIGNED + explicitly-default + shared agents only) — the caller (the
-    ``/api/pxmx/agents`` route via ``_resolve_tenant``, or the
-    tenant-self-service ``/tenant/{tenant}/agents`` route in onboarding.py)
-    owns picking it; this function only filters.
+    """Aggregate GET_AGENTS from the global or tenant-visible agent spokes.
+    For a selected tenant, query only approved hypervisor/simulation spokes
+    visible to it, including shared spokes allowed by its shared-access mode.
+    A Proxmox host agent can dial a cs spoke's ``/ws/agent`` directly, so both
+    module types still contribute to the tenant's roster. Each agent is tagged
+    with its owning spoke so approve/revoke route correctly regardless of
+    topology. ``tid`` is an ALREADY-RESOLVED tenant id (``None`` means the
+    unscoped programmatic roster); the caller owns picking it.
 
-    Serves a stale-while-revalidate cache (``_AGENTS_CACHE``): fresh within
-    ``_AGENTS_FRESH_S`` (instant serve), servable-stale until
-    ``_AGENTS_STALE_S`` (instant serve + one background refresh), and a forced
-    refresh only when there's no servable cache. This keeps Setup → Spokes &
-    Agents (and My Devices) instant on repeat loads and stops a single slow /
-    reconnecting spoke from blocking the tile every page view. Module-level
-    (not a route closure) so both callers share the ONE cache."""
-    # Every hypervisor and simulation spoke, de-duplicated in order.
-    agent_spokes = list(dict.fromkeys(
-        hub.get_all_spokes_by_type("hypervisor") + hub.get_all_spokes_by_type("simulation")
-    ))
+    The full roster and each tenant roster use stale-while-revalidate cache
+    entries; the full cache remains the persisted warm-start snapshot. A
+    tenant's scoped cache may seed from that complete snapshot, then refreshes
+    only spokes visible to that tenant.
+    """
+    # Scope the fan-out before any spoke receives GET_AGENTS.
+    if tid:
+        agent_spokes = list(dict.fromkeys(
+            hub.get_hypervisor_spokes_for_tenant(tid) or []
+        ))
+        cache_scope = str(tid)
+    else:
+        agent_spokes = list(dict.fromkeys(
+            hub.get_all_spokes_by_type("hypervisor")
+            + hub.get_all_spokes_by_type("simulation")
+        ))
+        cache_scope = None
 
     if not agent_spokes:
         # Empty live roster, flagged as "no spoke connected".
@@ -622,7 +1200,7 @@ async def pxmx_agents_payload(hub, tid):
         # seen + deleted (was: empty, agents invisible/undeletable).
         live = {"agents": [], "pending_agents": [], "spoke_connected": False}
     else:
-        live = await cached_agents(hub, agent_spokes)
+        live = await cached_agents(hub, agent_spokes, scope_key=cache_scope)
 
     # Ids already shown as live or pending, so the offline roster skips them.
     # Append the offline relayed-agent roster (reconstructed from persisted
@@ -653,6 +1231,10 @@ async def pxmx_agents_payload(hub, tid):
     if scope is not None:
         # Spoke metadata, for tenants inherited from the parent spoke.
         md = hub.state.system_state.get("module_metadata", {}) or {}
+        visible_spokes = {
+            hub._primary_key(str(spoke_id)) for spoke_id in agent_spokes
+        }
+
         def _agent_tid(a):
             """Effective tenant of an agent: its own pinned tenant, else its parent spoke's tenant.
             """
@@ -660,11 +1242,21 @@ async def pxmx_agents_payload(hub, tid):
             if pin:
                 return pin
             return (md.get(a.get("spoke_id"), {}) or {}).get("tenant_id")
-        # Filter all three lists down to agents in scope.
-        for _k in ("agents", "pending_agents", "offline_agents"):
+
+        # A tenant cache can be seeded from the full cache; recheck live rows
+        # against the currently allowed spokes after shared access changes.
+        for _k in ("agents", "pending_agents"):
             if isinstance(out.get(_k), list):
                 out[_k] = [a for a in out[_k]
-                           if access.in_tenant_scope(_agent_tid(a), scope)]
+                           if access.in_tenant_scope(_agent_tid(a), scope)
+                           and hub._primary_key(str(
+                               a.get("spoke_id") or a.get("spoke_guid") or ""
+                           )) in visible_spokes]
+        if isinstance(out.get("offline_agents"), list):
+            out["offline_agents"] = [
+                a for a in out["offline_agents"]
+                if access.in_tenant_scope(_agent_tid(a), scope)
+            ]
     # Return the (possibly filtered) roster.
     return out
 
@@ -1349,6 +1941,525 @@ def register(app, hub, ctx):
         hub.state._mark_dirty()
         return {"status": "ok", "message": f"Agent '{agent_id}' renamed to '{display_name}'"}
 
+    def _remote_usb_selected_tenant(request, body, *, write=False):
+        """Resolve Remote USB scope from the session or the admin tenant switch."""
+        sess = _session_user(request)
+        if not sess:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        requested_tenant = str(body.get("tenant_id") or "").strip()
+        if _is_admin(sess):
+            # A global admin must switch tenants; never trust the request body alone.
+            selected_tenant = (hub.state.system_state.get("active_tenant") or "").strip()
+            if not selected_tenant or not requested_tenant or not same_tenant(
+                    selected_tenant, requested_tenant):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Switch to the tenant before managing Remote USB",
+                )
+        elif access.is_tenant_admin(sess):
+            # Resolve the tenant from the session and enforce its write/read scope.
+            selected_tenant = _resolve_tenant(request, requested_tenant)
+            scope = (access.write_scope if write else access.read_scope)(
+                sess, selected_tenant)
+            if (not requested_tenant or not selected_tenant
+                    or not same_tenant(selected_tenant, requested_tenant)
+                    or scope != "full"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="You may only manage Remote USB in your own tenant",
+                )
+        else:
+            raise HTTPException(status_code=403, detail="Tenant admin access required")
+        try:
+            return _remote_usb_canonical_tenant(hub, selected_tenant)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _remote_usb_pair_agent(agent_id, tenant_id):
+        """Verify live parent and tenant ownership before changing an agent."""
+        # Restrict live discovery to the selected tenant's visible parent spokes.
+        match = await _find_live_remote_usb_agent(hub, agent_id, tenant_id)
+        try:
+            owner = _remote_usb_owner_tenant(
+                hub, match["agent_pk"], match["spoke_id"])
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not same_tenant(owner, tenant_id):
+            raise HTTPException(status_code=403, detail="Agent is not owned by the selected tenant")
+        # Reject stale saved pair ownership before writing new config.
+        store = hub.state.system_state.get("agent_config", {}) or {}
+        entry = store.get(match["agent_pk"], {}) or {}
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=409, detail="Saved agent config is invalid")
+        saved = entry.get("remote_usb") or {}
+        saved_tenant = saved.get("owner_tenant_id")
+        if saved_tenant and not same_tenant(saved_tenant, owner):
+            raise HTTPException(
+                status_code=409,
+                detail="Saved USB/IP ownership changed; unpair the existing configuration first",
+            )
+        return match, owner, copy.deepcopy(entry), copy.deepcopy(entry) if match["agent_pk"] in store else None
+
+    @app.get("/api/pxmx/remote-usb")
+    async def get_remote_usb(request: Request, tenant_id: str = ""):
+        """Return the selected tenant's certified USBs and agent pairing roster."""
+        tenant_id = _remote_usb_selected_tenant(
+            request, {"tenant_id": tenant_id})
+        approvals = await effective_usb_vidpids(hub.simulations_store, tenant_id)
+        roster = await pxmx_agents_payload(hub, tenant_id)
+        store = hub.state.system_state.get("agent_config", {}) or {}
+        roster_items = list(roster.get("agents", []) or [])
+        live_ids = {
+            str(item.get("agent_id") or "")
+            for item in roster_items if item.get("agent_id")
+        }
+        # Keep saved pairings visible when their parent spoke is offline.
+        for item in roster.get("offline_agents", []) or []:
+            agent_id = str(item.get("agent_id") or "")
+            if not agent_id or agent_id in live_ids:
+                continue
+            agent_pk = hub._agent_primary_key(agent_id)
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, item, entry, tenant_id)
+            if not remote:
+                continue
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            if (exporter.get("enabled") or exporter.get("paired_importers")
+                    or importer.get("sources")):
+                roster_items.append(item)
+        agents = []
+        remote_configs = {}
+        for item in roster_items:
+            agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, item, entry, tenant_id)
+            if remote:
+                remote_configs[agent_pk] = remote
+        roster_agent_pks = {
+            hub._agent_primary_key(str(item.get("agent_id") or ""))
+            for item in roster_items if item.get("agent_id")
+        }
+        unavailable_peer_ids = {}
+        for item in roster_items:
+            agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
+            entry = store.get(agent_pk, {}) or {}
+            cs_config = entry.get("client_simulation") or {}
+            info = (getattr(hub, "agent_info", {}) or {}).get(agent_pk, {}) or {}
+            remote = remote_configs.get(agent_pk, {})
+            runtime = item.get("remote_usb")
+            if not isinstance(runtime, dict):
+                runtime = {}
+            exported = runtime.get("exported")
+            imported = runtime.get("imported")
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            paired_importers = _remote_usb_visible_peers(
+                hub, exporter.get("paired_importers"), remote_configs,
+                store, tenant_id, roster_agent_pks, unavailable_peer_ids)
+            sources = _remote_usb_visible_peers(
+                hub, importer.get("sources"), remote_configs, store, tenant_id,
+                roster_agent_pks, unavailable_peer_ids)
+            agents.append({
+                "agent_id": item.get("agent_id"),
+                "name": item.get("display_name") or item.get("hostname") or "Proxmox agent",
+                "hostname": item.get("hostname") or "",
+                "offline": item.get("offline") is True,
+                "remote_ip": item.get("remote_ip") or info.get("remote_ip") or "",
+                "client_simulation_enabled": cs_config.get("enabled") is True,
+                "remote_usb": {
+                    "runtime_status": runtime.get("status"),
+                    "exported": exported if isinstance(exported, int)
+                    and not isinstance(exported, bool) and exported >= 0 else 0,
+                    "imported": imported if isinstance(imported, int)
+                    and not isinstance(imported, bool) and imported >= 0 else 0,
+                    "exporter_enabled": bool(exporter.get("enabled")),
+                    "exporter_address": exporter.get("address") or "",
+                    "paired_importers": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in paired_importers
+                    ],
+                    "paired_importer_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in paired_importers
+                    ],
+                    "importer_sources": len(sources),
+                    "sources": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in sources
+                    ],
+                    "source_agent_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in sources
+                    ],
+                },
+            })
+        # Preserve unpairable links by adding verified, unavailable peers as rows.
+        pending_peer_ids = list(unavailable_peer_ids.items())
+        queued_peer_pks = set(unavailable_peer_ids)
+        included_agent_pks = set(roster_agent_pks)
+        cursor = 0
+        while cursor < len(pending_peer_ids):
+            agent_pk, agent_id = pending_peer_ids[cursor]
+            cursor += 1
+            if agent_pk in included_agent_pks:
+                continue
+            remote = remote_configs.get(agent_pk)
+            if not remote:
+                continue
+            entry = store.get(agent_pk, {}) or {}
+            if not isinstance(entry, dict):
+                continue
+            cs_config = entry.get("client_simulation") or {}
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            paired_importers = _remote_usb_visible_peers(
+                hub, exporter.get("paired_importers"), remote_configs,
+                store, tenant_id, roster_agent_pks, unavailable_peer_ids)
+            sources = _remote_usb_visible_peers(
+                hub, importer.get("sources"), remote_configs, store, tenant_id,
+                roster_agent_pks, unavailable_peer_ids)
+            agents.append({
+                "agent_id": agent_id,
+                "name": entry.get("display_name") or entry.get("hostname") or "Agent unavailable",
+                "hostname": entry.get("hostname") or "",
+                "offline": True,
+                "remote_ip": "",
+                "client_simulation_enabled": cs_config.get("enabled") is True,
+                "remote_usb": {
+                    "runtime_status": "unavailable",
+                    "exported": 0,
+                    "imported": 0,
+                    "exporter_enabled": bool(exporter.get("enabled")),
+                    "exporter_address": exporter.get("address") or "",
+                    "paired_importers": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in paired_importers
+                    ],
+                    "paired_importer_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in paired_importers
+                    ],
+                    "importer_sources": len(sources),
+                    "sources": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in sources
+                    ],
+                    "source_agent_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in sources
+                    ],
+                },
+            })
+            included_agent_pks.add(agent_pk)
+            # A missing peer may itself have configured links to other missing peers.
+            for peer_pk, peer_id in unavailable_peer_ids.items():
+                if peer_pk not in queued_peer_pks:
+                    pending_peer_ids.append((peer_pk, peer_id))
+                    queued_peer_pks.add(peer_pk)
+        return {
+            "tenant_id": tenant_id,
+            "certified_devices": approvals,
+            "agents": agents,
+        }
+
+    @app.post("/api/pxmx/remote-usb/pair")
+    async def pair_remote_usb(request: Request):
+        """Pair a certified USB/IP exporter with a Client-Sim importer."""
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="A JSON object is required")
+        tenant_id = _remote_usb_selected_tenant(request, data, write=True)
+        exporter_id = str(data.get("exporter_agent_id") or "").strip()
+        importer_id = str(data.get("importer_agent_id") or "").strip()
+        if not exporter_id or not importer_id:
+            raise HTTPException(status_code=400, detail="Exporter and importer agent ids are required")
+        exporter_pk = hub._agent_primary_key(exporter_id)
+        importer_pk = hub._agent_primary_key(importer_id)
+        if exporter_pk == importer_pk:
+            raise HTTPException(status_code=400, detail="Exporter and importer must be different agents")
+        try:
+            exporter_address = _remote_usb_private_ipv4(data.get("exporter_address"))
+            importer_address = _remote_usb_private_ipv4(data.get("importer_address"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if exporter_address == importer_address:
+            raise HTTPException(status_code=400, detail="Exporter and importer addresses must differ")
+
+        # Both endpoints must have one live, tenant-validated parent spoke.
+        exporter, exporter_tenant, exporter_entry, previous_exporter = await _remote_usb_pair_agent(
+            exporter_id, tenant_id)
+        importer, importer_tenant, importer_entry, previous_importer = await _remote_usb_pair_agent(
+            importer_id, tenant_id)
+        if not same_tenant(exporter_tenant, importer_tenant):
+            raise HTTPException(status_code=403, detail="USB/IP endpoints belong to different tenants")
+        # Persist inherited ownership with the config so the host can fail closed
+        # if a later hub update moves either agent to another tenant.
+        for owner, entry in (
+                (exporter_tenant, exporter_entry), (importer_tenant, importer_entry)):
+            cs_config = dict(entry.get("client_simulation") or {})
+            if not cs_config.get("tenant_pinned"):
+                cs_config["tenant_id"] = owner
+            entry["client_simulation"] = cs_config
+        cs_config = importer_entry.get("client_simulation") or {}
+        if cs_config.get("enabled") is not True:
+            raise HTTPException(status_code=409, detail="The importer must have Client Simulation enabled")
+
+        # Export only devices currently certified for the selected tenant.
+        approvals = await effective_usb_vidpids(hub.simulations_store, tenant_id)
+        vidpids = sorted({
+            str(item.get("vidpid") or "").strip().lower()
+            for item in approvals
+            if isinstance(item, dict)
+            and _USBIP_VIDPID_RE.fullmatch(str(item.get("vidpid") or "").strip().lower())
+        })
+        if not vidpids:
+            raise HTTPException(status_code=409, detail="No USB devices are certified for this tenant")
+
+        exporter_remote = dict(exporter_entry.get("remote_usb") or {})
+        importer_remote = dict(importer_entry.get("remote_usb") or {})
+        exporter_cfg = dict(exporter_remote.get("exporter") or {})
+        importer_cfg = dict(importer_remote.get("importer") or {})
+        paired = exporter_cfg.get("paired_importers") or []
+        if not isinstance(paired, list) or any(not isinstance(item, dict) for item in paired):
+            raise HTTPException(status_code=409, detail="Saved exporter pairing state is invalid")
+        paired = [
+            item for item in paired
+            if hub._agent_primary_key(str(item.get("agent_id") or "")) != importer_pk
+        ]
+        paired.append({"agent_id": importer["agent_id"], "address": importer_address})
+        try:
+            paired_clients = sorted({
+                _remote_usb_private_ipv4(item.get("address"))
+                for item in paired
+            })
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Saved exporter client address is invalid") from exc
+        exporter_cfg.update({
+            "enabled": True,
+            "address": exporter_address,
+            "allowed_clients": paired_clients,
+            "vidpids": vidpids,
+            "paired_importers": paired,
+        })
+
+        sources = importer_cfg.get("sources") or []
+        if not isinstance(sources, list) or any(not isinstance(item, dict) for item in sources):
+            raise HTTPException(status_code=409, detail="Saved importer source state is invalid")
+        exporter_pk = exporter["agent_pk"]
+        sources = [
+            item for item in sources
+            if hub._agent_primary_key(str(item.get("agent_id") or "")) != exporter_pk
+        ]
+        # Preserve other sources only after validating their network endpoints.
+        try:
+            for source in sources:
+                _remote_usb_private_ipv4(source.get("address"))
+                source["vidpids"] = vidpids
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Saved importer source address is invalid") from exc
+        sources.append({
+            "agent_id": exporter["agent_id"],
+            "address": exporter_address,
+            "vidpids": vidpids,
+        })
+        importer_cfg["sources"] = sources
+        exporter_remote.update({
+            "agent_id": exporter["agent_id"],
+            "owner_tenant_id": tenant_id,
+            "owner_spoke_id": exporter["spoke_id"],
+            "exporter": exporter_cfg,
+        })
+        importer_remote.update({
+            "agent_id": importer["agent_id"],
+            "owner_tenant_id": tenant_id,
+            "owner_spoke_id": importer["spoke_id"],
+            "importer": importer_cfg,
+        })
+        exporter_entry["remote_usb"] = exporter_remote
+        importer_entry["remote_usb"] = importer_remote
+        # Persist only when both endpoint configs are ready for a paired update.
+        deliveries = await _apply_remote_usb_config_changes(hub, [
+            {
+                "agent_id": exporter["agent_id"],
+                "agent_pk": exporter_pk,
+                "spoke_id": exporter["spoke_id"],
+                "previous": previous_exporter,
+                "candidate": exporter_entry,
+                "changed_fields": {"client_simulation", "remote_usb"},
+                "roles": {"exporter"},
+            },
+            {
+                "agent_id": importer["agent_id"],
+                "agent_pk": importer_pk,
+                "spoke_id": importer["spoke_id"],
+                "previous": previous_importer,
+                "candidate": importer_entry,
+                "changed_fields": {"client_simulation", "remote_usb"},
+                "roles": {"importer"},
+            },
+        ])
+        delivery = {
+            exporter["agent_id"]: deliveries[0],
+            importer["agent_id"]: deliveries[1],
+        }
+        statuses = {result["status"] for result in deliveries}
+        overall = (
+            "acknowledged" if statuses == {"acknowledged"}
+            else "partial_success" if "failed" in statuses
+            else "saved_pending_delivery"
+        )
+        return {"status": overall, "tenant_id": tenant_id, "delivery": delivery}
+
+    @app.post("/api/pxmx/remote-usb/unpair")
+    async def unpair_remote_usb(request: Request):
+        """Disable one saved USB/IP pairing using its recorded exact owners."""
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="A JSON object is required")
+        tenant_id = _remote_usb_selected_tenant(request, data, write=True)
+        exporter_id = str(data.get("exporter_agent_id") or "").strip()
+        importer_id = str(data.get("importer_agent_id") or "").strip()
+        if not exporter_id or not importer_id:
+            raise HTTPException(status_code=400, detail="Exporter and importer agent ids are required")
+        exporter_pk = hub._agent_primary_key(exporter_id)
+        importer_pk = hub._agent_primary_key(importer_id)
+        if exporter_pk == importer_pk:
+            raise HTTPException(status_code=400, detail="Exporter and importer must be different agents")
+        store = hub.state.system_state.setdefault("agent_config", {})
+        previous_exporter = copy.deepcopy(store.get(exporter_pk))
+        previous_importer = copy.deepcopy(store.get(importer_pk))
+        if (previous_exporter is None or previous_importer is None
+                or not isinstance(previous_exporter, dict)
+                or not isinstance(previous_importer, dict)):
+            raise HTTPException(status_code=404, detail="Saved pairing was not found for this tenant")
+        exporter_entry = copy.deepcopy(previous_exporter)
+        importer_entry = copy.deepcopy(previous_importer)
+        exporter_remote = dict(exporter_entry.get("remote_usb") or {})
+        importer_remote = dict(importer_entry.get("remote_usb") or {})
+        if (not exporter_remote or not importer_remote
+                or not same_tenant(exporter_remote.get("owner_tenant_id"), tenant_id)
+                or not same_tenant(importer_remote.get("owner_tenant_id"), tenant_id)):
+            raise HTTPException(status_code=404, detail="Saved pairing was not found for this tenant")
+        exporter_spoke = str(exporter_remote.get("owner_spoke_id") or "")
+        importer_spoke = str(importer_remote.get("owner_spoke_id") or "")
+        if (not exporter_spoke or not importer_spoke
+                or not _remote_usb_spoke_is_valid(hub, exporter_spoke)
+                or not _remote_usb_spoke_is_valid(hub, importer_spoke)):
+            raise HTTPException(status_code=409, detail="Saved parent spoke is no longer approved")
+        connected_spokes = [
+            spoke for spoke in hub.get_hypervisor_spokes_for_tenant(tenant_id) or []
+            if hub.is_spoke_in_contact(spoke)
+        ]
+        for agent_id, agent_pk, remote, saved_spoke in (
+                (exporter_id, exporter_pk, exporter_remote, exporter_spoke),
+                (importer_id, importer_pk, importer_remote, importer_spoke)):
+            current = None
+            if connected_spokes:
+                try:
+                    current = await _find_live_remote_usb_agent(
+                        hub, agent_id, tenant_id, spokes=connected_spokes)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+            if current:
+                if hub._primary_key(current["spoke_id"]) != hub._primary_key(saved_spoke):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Agent moved from its saved USB/IP parent",
+                    )
+                owner_spoke = current["spoke_id"]
+            else:
+                owner_spoke = saved_spoke
+            try:
+                owner = _remote_usb_owner_tenant(hub, agent_pk, owner_spoke)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if (not same_tenant(owner, tenant_id)
+                    or not same_tenant(remote.get("owner_tenant_id"), owner)):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Saved pairing was not found for this tenant",
+                )
+
+        exporter_cfg = dict(exporter_remote.get("exporter") or {})
+        importer_cfg = dict(importer_remote.get("importer") or {})
+        paired = exporter_cfg.get("paired_importers") or []
+        sources = importer_cfg.get("sources") or []
+        if (not isinstance(paired, list) or any(not isinstance(item, dict) for item in paired)
+                or not isinstance(sources, list) or any(not isinstance(item, dict) for item in sources)):
+            raise HTTPException(status_code=409, detail="Saved USB/IP pairing state is invalid")
+        remaining_pairs = [
+            item for item in paired
+            if hub._agent_primary_key(str(item.get("agent_id") or "")) != importer_pk
+        ]
+        remaining_sources = [
+            item for item in sources
+            if hub._agent_primary_key(str(item.get("agent_id") or "")) != exporter_pk
+        ]
+        if len(remaining_pairs) == len(paired) and len(remaining_sources) == len(sources):
+            raise HTTPException(status_code=404, detail="Saved pairing was not found")
+        exporter_cfg["paired_importers"] = remaining_pairs
+        try:
+            exporter_cfg["allowed_clients"] = sorted({
+                _remote_usb_private_ipv4(item.get("address"))
+                for item in remaining_pairs
+            })
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Saved exporter client address is invalid") from exc
+        exporter_cfg["enabled"] = bool(remaining_pairs)
+        importer_cfg["sources"] = remaining_sources
+        exporter_remote["exporter"] = exporter_cfg
+        importer_remote["importer"] = importer_cfg
+        # The persisted owner-spoke ids are authoritative for revocation,
+        # including while either agent is offline.
+        exporter_target = exporter_remote.get("agent_id") or exporter_id
+        importer_target = importer_remote.get("agent_id") or importer_id
+        exporter_entry["remote_usb"] = exporter_remote
+        importer_entry["remote_usb"] = importer_remote
+        deliveries = await _apply_remote_usb_config_changes(hub, [
+            {
+                "agent_id": exporter_target,
+                "agent_pk": exporter_pk,
+                "spoke_id": exporter_spoke,
+                "previous": previous_exporter,
+                "candidate": exporter_entry,
+                "changed_fields": {"remote_usb"},
+                "roles": {"exporter"},
+            },
+            {
+                "agent_id": importer_target,
+                "agent_pk": importer_pk,
+                "spoke_id": importer_spoke,
+                "previous": previous_importer,
+                "candidate": importer_entry,
+                "changed_fields": {"remote_usb"},
+                "roles": {"importer"},
+            },
+        ])
+        delivery = {exporter_target: deliveries[0], importer_target: deliveries[1]}
+        statuses = {result["status"] for result in deliveries}
+        overall = (
+            "acknowledged" if statuses == {"acknowledged"}
+            else "partial_success" if "failed" in statuses
+            else "saved_pending_delivery"
+        )
+        return {"status": overall, "tenant_id": tenant_id, "delivery": delivery}
+
     @app.get("/api/pxmx/agents/{agent_id}/config")
     async def get_pxmx_agent_config(agent_id: str, request: Request):
         """Return the stored per-agent config (display name + Client Simulation mode)."""
@@ -1398,6 +2509,21 @@ def register(app, hub, ctx):
             agent_pk = hub._agent_primary_key(agent_id)
             entry = dict(store.get(agent_pk, {}))
             cs_cfg = dict(entry.get("client_simulation") or {})
+            remote_cfg = entry.get("remote_usb") or {}
+            remote_active = bool((remote_cfg.get("exporter") or {}).get("enabled"))
+            remote_active = remote_active or bool((remote_cfg.get("importer") or {}).get("sources"))
+            if remote_active and not same_tenant(
+                    remote_cfg.get("owner_tenant_id"), tenant_in):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unpair Remote USB before changing this agent's tenant",
+                )
+            if (remote_active and not bool(cs.get("enabled"))
+                    and (remote_cfg.get("importer") or {}).get("sources")):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Unpair Remote USB before disabling Client Simulation on this importer",
+                )
             cs_cfg["enabled"] = bool(cs.get("enabled"))
             cs_cfg["tenant_id"] = tenant_in
             # Pin a manually-set tenant so the periodic spoke-tenant inheritance
@@ -1452,7 +2578,9 @@ def register(app, hub, ctx):
                 # KeyError'd and 500'd the save even though the config had persisted.
                 "config": store.get(agent_pk, entry),
             }
-        # Any failure is logged and returned as a 500.
+        # Preserve deliberate route errors; surface unexpected failures as 500.
+        except HTTPException:
+            raise
         except Exception as e:
             logger.exception("set_pxmx_agent_config failed")
             raise HTTPException(status_code=500, detail=str(e))
@@ -1545,12 +2673,7 @@ def register(app, hub, ctx):
             changed = hub.state.decommission_agent(apk)
             if changed:
                 logger.info("Agent '%s' decommissioned (soft-retire).", agent_id)
-            # Drop the agents cache so the tile shows the change immediately.
-            try:
-                _AGENTS_CACHE["data"] = None
-                _AGENTS_CACHE["ts"] = 0.0
-            except Exception:  # noqa: BLE001
-                pass
+            bust_pxmx_agents_cache()
             # Report whether anything actually changed.
             return {"status": "ok", "decommissioned": True, "changed": changed}
         # Any failure is logged and returned as a 500.
@@ -1572,12 +2695,7 @@ def register(app, hub, ctx):
             changed = hub.state.restore_agent(apk)
             if changed:
                 logger.info("Agent '%s' restored from decommission.", agent_id)
-            # Drop the agents cache so the tile shows the change immediately.
-            try:
-                _AGENTS_CACHE["data"] = None
-                _AGENTS_CACHE["ts"] = 0.0
-            except Exception:  # noqa: BLE001
-                pass
+            bust_pxmx_agents_cache()
             # Report whether anything actually changed.
             return {"status": "ok", "decommissioned": False, "changed": changed}
         # Any failure is logged and returned as a 500.
@@ -1668,12 +2786,7 @@ def register(app, hub, ctx):
             hub.warm_drop("pxmx_vms", ("",))  # memory + on-disk file
         except Exception:  # noqa: BLE001
             pass
-        # Drop the agents cache too.
-        try:
-            _AGENTS_CACHE["data"] = None
-            _AGENTS_CACHE["ts"] = 0.0
-        except Exception:  # noqa: BLE001
-            pass
+        bust_pxmx_agents_cache()
         # Report what was done.
         return {"status": "ok", "purged_agent": purged, "hidden": hidden_added or bool(node),
                 "message": ("Server hidden from the Hypervisors view + cached VMs cleared"
