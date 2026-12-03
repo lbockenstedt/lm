@@ -1169,9 +1169,13 @@ class AgentHostingControlPlane(BaseControlPlane):
 
             # Register the connected agent.
             logger.info(f"Agent '{agent_id}' connected")
+            remote_address = getattr(websocket, "remote_address", None)
+            remote_ip = (str(remote_address[0])
+                         if isinstance(remote_address, tuple) and remote_address else "")
             self.connected_agents[agent_id] = {
                 "ws":           websocket,
                 "hostname":     agent_hostname or agent_id,
+                "remote_ip":    remote_ip,
                 "cluster_name": agent_id,   # overwritten by telemetry (pxmx)
                 "install_uuid": agent_install_uuid,
                 "last_seen":    time.time(),
@@ -1245,6 +1249,8 @@ class AgentHostingControlPlane(BaseControlPlane):
                     if rec is not None:
                         rec["last_seen"] = time.time()
                         rec["hostname"] = data.get("hostname", agent_id)
+                        if isinstance(data.get("remote_usb"), dict):
+                            rec["remote_usb"] = data["remote_usb"]
                         rec["version"] = (data.get("agent_version") or data.get("version")
                                           or rec.get("version", "unknown"))
                     # Hook: pxmx caches nodes/vms/cluster + persists the disk

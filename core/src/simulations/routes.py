@@ -118,6 +118,7 @@ from .helpers import (  # noqa: F401
     _parse_ini_sections, _now_iso,
     _USB_VIDPID_RE, _USB_TYPES,
     _normalize_usb_vidpids, _normalize_usb_ignored, _coerce_vidpid_items,
+    effective_usb_vidpids,
     _HUB_CONFIG_LIST_KEYS, _HUB_CONFIG_VIDPID_OBJ_KEY,
     _split_delim, _coerce_to_list, _hub_config_list_value,
     normalize_hub_config_lists,
@@ -442,7 +443,12 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         await store.set_global_usb_vidpids(devices)
         # Push the merged lists to every tenant's spokes and report the result.
         pushed = await _push_usb_to_all_tenants()
-        return {"status": "saved", "pushed_to_spokes": pushed, "queued": bool(getattr(pushed, "queued", False))}
+        return {
+            "status": "saved",
+            "pushed_to_spokes": pushed,
+            "queued": bool(getattr(pushed, "queued", False)),
+            "remote_usb_delivery": getattr(pushed, "remote_usb", []),
+        }
 
     @app.get("/sim/api/superadmin/global-usb-ignored-vidpids")
     async def sim_get_global_usb_ignored(request: Request):
@@ -618,6 +624,7 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
             obj = int.__new__(cls, count)
             obj.queued = queued
             obj.message = message
+            obj.remote_usb = []
             return obj
 
     async def _push_config(tenant_id: str, payload: dict,
@@ -1392,24 +1399,7 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
     async def _effective_usb_vidpids(tenant_id: str) -> list:
         """Merged certified list = global + tenant (dedup by vidpid, global
         first). Returns {vidpid,type,label} dicts — the cs-spoke push shape."""
-        # Global entries first, de-duplicated by VID:PID.
-        out: list = []
-        seen: set = set()
-        for d in await store.get_global_usb_vidpids():
-            vp = str(d.get("vidpid", "")).strip().lower()
-            if vp and vp not in seen:
-                seen.add(vp)
-                out.append({"vidpid": vp, "type": str(d.get("type") or "wireless"),
-                            "label": str(d.get("label") or vp)})
-        # Then the tenant's own entries that are not already listed.
-        if tenant_id:
-            hc = await store.get_hub_config(tenant_id)
-            for d in _normalize_usb_vidpids((hc.get("hub_config") or {}).get("usb_vidpids")):
-                if d["vidpid"] not in seen:
-                    seen.add(d["vidpid"])
-                    out.append(d)
-        # Return the merged list.
-        return out
+        return await effective_usb_vidpids(store, tenant_id)
 
     async def _effective_usb_ignored(tenant_id: str) -> list:
         """Merged ignored list = global + tenant (sorted bare vidpid strings)."""
@@ -1453,12 +1443,16 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         t1 = await _effective_t1_pci(tenant_id)
         t3 = await _effective_t3_pci(tenant_id)
         # Push them all in one config update.
-        return await _push_config(tenant_id, {
+        pushed = await _push_config(tenant_id, {
             "usb_vidpids": json.dumps(cert),
             "usb_ignored_vidpids": json.dumps(ign),
             "t1_pci_vidpids": json.dumps(t1),
             "t3_pci_vidpids": json.dumps(t3),
         })
+        # Keep already-configured USB/IP hosts in sync with certification changes.
+        from routes.pxmx import refresh_remote_usb_allowlist
+        pushed.remote_usb = await refresh_remote_usb_allowlist(hub, tenant_id)
+        return pushed
 
     async def _discovered_usb() -> list:
         """Aggregate every unique VID:PID seen across all tenants' cached
@@ -1576,8 +1570,14 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         counts = await asyncio.gather(
             *[_push_usb_to_tenant(tid) for tid in _all_tenant_ids()]
         )
-        # Total spokes pushed.
-        return sum(counts)
+        # Aggregate spoke counts and the separately reported Remote USB results.
+        total = _PushResult(sum(counts), queued=any(
+            bool(getattr(result, "queued", False)) for result in counts))
+        total.remote_usb = [
+            item for result in counts
+            for item in (getattr(result, "remote_usb", []) or [])
+        ]
+        return total
 
     # ── Sim-Quota effective merge + push ─────────────────────────────────────
     async def _effective_sim_quotas(tenant_id: str) -> list:
@@ -3968,7 +3968,16 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         # Save, push when enabled, and report.
         await store.set_hub_config(tenant_id, enabled, hc)
         pushed = await _push_config(tenant_id, hc if enabled else {}) if enabled else 0
-        return {"saved": True, "pushed_to_spokes": pushed, "queued": bool(getattr(pushed, "queued", False))}
+        remote_usb_delivery = []
+        if "usb_vidpids" in hc:
+            from routes.pxmx import refresh_remote_usb_allowlist
+            remote_usb_delivery = await refresh_remote_usb_allowlist(hub, tenant_id)
+        return {
+            "saved": True,
+            "pushed_to_spokes": pushed,
+            "queued": bool(getattr(pushed, "queued", False)),
+            "remote_usb_delivery": remote_usb_delivery,
+        }
 
     @app.post("/sim/api/tenant/{tenant}/hub-config/reset")
     async def reset_hub_config(tenant: str, tenant_id: str = Depends(get_tenant_id)):
@@ -4068,6 +4077,8 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         # Approve and bind the spoke.
         try:
             await hub.approve_and_bind_spoke(spoke_id, tenant_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             logger.error("claim_spoke: approve_and_bind failed for %s: %s", spoke_id, exc)
             raise HTTPException(status_code=500, detail=str(exc))
@@ -4154,7 +4165,10 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         hub.approved_modules[hub._primary_key(spoke_id)] = approved
         # Bind a tenant if one was given.
         if (body or {}).get("tenant_id"):
-            hub.bind_spoke_tenant(spoke_id, body["tenant_id"])
+            try:
+                hub.bind_spoke_tenant(spoke_id, body["tenant_id"])
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         # Save now and report.
         await hub.state.save_state_now()
         return {"saved": True, "spoke_id": spoke_id, "approved": approved}
@@ -6007,7 +6021,9 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
         pushed = await _push_usb_to_tenant(tenant_id)
         # Report the new lists.
         return {"saved": True, "usb_vidpids": cfg["usb_vidpids"],
-                "usb_ignored_vidpids": cfg["usb_ignored_vidpids"], "pushed_to_spokes": pushed, "queued": bool(getattr(pushed, "queued", False))}
+                "usb_ignored_vidpids": cfg["usb_ignored_vidpids"], "pushed_to_spokes": pushed,
+                "queued": bool(getattr(pushed, "queued", False)),
+                "remote_usb_delivery": getattr(pushed, "remote_usb", [])}
 
     # ── Setup subtabs (Wave 2) ────────────────────────────────────────────────
     @app.get("/sim/api/{tenant}/settings/github")

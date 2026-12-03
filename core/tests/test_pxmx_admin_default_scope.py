@@ -51,8 +51,10 @@ class _State:
 def _hub():
     return types.SimpleNamespace(
         state=_State(),
+        _primary_key=lambda spoke_id: spoke_id,
         get_all_spokes_by_type=lambda t: (["s_lrb", "s_shared", "s_none"]
                                           if t == "hypervisor" else []),
+        get_hypervisor_spokes_for_tenant=lambda _tid: ["s_lrb", "s_shared", "s_none"],
     )
 
 
@@ -62,6 +64,7 @@ def _seeded(monkeypatch):
     without needing a live spoke fan-out."""
     monkeypatch.setattr(access, "_SHARED_TENANT_ID", "sharedtenant", raising=False)
     monkeypatch.setattr(pxmx, "_offline_relay_agents", lambda hub, ids: [])
+    pxmx._AGENTS_SCOPED_CACHE.clear()
     monkeypatch.setitem(pxmx._AGENTS_CACHE, "data", {
         "agents": list(_AGENTS), "pending_agents": [], "spoke_connected": True,
     })
@@ -90,6 +93,21 @@ async def test_admin_default_includes_unassigned_default_and_shared():
 async def test_specific_tenant_unchanged():
     # Its own dedicated agent + shared infra; no unassigned, no other tenant.
     assert await _ids("lrb") == {"a_lrb", "a_shared"}
+
+
+@pytest.mark.asyncio
+async def test_specific_tenant_excludes_shared_rows_from_warm_cache_when_not_visible():
+    """A full-roster cache cannot restore rows from a currently hidden shared spoke."""
+    hub = _hub()
+    hub.get_hypervisor_spokes_for_tenant = lambda _tid: ["s_lrb"]
+    pxmx._AGENTS_CACHE["data"]["pending_agents"] = [
+        _agent("pending_shared", "s_shared"),
+    ]
+
+    out = await pxmx.pxmx_agents_payload(hub, "lrb")
+
+    assert {agent["agent_id"] for agent in out["agents"]} == {"a_lrb"}
+    assert out["pending_agents"] == []
 
 
 @pytest.mark.asyncio

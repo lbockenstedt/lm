@@ -4634,13 +4634,31 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         ``_unbound_cppm_spoke``), so a new binding can give its ClearPass a
         new owner. The cached NAC lists were read for the old owner, so they
         are dropped (``routes.cppm.drop_nac_caches``). Re-binding to the same
-        tenant, which every PSK reconnect does, keeps them."""
-        # Store the new binding, remembering the old one.
+        tenant, which every PSK reconnect does, keeps them. An active Remote USB
+        pairing must be removed first so its old peer address cannot survive a
+        cross-tenant parent move."""
+        # Read the old binding before allowing a cross-tenant move.
         old = self.state.get_spoke_tenant(spoke_id)
-        self.state.set_spoke_tenant(spoke_id, tenant_id)
         # Same tenant (case and blank insensitive): nothing moved.
         import access as _access
-        if _access.same_tenant(old, tenant_id):
+        same_owner = _access.same_tenant(old, tenant_id)
+        if not same_owner:
+            spoke_pk = self._primary_key(spoke_id)
+            configs = self.state.system_state.get("agent_config", {}) or {}
+            for entry in configs.values():
+                remote = (entry.get("remote_usb") or {}) if isinstance(entry, dict) else {}
+                exporter = remote.get("exporter") or {}
+                importer = remote.get("importer") or {}
+                active = exporter.get("enabled") is True or bool(importer.get("sources"))
+                owner_spoke = remote.get("owner_spoke_id")
+                if (active and owner_spoke
+                        and self._primary_key(owner_spoke) == spoke_pk):
+                    raise ValueError(
+                        "Unpair Remote USB before changing its parent spoke tenant"
+                    )
+        # Persist only after the ownership check passes.
+        self.state.set_spoke_tenant(spoke_id, tenant_id)
+        if same_owner:
             return
         # A NAC spoke moved (live type, else the type saved at registration).
         meta = (self.state.system_state.get("module_metadata") or {}).get(spoke_id) or {}
@@ -4658,8 +4676,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         in api.py approve_spoke (561-592)."""
         # Approve and bind in state, then persist immediately.
         pk = self._primary_key(spoke_id)
-        self.state.register_module(pk, approved=True)
         self.bind_spoke_tenant(pk, tenant_id)
+        self.state.register_module(pk, approved=True)
         self.approved_modules[pk] = True
         await self.state.save_state_now()
         # If connected, provision a fresh session key, approve and push config.
@@ -5356,7 +5374,12 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             # Vouched: log, approve, bind and record it.
             logger.info(f"Parent auto-approve (sweep): {sid} via parent "
                         f"{parent_spoke_id} (tenant={tenant or 'unassigned'}).")
-            await self.approve_and_bind_spoke(sid, tenant)
+            try:
+                await self.approve_and_bind_spoke(sid, tenant)
+            except ValueError as exc:
+                logger.warning("Parent auto-approve blocked for %s: %s", sid, exc)
+                self.record_spoke_event(sid, "parent_vouch_failed", str(exc))
+                continue
             self.record_spoke_event(sid, "parent_auto_approve",
                                     f"parent={parent_spoke_id}")
         # Refresh the cached known-module list.
@@ -5651,8 +5674,12 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             return False
         # Approve, bind and persist the spoke.
         pk = self._primary_key(spoke_id)
+        try:
+            self.bind_spoke_tenant(pk, tenant_hint)
+        except ValueError as exc:
+            logger.warning("PSK self-provision blocked for %s: %s", spoke_id, exc)
+            return False
         self.state.register_module(pk, approved=True)
-        self.bind_spoke_tenant(pk, tenant_hint)
         self.approved_modules[pk] = True
         await self.state.save_state_now()
         # Log and record the self-provision.
@@ -7526,7 +7553,12 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             tenant = self.state.get_spoke_tenant(self._primary_key(parent_spoke_id)) or ""
             logger.info(f"Parent auto-approve: {spoke_id} via parent "
                         f"{parent_spoke_id} (tenant={tenant or 'unassigned'}).")
-            await self.approve_and_bind_spoke(spoke_id, tenant)
+            try:
+                await self.approve_and_bind_spoke(spoke_id, tenant)
+            except ValueError as exc:
+                logger.warning("Parent auto-approve blocked for %s: %s", spoke_id, exc)
+                self.record_spoke_event(spoke_id, "parent_vouch_failed", str(exc))
+                return
             self.known_modules = self.state.system_state["known_modules"]
             self.record_spoke_event(spoke_id, "parent_auto_approve",
                                     f"parent={parent_spoke_id}")
