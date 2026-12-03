@@ -157,18 +157,22 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
     return _remote_usb_canonical_tenant(hub, parent_tenant)
 
 
-def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: dict,
+def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: Optional[dict],
                                         entry: dict, tenant_id: str) -> dict:
-    """Expose saved pairing data only when its recorded and current owners agree."""
+    """Expose pairing data only when its saved parent and tenant owner are verified."""
     if not isinstance(entry, dict):
         return {}
     remote = entry.get("remote_usb")
     if not isinstance(remote, dict) or not remote.get("owner_tenant_id"):
         return {}
-    parent_spoke = str(
-        item.get("spoke_id") or remote.get("owner_spoke_id") or "")
+    parent_spoke = str(remote.get("owner_spoke_id") or "")
     if not parent_spoke or not _remote_usb_spoke_is_valid(hub, parent_spoke):
         return {}
+    if item is not None:
+        current_spoke = str(item.get("spoke_id") or "")
+        if (not current_spoke
+                or hub._primary_key(current_spoke) != hub._primary_key(parent_spoke)):
+            return {}
     try:
         owner = _remote_usb_owner_tenant(hub, agent_pk, parent_spoke)
     except ValueError:
@@ -195,7 +199,7 @@ def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict,
         if agent_pk not in remote_configs and agent_pk not in roster_agent_pks:
             entry = store.get(agent_pk, {}) or {}
             remote = _remote_usb_saved_config_for_tenant(
-                hub, agent_pk, {}, entry, tenant_id)
+                hub, agent_pk, None, entry, tenant_id)
             if remote:
                 remote_configs[agent_pk] = remote
         if agent_pk in remote_configs:

@@ -352,6 +352,58 @@ def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(
     assert "offline-unverified" not in agents
 
 
+def test_remote_usb_roster_hides_pairing_after_parent_spoke_changes(monkeypatch):
+    """Require a roster row's parent to match the saved pairing owner spoke."""
+    hub = _Hub()
+    config = hub.state.system_state["agent_config"]
+    config["exporter"]["remote_usb"] = {
+        "owner_tenant_id": "acme",
+        "owner_spoke_id": "pxmx-spoke",
+        "exporter": {
+            "enabled": True,
+            "address": "172.16.4.10",
+            "paired_importers": [
+                {"agent_id": "importer", "address": "172.16.4.11"},
+            ],
+        },
+    }
+    config["offline-moved"] = {
+        "client_simulation": {
+            "tenant_id": "acme", "tenant_pinned": True,
+        },
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "pxmx-spoke",
+            "exporter": {
+                "enabled": True,
+                "paired_importers": [
+                    {"agent_id": "importer", "address": "172.16.4.12"},
+                ],
+            },
+        },
+    }
+    client = _client(monkeypatch, hub)
+
+    async def roster(_hub, _tenant_id):
+        """Report the exporter at a different parent than its saved pairing."""
+        return {
+            "agents": [{"agent_id": "exporter", "spoke_id": "cs-spoke"}],
+            "offline_agents": [
+                {"agent_id": "offline-moved", "spoke_id": "cs-spoke", "offline": True},
+            ],
+        }
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    agents = {item["agent_id"]: item for item in response.json()["agents"]}
+    assert agents["exporter"]["remote_usb"]["exporter_enabled"] is False
+    assert agents["exporter"]["remote_usb"]["exporter_address"] == ""
+    assert agents["exporter"]["remote_usb"]["paired_importers"] == []
+    assert "offline-moved" not in agents
+
+
 def test_remote_usb_roster_keeps_verified_peers_missing_from_live_roster(monkeypatch):
     """Keep same-tenant offline peer rows available for display and unpairing."""
     hub = _Hub()
