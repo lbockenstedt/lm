@@ -2071,6 +2071,8 @@ def register(app, hub, ctx):
                 "client_simulation_enabled": cs_config.get("enabled") is True,
                 "remote_usb": {
                     "runtime_status": runtime.get("status"),
+                    "runtime_message": runtime["message"][:1000]
+                    if isinstance(runtime.get("message"), str) else "",
                     "exported": exported if isinstance(exported, int)
                     and not isinstance(exported, bool) and exported >= 0 else 0,
                     "imported": imported if isinstance(imported, int)

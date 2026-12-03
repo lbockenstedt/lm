@@ -25,6 +25,8 @@ Administrators can pair a USB exporter with a Client-Sim-enabled Proxmox host in
 
 USB/IP is unauthenticated and unencrypted. Keep it on a trusted private network or VPN, never expose TCP 3240 publicly, and allow that port only between the paired hosts in any Proxmox or network firewall. Existing Proxmox agents receive the feature through their self-update cycle (first check after 2 minutes, then every 10 minutes); the agent installs the `usbip` and `nftables` packages when Remote USB is enabled. The UI shows "not reported" until the updated agent reports runtime telemetry, then distinguishes waiting, active and error states. Unpair first before changing a paired agent's tenant or its parent spoke's tenant.
 
+The **Configured pairs** table shows each host's reported diagnostic beneath the USB/IP status, labeled **Exporter** or **Importer**, when a message is available. These are the latest reported runtime messages, not live host logs; reopen the Remote USB page to load newer telemetry without resetting an unfinished pairing form automatically. Older agents or unavailable hosts may have no diagnostic message.
+
 **Check-type icons.** Dashboard and Checks rows are tagged by type — 🔔 for an alert check, ℹ️ for an insight (earlier rendered as `(A)` / `(I)`) — keyed off the tenant's `monitored_checks` (`csCheckTypeTag` in `WebUI/sim-views.js`), so you can tell at a glance whether a row is an alert you're meant to keep firing or a softer insight.
 
 ## Entrypoints
