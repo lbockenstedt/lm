@@ -4698,7 +4698,7 @@ function renderSpokeIndicators() {
         }
     });
 
-    let overallColor = 'bg-yellow-500';
+    let overallColor = statuses.length === 0 ? 'bg-slate-500' : 'bg-yellow-500';
     if (statuses.length > 0 && allGreen) overallColor = 'bg-green-500';
     else if (statuses.length > 0 && allRed) overallColor = 'bg-red-500';
 
@@ -4726,7 +4726,7 @@ function renderSpokeIndicators() {
         const hasErr = alerts.some(a => isSpokeAlert(a) && String(a.tier) === 'error');
         const hasWarn = alerts.some(a => isSpokeAlert(a) && String(a.tier) === 'warning');
         if (hasErr) overallColor = 'bg-red-500';
-        else if (hasWarn && overallColor === 'bg-green-500') overallColor = 'bg-yellow-500';
+        else if (hasWarn && (statuses.length === 0 || overallColor === 'bg-green-500')) overallColor = 'bg-yellow-500';
         moduleDot.className = `w-2 h-2 rounded-full ${overallColor} transition-all`;
         const esc = escapeHtml;  // shared escaper (escapes &<>"')
         const row = a => { const _h = (window.spokeHealth || {})[a.spoke_id]; const _nm = (a.display_name || a.name || (_h && _h.name) || a.spoke_id); return `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${esc(a.spoke_id)}">${esc(_nm)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${a.tier === 'error' ? 'bg-red-400' : 'bg-amber-400'}"></div><span class="text-xs">${a.tier}</span></div></div>`; };

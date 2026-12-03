@@ -101,6 +101,10 @@ const error = [{
     source: 'spoke_out_of_contact', tier: 'error',
     spoke_id: 's1', name: 'Spoke 1'
 }];
+const fleetAvailability = [{
+    source: 'fleet_availability', tier: 'warning',
+    spoke_id: 'fleet:t1', name: 'Fleet availability'
+}];
 console.log(JSON.stringify({
     healthyWithAlert: render(
         { s1: { online: true, error: false, name: 'Spoke 1' } }, warning
@@ -108,6 +112,10 @@ console.log(JSON.stringify({
     noRealtimeSpokes: render({}, warning),
     healthyWithError: render(
         { s1: { online: true, error: false, name: 'Spoke 1' } }, error
+    ),
+    noRealtimeSpokesWithFleetAlert: render({}, fleetAvailability),
+    healthyWithFleetAlert: render(
+        { s1: { online: true, error: false, name: 'Spoke 1' } }, fleetAvailability
     )
 }));
 """,
@@ -121,3 +129,6 @@ console.log(JSON.stringify({
     assert "No spokes connected" not in tooltips["noRealtimeSpokes"]["tooltip"]
     assert "bg-yellow-500" in tooltips["noRealtimeSpokes"]["moduleDot"]
     assert "bg-red-500" in tooltips["healthyWithError"]["moduleDot"]
+    assert "Fleet availability" in tooltips["noRealtimeSpokesWithFleetAlert"]["tooltip"]
+    assert "bg-slate-500" in tooltips["noRealtimeSpokesWithFleetAlert"]["moduleDot"]
+    assert "bg-green-500" in tooltips["healthyWithFleetAlert"]["moduleDot"]
