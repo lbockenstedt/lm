@@ -3,6 +3,7 @@
 import copy
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -253,6 +254,38 @@ def test_remote_usb_roster_keeps_missing_runtime_status_unreported(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["agents"][0]["remote_usb"]["runtime_status"] is None
+    assert response.json()["agents"][0]["remote_usb"]["runtime_message"] == ""
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("importer: usbip attach failed", "importer: usbip attach failed"),
+    ("x" * 1100, "x" * 1000),
+    ({"unexpected": "structure"}, ""),
+    (None, ""),
+])
+def test_remote_usb_roster_returns_only_bounded_runtime_message(monkeypatch, message, expected):
+    """Expose the scoped host diagnostic without forwarding arbitrary runtime data."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+
+    async def roster(_hub, _tenant_id):
+        """Return one visible host's runtime failure."""
+        return {"agents": [{
+            "agent_id": "importer",
+            "remote_usb": {
+                "status": "error", "message": message,
+                "internal_state": {"not_for_browser": True},
+            },
+        }]}
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    runtime = response.json()["agents"][0]["remote_usb"]
+    assert runtime["runtime_status"] == "error"
+    assert runtime["runtime_message"] == expected
+    assert "internal_state" not in runtime
 
 
 def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(monkeypatch):

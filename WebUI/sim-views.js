@@ -11312,12 +11312,18 @@ function csRemoteUsbPairs(agents) {
             const status = `${exporterStatus} / ${importerStatus}`;
             const exporterName = `${exporter.name}${exporter.offline ? ' (offline)' : ''}`;
             const importerName = `${importerAgent?.name || 'Agent unavailable'}${importerAgent?.offline ? ' (offline)' : ''}`;
+            const exporterMsg = remote?.runtime_message;
+            const importerMsg = importerAgent?.remote_usb?.runtime_message;
+            const diagnostics = [
+                typeof exporterMsg === 'string' && exporterMsg ? `<div class="mt-1 text-slate-600">Exporter: ${csEscape(exporterMsg)}</div>` : '',
+                typeof importerMsg === 'string' && importerMsg ? `<div class="mt-1 text-slate-600">Importer: ${csEscape(importerMsg)}</div>` : '',
+            ].join('');
             pairs.push(`<tr>
               <td class="px-3 py-2">${csEscape(exporterName)}</td>
               <td class="px-3 py-2">${csEscape(importerName)}</td>
               <td class="px-3 py-2 font-mono text-xs">${csEscape(remote.exporter_address || '—')}</td>
               <td class="px-3 py-2 font-mono text-xs">${csEscape(importer.address || '—')}</td>
-              <td class="px-3 py-2 text-xs">${csEscape(status)}</td>
+              <td class="px-3 py-2 text-xs">${csEscape(status)}${diagnostics}</td>
               <td class="px-3 py-2 text-right"><button type="button" class="hpe-btn hpe-btn-secondary text-xs"
                 data-remote-usb-action="unpair" data-exporter-id="${csEscape(exporter.agent_id)}"
                 data-importer-id="${csEscape(importer.agent_id)}">Unpair</button></td>
