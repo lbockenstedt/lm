@@ -53,3 +53,10 @@ def test_diagnostics_status_shortcut_requires_global_admin():
     indicators = _function("function renderSpokeIndicators(")
     assert "_mdWrap && isAdmin() && !_mdWrap._diagBound" in indicators
     assert "classList.toggle('cursor-pointer', isAdmin())" in indicators
+
+
+def test_module_status_tooltip_lists_only_unhealthy_spokes():
+    indicators = _function("function renderSpokeIndicators(")
+    assert "if (!isPerfectGreen)" in indicators
+    assert "problemCount++;" in indicators
+    assert "No errors or warnings" in indicators

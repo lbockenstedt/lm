@@ -4670,6 +4670,7 @@ function renderSpokeIndicators() {
     let allGreen = true;
     let allRed = true;
     let tooltipHtml = '';
+    let problemCount = 0;
 
     statuses.forEach(([id, health]) => {
         const isOnline = health.online;
@@ -4687,7 +4688,10 @@ function renderSpokeIndicators() {
             statusText = hasError ? 'Online (Error)' : 'Online';
         }
 
-        tooltipHtml += `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${escapeHtml(id)}">${escapeHtml(health.name || id)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${dotColor}"></div><span class="text-xs">${statusText}</span></div></div>`;
+        if (!isPerfectGreen) {
+            problemCount++;
+            tooltipHtml += `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${escapeHtml(id)}">${escapeHtml(health.name || id)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${dotColor}"></div><span class="text-xs">${statusText}</span></div></div>`;
+        }
     });
 
     let overallColor = 'bg-yellow-500';
@@ -4749,7 +4753,10 @@ function renderSpokeIndicators() {
     tooltipEl.style.maxWidth = Math.max(220, (_grp ? _grp.getBoundingClientRect().right : window.innerWidth) - 8) + 'px';
     tooltipEl.style.maxHeight = '70vh';
     tooltipEl.style.overflowY = 'auto';
-    tooltipEl.innerHTML = _statusGrid(tooltipHtml, statuses.length) + alertHtml;
+    const statusSummary = problemCount
+        ? _statusGrid(tooltipHtml, problemCount)
+        : `<div class="text-center italic opacity-60">No errors or warnings</div>`;
+    tooltipEl.innerHTML = statusSummary + alertHtml;
 }
 
 async function setView(viewId) {
