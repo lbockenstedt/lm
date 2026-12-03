@@ -160,12 +160,17 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
 def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: dict,
                                         entry: dict, tenant_id: str) -> dict:
     """Expose saved pairing data only when its recorded and current owners agree."""
+    if not isinstance(entry, dict):
+        return {}
     remote = entry.get("remote_usb")
     if not isinstance(remote, dict) or not remote.get("owner_tenant_id"):
         return {}
+    parent_spoke = str(
+        item.get("spoke_id") or remote.get("owner_spoke_id") or "")
+    if not parent_spoke or not _remote_usb_spoke_is_valid(hub, parent_spoke):
+        return {}
     try:
-        owner = _remote_usb_owner_tenant(
-            hub, agent_pk, str(item.get("spoke_id") or ""))
+        owner = _remote_usb_owner_tenant(hub, agent_pk, parent_spoke)
     except ValueError:
         return {}
     if (same_tenant(owner, tenant_id)
@@ -174,15 +179,25 @@ def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: dict,
     return {}
 
 
-def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict) -> list:
-    """Keep peer IDs and addresses only for agents with verified same-tenant configs."""
+def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict,
+                              store: dict, tenant_id: str) -> list:
+    """Keep verified same-tenant peers visible even when their agents are offline."""
     if not isinstance(peers, list):
         return []
-    return [
-        peer for peer in peers
-        if isinstance(peer, dict) and peer.get("agent_id")
-        and hub._agent_primary_key(str(peer["agent_id"])) in remote_configs
-    ]
+    visible = []
+    for peer in peers:
+        if not isinstance(peer, dict) or not peer.get("agent_id"):
+            continue
+        agent_pk = hub._agent_primary_key(str(peer["agent_id"]))
+        if agent_pk not in remote_configs:
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, {}, entry, tenant_id)
+            if remote:
+                remote_configs[agent_pk] = remote
+        if agent_pk in remote_configs:
+            visible.append(peer)
+    return visible
 
 
 def _remote_usb_spoke_is_valid(hub, spoke_id: str) -> bool:
@@ -2022,9 +2037,10 @@ def register(app, hub, ctx):
             exporter = remote.get("exporter") or {}
             importer = remote.get("importer") or {}
             paired_importers = _remote_usb_visible_peers(
-                hub, exporter.get("paired_importers"), remote_configs)
+                hub, exporter.get("paired_importers"), remote_configs,
+                store, tenant_id)
             sources = _remote_usb_visible_peers(
-                hub, importer.get("sources"), remote_configs)
+                hub, importer.get("sources"), remote_configs, store, tenant_id)
             agents.append({
                 "agent_id": item.get("agent_id"),
                 "name": item.get("display_name") or item.get("hostname") or "Proxmox agent",

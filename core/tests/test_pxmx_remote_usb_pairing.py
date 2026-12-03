@@ -333,6 +333,93 @@ def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(
         assert config_view["importer_sources"] == 0
 
 
+def test_remote_usb_roster_keeps_verified_peers_missing_from_live_roster(monkeypatch):
+    """Keep same-tenant offline peer rows available for display and unpairing."""
+    hub = _Hub()
+    config = hub.state.system_state["agent_config"]
+    config["exporter"]["remote_usb"] = {
+        "owner_tenant_id": "acme",
+        "owner_spoke_id": "pxmx-spoke",
+        "exporter": {
+            "enabled": True,
+            "address": "172.16.4.10",
+            "paired_importers": [
+                {"agent_id": "offline-importer", "address": "172.16.4.11"},
+            ],
+        },
+    }
+    config["offline-importer"] = {
+        "client_simulation": {
+            "tenant_id": "acme", "tenant_pinned": True,
+        },
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "cs-spoke",
+            "importer": {"sources": [
+                {"agent_id": "exporter", "address": "172.16.4.10"},
+            ]},
+        },
+    }
+    config["importer-two"] = {
+        "client_simulation": {
+            "tenant_id": "acme", "tenant_pinned": True,
+        },
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "cs-spoke",
+            "importer": {"sources": [
+                {"agent_id": "offline-exporter", "address": "172.16.4.12"},
+            ]},
+        },
+    }
+    config["offline-exporter"] = {
+        "client_simulation": {
+            "tenant_id": "acme", "tenant_pinned": True,
+        },
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "pxmx-spoke",
+            "exporter": {
+                "enabled": True,
+                "address": "172.16.4.12",
+                "paired_importers": [
+                    {"agent_id": "importer-two", "address": "172.16.4.13"},
+                ],
+            },
+        },
+    }
+    client = _client(monkeypatch, hub)
+
+    async def roster(_hub, _tenant_id):
+        """Return live agents while both saved peers are disconnected."""
+        return {"agents": [
+            {
+                "agent_id": "exporter", "spoke_id": "pxmx-spoke",
+                "remote_usb": {"status": "active"},
+            },
+            {
+                "agent_id": "importer-two", "spoke_id": "cs-spoke",
+                "remote_usb": {"status": "active"},
+            },
+        ]}
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    agents = {item["agent_id"]: item for item in response.json()["agents"]}
+    assert "offline-importer" not in agents
+    assert agents["exporter"]["remote_usb"]["paired_importers"] == [
+        {"agent_id": "offline-importer", "address": "172.16.4.11"},
+    ]
+    assert agents["importer-two"]["remote_usb"]["sources"] == [
+        {"agent_id": "offline-exporter", "address": "172.16.4.12"},
+    ]
+    assert agents["importer-two"]["remote_usb"]["source_agent_ids"] == [
+        "offline-exporter",
+    ]
+
+
 def test_allowlist_refresh_uses_relay_alias_after_agent_guid_migration(monkeypatch):
     """Revocation pushes target the relay-visible name, not the GUID primary key."""
     import asyncio
