@@ -24,7 +24,11 @@ from routes import pxmx
 
 class _State:
     def __init__(self):
-        self.system_state = {"agent_config": {}, "agent_display_names": {}}
+        self.system_state = {
+            "active_tenant": "acme",
+            "agent_config": {},
+            "agent_display_names": {},
+        }
 
     def _mark_dirty(self):
         pass
@@ -85,6 +89,16 @@ _MANAGEMENT_ROUTES = [
     ("get", "/api/pxmx/agents/a1/config", None),
     ("post", "/api/pxmx/agents/a1/config", {"client_simulation": {"tenant_id": "victim"}}),
     ("post", "/api/pxmx/agents/a1/cs-command", {"action": "start_vms"}),
+    ("get", "/api/pxmx/remote-usb?tenant_id=acme", None),
+    ("post", "/api/pxmx/remote-usb/pair", {
+        "tenant_id": "acme", "exporter_agent_id": "a1",
+        "importer_agent_id": "a2", "exporter_address": "10.0.0.1",
+        "importer_address": "10.0.0.2",
+    }),
+    ("post", "/api/pxmx/remote-usb/unpair", {
+        "tenant_id": "acme", "exporter_agent_id": "a1",
+        "importer_agent_id": "a2",
+    }),
     ("delete", "/api/pxmx/agents/a1", None),
     ("get", "/api/pxmx/agent-install-cmd", None),
 ]
