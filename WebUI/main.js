@@ -4753,9 +4753,9 @@ function renderSpokeIndicators() {
     tooltipEl.style.maxWidth = Math.max(220, (_grp ? _grp.getBoundingClientRect().right : window.innerWidth) - 8) + 'px';
     tooltipEl.style.maxHeight = '70vh';
     tooltipEl.style.overflowY = 'auto';
-    const statusSummary = problemCount
-        ? _statusGrid(tooltipHtml, problemCount)
-        : `<div class="text-center italic opacity-60">No errors or warnings</div>`;
+    let statusSummary = '';
+    if (problemCount) statusSummary = _statusGrid(tooltipHtml, problemCount);
+    else if (!alertHtml) statusSummary = `<div class="text-center italic opacity-60">No errors or warnings</div>`;
     tooltipEl.innerHTML = statusSummary + alertHtml;
 }
 

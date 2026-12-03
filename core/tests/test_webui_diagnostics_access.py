@@ -3,6 +3,7 @@
 import ast
 import os
 import re
+import subprocess
 from webui_src import main_js_source
 
 
@@ -60,3 +61,41 @@ def test_module_status_tooltip_lists_only_unhealthy_spokes():
     assert "if (!isPerfectGreen)" in indicators
     assert "problemCount++;" in indicators
     assert "No errors or warnings" in indicators
+
+
+def test_module_status_tooltip_does_not_claim_healthy_when_alerts_exist():
+    source = "\n".join((
+        _function("function _statusCols("),
+        _function("function _statusGrid("),
+        _function("function renderSpokeIndicators("),
+        """
+const elements = Object.fromEntries([
+    'hub-status-dot', 'module-status-dot', 'module-status-container',
+    'system-status-tooltip', 'system-status-group'
+].map(id => [id, {
+    className: '',
+    style: {},
+    innerHTML: '',
+    classList: { toggle() {} },
+    addEventListener() {},
+    getBoundingClientRect() { return { right: 1200 }; }
+}]));
+globalThis.document = { getElementById: id => elements[id] || null };
+globalThis.window = {
+    hubOnline: true,
+    innerWidth: 1200,
+    spokeHealth: { s1: { online: true, error: false, name: 'Spoke 1' } },
+    activeAlerts: [{
+        source: 'spoke_out_of_contact', tier: 'warning',
+        spoke_id: 's1', name: 'Spoke 1'
+    }]
+};
+globalThis.isAdmin = () => false;
+globalThis.escapeHtml = value => String(value);
+renderSpokeIndicators();
+console.log(elements['system-status-tooltip'].innerHTML);
+""",
+    ))
+    result = subprocess.run(["node", "-e", source], capture_output=True, text=True, check=True)
+    assert "Out-of-contact alerts" in result.stdout
+    assert "No errors or warnings" not in result.stdout
