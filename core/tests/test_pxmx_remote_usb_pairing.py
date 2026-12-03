@@ -90,6 +90,7 @@ class _Hub:
         self.scoped_spoke_queries = []
         self.fail_push = False
         self.fail_next_spoke = None
+        self.connected_spokes = {"pxmx-spoke", "cs-spoke"}
 
     def _agent_primary_key(self, agent_id):
         """Use agent IDs directly as primary keys."""
@@ -144,6 +145,10 @@ class _Hub:
     def get_spoke_for_agent(self, agent_id, fallback_hypervisor=False):
         """Return the agent's known parent spoke for legacy config routes."""
         return "pxmx-spoke" if agent_id == "exporter" else "cs-spoke"
+
+    def is_spoke_in_contact(self, spoke_id):
+        """Return whether a parent spoke is available for live ownership checks."""
+        return spoke_id in self.connected_spokes
 
     def get_hypervisor_spoke(self):
         """Return the hypervisor parent for legacy config routes."""
@@ -573,6 +578,39 @@ def test_unpair_disables_both_roles_on_the_saved_spokes(monkeypatch):
     assert [item[0] for item in hub.pushes[-2:]] == ["pxmx-spoke", "cs-spoke"]
 
 
+def test_unpair_rejects_a_live_agent_moved_from_its_saved_parent(monkeypatch):
+    """Do not revoke a saved pairing through a parent the agent no longer uses."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+    assert client.post("/api/pxmx/remote-usb/pair", json=_pair_body()).status_code == 200
+    before = copy.deepcopy(hub.state.system_state["agent_config"])
+    push_count = len(hub.pushes)
+
+    async def moved_agents(spoke_id, command, _payload, timeout=15.0):
+        """Report the exporter at the importer's current parent."""
+        assert command == "GET_AGENTS"
+        agents = [] if spoke_id == "pxmx-spoke" else [
+            {"agent_id": "exporter"},
+            {"agent_id": "importer"},
+        ]
+        return {"payload": {"data": {"agents": agents}}}
+
+    hub.request_response = moved_agents
+    response = client.post(
+        "/api/pxmx/remote-usb/unpair",
+        json={
+            "tenant_id": "acme",
+            "exporter_agent_id": "exporter",
+            "importer_agent_id": "importer",
+        },
+    )
+
+    assert response.status_code == 409
+    assert "moved from its saved USB/IP parent" in response.json()["detail"]
+    assert len(hub.pushes) == push_count
+    assert hub.state.system_state["agent_config"] == before
+
+
 def test_unpair_delivery_failure_restores_the_original_pair(monkeypatch):
     """A failed unpair restores both persisted roles and re-pushes their prior state."""
     hub = _Hub()
@@ -727,12 +765,15 @@ def test_saved_pair_stays_visible_and_unpairable_while_agents_are_offline(monkey
             ],
         }
 
-    async def unexpected_live_lookup(*_args, **_kwargs):
-        """Ensure offline unpair does not query a disconnected parent spoke."""
-        raise AssertionError("offline unpair must use persisted parent-spoke state")
+    async def live_importer_lookup(spoke_id, command, _payload, timeout=15.0):
+        """Return the connected importer without querying the offline exporter parent."""
+        assert command == "GET_AGENTS"
+        assert spoke_id == "cs-spoke"
+        return {"payload": {"data": {"agents": [{"agent_id": "importer"}]}}}
 
     monkeypatch.setattr(pxmx, "pxmx_agents_payload", offline_roster)
-    hub.request_response = unexpected_live_lookup
+    hub.connected_spokes = {"cs-spoke"}
+    hub.request_response = live_importer_lookup
     listed = client.get("/api/pxmx/remote-usb?tenant_id=acme")
 
     assert listed.status_code == 200

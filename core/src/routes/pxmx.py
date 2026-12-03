@@ -157,8 +157,9 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
     return _remote_usb_canonical_tenant(hub, parent_tenant)
 
 
-def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: Optional[dict],
-                                        entry: dict, tenant_id: str) -> dict:
+def _remote_usb_saved_config_for_tenant(
+        hub, agent_pk: str, item: Optional[dict],  # noqa: UP045 -- Python 3.9
+        entry: dict, tenant_id: str) -> dict:
     """Expose pairing data only when its saved parent and tenant owner are verified."""
     if not isinstance(entry, dict):
         return {}
@@ -224,12 +225,13 @@ def _remote_usb_spoke_is_valid(hub, spoke_id: str) -> bool:
     return module_type in {"hypervisor", "simulation"}
 
 
-async def _find_live_remote_usb_agent(hub, agent_id: str, tenant_id: str) -> dict:
+async def _find_live_remote_usb_agent(hub, agent_id: str, tenant_id: str,
+                                      spokes=None) -> dict:
     """Find one current agent parent using only spokes visible to the tenant."""
     agent_pk = hub._agent_primary_key(agent_id)
-    spokes = list(dict.fromkeys(
+    spokes = list(dict.fromkeys(spokes if spokes is not None else (
         hub.get_hypervisor_spokes_for_tenant(tenant_id) or []
-    ))
+    )))
     matches = []
     failures = []
 
@@ -2359,6 +2361,40 @@ def register(app, hub, ctx):
                 or not _remote_usb_spoke_is_valid(hub, exporter_spoke)
                 or not _remote_usb_spoke_is_valid(hub, importer_spoke)):
             raise HTTPException(status_code=409, detail="Saved parent spoke is no longer approved")
+        connected_spokes = [
+            spoke for spoke in hub.get_hypervisor_spokes_for_tenant(tenant_id) or []
+            if hub.is_spoke_in_contact(spoke)
+        ]
+        for agent_id, agent_pk, remote, saved_spoke in (
+                (exporter_id, exporter_pk, exporter_remote, exporter_spoke),
+                (importer_id, importer_pk, importer_remote, importer_spoke)):
+            current = None
+            if connected_spokes:
+                try:
+                    current = await _find_live_remote_usb_agent(
+                        hub, agent_id, tenant_id, spokes=connected_spokes)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+            if current:
+                if hub._primary_key(current["spoke_id"]) != hub._primary_key(saved_spoke):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Agent moved from its saved USB/IP parent",
+                    )
+                owner_spoke = current["spoke_id"]
+            else:
+                owner_spoke = saved_spoke
+            try:
+                owner = _remote_usb_owner_tenant(hub, agent_pk, owner_spoke)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if (not same_tenant(owner, tenant_id)
+                    or not same_tenant(remote.get("owner_tenant_id"), owner)):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Saved pairing was not found for this tenant",
+                )
 
         exporter_cfg = dict(exporter_remote.get("exporter") or {})
         importer_cfg = dict(importer_remote.get("importer") or {})
