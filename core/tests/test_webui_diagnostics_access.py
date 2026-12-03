@@ -64,7 +64,7 @@ def test_module_status_tooltip_lists_only_unhealthy_spokes():
     assert "No errors or warnings" in indicators
 
 
-def test_module_status_tooltip_does_not_claim_healthy_when_alerts_exist():
+def test_module_status_tooltip_and_dot_show_active_alert_states():
     source = "\n".join((
         _function("function _statusCols("),
         _function("function _statusGrid("),
@@ -86,7 +86,10 @@ function render(spokeHealth, activeAlerts) {
     globalThis.document = { getElementById: id => elements[id] || null };
     globalThis.window = { hubOnline: true, innerWidth: 1200, spokeHealth, activeAlerts };
     renderSpokeIndicators();
-    return elements['system-status-tooltip'].innerHTML;
+    return {
+        tooltip: elements['system-status-tooltip'].innerHTML,
+        moduleDot: elements['module-status-dot'].className
+    };
 }
 globalThis.isAdmin = () => false;
 globalThis.escapeHtml = value => String(value);
@@ -94,17 +97,27 @@ const warning = [{
     source: 'spoke_out_of_contact', tier: 'warning',
     spoke_id: 's1', name: 'Spoke 1'
 }];
+const error = [{
+    source: 'spoke_out_of_contact', tier: 'error',
+    spoke_id: 's1', name: 'Spoke 1'
+}];
 console.log(JSON.stringify({
     healthyWithAlert: render(
         { s1: { online: true, error: false, name: 'Spoke 1' } }, warning
     ),
-    noRealtimeSpokes: render({}, warning)
+    noRealtimeSpokes: render({}, warning),
+    healthyWithError: render(
+        { s1: { online: true, error: false, name: 'Spoke 1' } }, error
+    )
 }));
 """,
     ))
     result = subprocess.run(["node", "-e", source], capture_output=True, text=True, check=True)
     tooltips = json.loads(result.stdout)
-    assert "Out-of-contact alerts" in tooltips["healthyWithAlert"]
-    assert "No errors or warnings" not in tooltips["healthyWithAlert"]
-    assert "Out-of-contact alerts" in tooltips["noRealtimeSpokes"]
-    assert "No spokes connected" not in tooltips["noRealtimeSpokes"]
+    assert "Out-of-contact alerts" in tooltips["healthyWithAlert"]["tooltip"]
+    assert "No errors or warnings" not in tooltips["healthyWithAlert"]["tooltip"]
+    assert "bg-yellow-500" in tooltips["healthyWithAlert"]["moduleDot"]
+    assert "Out-of-contact alerts" in tooltips["noRealtimeSpokes"]["tooltip"]
+    assert "No spokes connected" not in tooltips["noRealtimeSpokes"]["tooltip"]
+    assert "bg-yellow-500" in tooltips["noRealtimeSpokes"]["moduleDot"]
+    assert "bg-red-500" in tooltips["healthyWithError"]["moduleDot"]
