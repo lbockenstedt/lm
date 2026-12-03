@@ -180,7 +180,9 @@ def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: dict,
 
 
 def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict,
-                              store: dict, tenant_id: str) -> list:
+                              store: dict, tenant_id: str,
+                              roster_agent_pks: set,
+                              unavailable_peer_ids: dict) -> list:
     """Keep verified same-tenant peers visible even when their agents are offline."""
     if not isinstance(peers, list):
         return []
@@ -189,13 +191,16 @@ def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict,
         if not isinstance(peer, dict) or not peer.get("agent_id"):
             continue
         agent_pk = hub._agent_primary_key(str(peer["agent_id"]))
-        if agent_pk not in remote_configs:
+        # Never replace a failed current-owner check with the saved owner.
+        if agent_pk not in remote_configs and agent_pk not in roster_agent_pks:
             entry = store.get(agent_pk, {}) or {}
             remote = _remote_usb_saved_config_for_tenant(
                 hub, agent_pk, {}, entry, tenant_id)
             if remote:
                 remote_configs[agent_pk] = remote
         if agent_pk in remote_configs:
+            if agent_pk not in roster_agent_pks:
+                unavailable_peer_ids[agent_pk] = str(peer["agent_id"])
             visible.append(peer)
     return visible
 
@@ -2007,8 +2012,12 @@ def register(app, hub, ctx):
             agent_id = str(item.get("agent_id") or "")
             if not agent_id or agent_id in live_ids:
                 continue
-            entry = store.get(hub._agent_primary_key(agent_id), {}) or {}
-            remote = entry.get("remote_usb") or {}
+            agent_pk = hub._agent_primary_key(agent_id)
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, item, entry, tenant_id)
+            if not remote:
+                continue
             exporter = remote.get("exporter") or {}
             importer = remote.get("importer") or {}
             if (exporter.get("enabled") or exporter.get("paired_importers")
@@ -2023,6 +2032,11 @@ def register(app, hub, ctx):
                 hub, agent_pk, item, entry, tenant_id)
             if remote:
                 remote_configs[agent_pk] = remote
+        roster_agent_pks = {
+            hub._agent_primary_key(str(item.get("agent_id") or ""))
+            for item in roster_items if item.get("agent_id")
+        }
+        unavailable_peer_ids = {}
         for item in roster_items:
             agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
             entry = store.get(agent_pk, {}) or {}
@@ -2038,9 +2052,10 @@ def register(app, hub, ctx):
             importer = remote.get("importer") or {}
             paired_importers = _remote_usb_visible_peers(
                 hub, exporter.get("paired_importers"), remote_configs,
-                store, tenant_id)
+                store, tenant_id, roster_agent_pks, unavailable_peer_ids)
             sources = _remote_usb_visible_peers(
-                hub, importer.get("sources"), remote_configs, store, tenant_id)
+                hub, importer.get("sources"), remote_configs, store, tenant_id,
+                roster_agent_pks, unavailable_peer_ids)
             agents.append({
                 "agent_id": item.get("agent_id"),
                 "name": item.get("display_name") or item.get("hostname") or "Proxmox agent",
@@ -2081,6 +2096,75 @@ def register(app, hub, ctx):
                     ],
                 },
             })
+        # Preserve unpairable links by adding verified, unavailable peers as rows.
+        pending_peer_ids = list(unavailable_peer_ids.items())
+        queued_peer_pks = set(unavailable_peer_ids)
+        included_agent_pks = set(roster_agent_pks)
+        cursor = 0
+        while cursor < len(pending_peer_ids):
+            agent_pk, agent_id = pending_peer_ids[cursor]
+            cursor += 1
+            if agent_pk in included_agent_pks:
+                continue
+            remote = remote_configs.get(agent_pk)
+            if not remote:
+                continue
+            entry = store.get(agent_pk, {}) or {}
+            if not isinstance(entry, dict):
+                continue
+            cs_config = entry.get("client_simulation") or {}
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            paired_importers = _remote_usb_visible_peers(
+                hub, exporter.get("paired_importers"), remote_configs,
+                store, tenant_id, roster_agent_pks, unavailable_peer_ids)
+            sources = _remote_usb_visible_peers(
+                hub, importer.get("sources"), remote_configs, store, tenant_id,
+                roster_agent_pks, unavailable_peer_ids)
+            agents.append({
+                "agent_id": agent_id,
+                "name": entry.get("display_name") or entry.get("hostname") or "Agent unavailable",
+                "hostname": entry.get("hostname") or "",
+                "offline": True,
+                "remote_ip": "",
+                "client_simulation_enabled": cs_config.get("enabled") is True,
+                "remote_usb": {
+                    "runtime_status": "unavailable",
+                    "exported": 0,
+                    "imported": 0,
+                    "exporter_enabled": bool(exporter.get("enabled")),
+                    "exporter_address": exporter.get("address") or "",
+                    "paired_importers": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in paired_importers
+                    ],
+                    "paired_importer_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in paired_importers
+                    ],
+                    "importer_sources": len(sources),
+                    "sources": [
+                        {
+                            "agent_id": str(source.get("agent_id") or ""),
+                            "address": str(source.get("address") or ""),
+                        }
+                        for source in sources
+                    ],
+                    "source_agent_ids": [
+                        str(source.get("agent_id") or "")
+                        for source in sources
+                    ],
+                },
+            })
+            included_agent_pks.add(agent_pk)
+            # A missing peer may itself have configured links to other missing peers.
+            for peer_pk, peer_id in unavailable_peer_ids.items():
+                if peer_pk not in queued_peer_pks:
+                    pending_peer_ids.append((peer_pk, peer_id))
+                    queued_peer_pks.add(peer_pk)
         return {
             "tenant_id": tenant_id,
             "certified_devices": approvals,

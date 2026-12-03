@@ -288,6 +288,19 @@ def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(
             ]},
         },
     }
+    config["offline-unverified"] = {
+        "client_simulation": {"tenant_id": "acme", "tenant_pinned": True},
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "unknown-spoke",
+            "exporter": {
+                "enabled": True,
+                "paired_importers": [
+                    {"agent_id": "exporter", "address": "172.16.4.10"},
+                ],
+            },
+        },
+    }
     hub.agent_info["exporter"] = {
         "remote_usb": {"status": "waiting_for_devices", "exported": 0},
     }
@@ -312,6 +325,11 @@ def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(
                 "agent_id": "unverified", "spoke_id": "unknown-spoke",
                 "remote_usb": {"status": "active", "exported": 0, "imported": 1},
             },
+        ], "offline_agents": [
+            {
+                "agent_id": "offline-unverified", "spoke_id": "unknown-spoke",
+                "display_name": "Unverified offline peer", "offline": True,
+            },
         ]}
 
     monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
@@ -331,6 +349,7 @@ def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(
         assert config_view["sources"] == []
         assert config_view["source_agent_ids"] == []
         assert config_view["importer_sources"] == 0
+    assert "offline-unverified" not in agents
 
 
 def test_remote_usb_roster_keeps_verified_peers_missing_from_live_roster(monkeypatch):
@@ -408,7 +427,8 @@ def test_remote_usb_roster_keeps_verified_peers_missing_from_live_roster(monkeyp
 
     assert response.status_code == 200
     agents = {item["agent_id"]: item for item in response.json()["agents"]}
-    assert "offline-importer" not in agents
+    assert agents["offline-importer"]["offline"] is True
+    assert agents["offline-importer"]["name"] == "Agent unavailable"
     assert agents["exporter"]["remote_usb"]["paired_importers"] == [
         {"agent_id": "offline-importer", "address": "172.16.4.11"},
     ]
@@ -417,6 +437,10 @@ def test_remote_usb_roster_keeps_verified_peers_missing_from_live_roster(monkeyp
     ]
     assert agents["importer-two"]["remote_usb"]["source_agent_ids"] == [
         "offline-exporter",
+    ]
+    assert agents["offline-exporter"]["remote_usb"]["runtime_status"] == "unavailable"
+    assert agents["offline-exporter"]["remote_usb"]["paired_importers"] == [
+        {"agent_id": "importer-two", "address": "172.16.4.13"},
     ]
 
 
