@@ -246,10 +246,17 @@ def test_approval_busts_the_agents_cache_so_it_shows_immediately():
     import time
     pxmx_routes._AGENTS_CACHE["data"] = {"agents": [], "pending_agents": [{"agent_id": "agent-1"}]}
     pxmx_routes._AGENTS_CACHE["ts"] = time.time()
+    pxmx_routes._AGENTS_SCOPED_CACHE["tenantA"] = {
+        "data": {"agents": [{"agent_id": "stale"}]},
+        "ts": time.time(),
+        "refreshing": False,
+    }
     hub = FakeHub()
     _run(_perform_agent_approval(hub, "spoke-1", "agent-1", explicit_tenant="tenantA"))
     assert pxmx_routes._AGENTS_CACHE["data"] is None
     assert pxmx_routes._AGENTS_CACHE["ts"] == 0.0
+    assert pxmx_routes._AGENTS_SCOPED_CACHE["tenantA"]["data"] is None
+    assert pxmx_routes._AGENTS_SCOPED_CACHE["tenantA"]["ts"] == 0.0
 
 
 def _record_deliveries(monkeypatch):

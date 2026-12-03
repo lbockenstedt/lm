@@ -109,6 +109,7 @@ def _reset_cache():
     pxmx._AGENTS_CACHE["data"] = None
     pxmx._AGENTS_CACHE["ts"] = 0.0
     pxmx._AGENTS_CACHE["refreshing"] = False
+    pxmx._AGENTS_SCOPED_CACHE.clear()
 
 
 SPOKES = ["pxmx-spoke-1", "pxmx-spoke-2"]

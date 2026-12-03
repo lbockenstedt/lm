@@ -1327,7 +1327,10 @@ def register(app, hub, ctx):
             # tenant_id leaves any existing binding untouched.
             tenant_id = data.get("tenant_id")
             if tenant_id is not None:
-                hub.bind_spoke_tenant(spoke_id, tenant_id)
+                try:
+                    hub.bind_spoke_tenant(spoke_id, tenant_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
 
             # Save state immediately.
             await hub.state.save_state_now()
@@ -2866,7 +2869,10 @@ def register(app, hub, ctx):
                 # A tenant change goes through bind_spoke_tenant, which drops
                 # the NAC lists cached for the old tenant when a NAC spoke moves.
                 if "tenant_id" in metadata:
-                    hub.bind_spoke_tenant(spoke_pk, metadata.pop("tenant_id"))
+                    try:
+                        hub.bind_spoke_tenant(spoke_pk, metadata.pop("tenant_id"))
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
             # Merge the metadata and mark state for saving.
             hub.state.update_module_metadata(spoke_pk, metadata)
             hub.state._mark_dirty()
