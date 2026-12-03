@@ -11371,8 +11371,8 @@ function csRemoteUsbBind(root) {
             const failed = delivery.some(item => item?.status === 'failed');
             const pending = delivery.some(item => item?.status === 'queued'
                 || item?.status === 'saved_for_reconnect');
-            if (incomplete) showToast('Remote USB delivery status is incomplete; verify both hosts.', 'error');
-            else if (failed) showToast('Remote USB settings were saved, but delivery failed on at least one host.', 'error');
+            if (failed) showToast('Remote USB settings were saved, but delivery failed on at least one host.', 'error');
+            else if (incomplete) showToast('Remote USB delivery status is incomplete; verify both hosts.', 'error');
             else if (pending) showToast('Remote USB settings were saved and queued for a host to reconnect.', 'info');
             else showToast(`Remote USB ${action === 'pair' ? 'pairing' : 'unpairing'} acknowledged by both host spokes.`, 'success');
             if (csRemoteUsbIsCurrent(body.tenant_id)) await csRenderVmServerVh();

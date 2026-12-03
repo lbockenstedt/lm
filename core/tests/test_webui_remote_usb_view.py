@@ -40,6 +40,8 @@ def test_remote_usb_missing_delivery_status_is_not_reported_as_success():
     assert "delivery.length !== 2" in _LM_VIEW
     assert "knownDeliveryStatuses.has(item.status)" in _LM_VIEW
     assert "delivery status is incomplete; verify both hosts." in _LM_VIEW
+    delivery = _LM_VIEW.split("const failed = delivery.some", 1)[1]
+    assert delivery.index("if (failed)") < delivery.index("if (incomplete)")
 
 
 def test_remote_usb_missing_runtime_status_is_not_reported_as_waiting():

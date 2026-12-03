@@ -234,6 +234,22 @@ def test_remote_usb_roster_queries_only_tenant_visible_spokes(monkeypatch):
     assert "other-tenant-spoke" not in hub.queried_spokes
 
 
+def test_remote_usb_roster_keeps_missing_runtime_status_unreported(monkeypatch):
+    """Do not synthesize a waiting status when an agent has no telemetry."""
+    hub = _Hub()
+    client = _client(monkeypatch, hub)
+
+    async def roster(_hub, _tenant_id):
+        """Return an agent with no runtime telemetry."""
+        return {"agents": [{"agent_id": "exporter", "display_name": "USB exporter"}]}
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    assert response.json()["agents"][0]["remote_usb"]["runtime_status"] is None
+
+
 def test_allowlist_refresh_uses_relay_alias_after_agent_guid_migration(monkeypatch):
     """Revocation pushes target the relay-visible name, not the GUID primary key."""
     import asyncio

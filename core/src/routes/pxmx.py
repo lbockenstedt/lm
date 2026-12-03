@@ -1975,7 +1975,7 @@ def register(app, hub, ctx):
                 "remote_ip": item.get("remote_ip") or info.get("remote_ip") or "",
                 "client_simulation_enabled": cs_config.get("enabled") is True,
                 "remote_usb": {
-                    "runtime_status": str(runtime.get("status") or "waiting_for_telemetry"),
+                    "runtime_status": runtime.get("status"),
                     "exported": exported if isinstance(exported, int)
                     and not isinstance(exported, bool) and exported >= 0 else 0,
                     "imported": imported if isinstance(imported, int)
