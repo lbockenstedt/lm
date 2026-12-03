@@ -157,6 +157,34 @@ def _remote_usb_owner_tenant(hub, agent_pk: str, parent_spoke: str) -> str:
     return _remote_usb_canonical_tenant(hub, parent_tenant)
 
 
+def _remote_usb_saved_config_for_tenant(hub, agent_pk: str, item: dict,
+                                        entry: dict, tenant_id: str) -> dict:
+    """Expose saved pairing data only when its recorded and current owners agree."""
+    remote = entry.get("remote_usb")
+    if not isinstance(remote, dict) or not remote.get("owner_tenant_id"):
+        return {}
+    try:
+        owner = _remote_usb_owner_tenant(
+            hub, agent_pk, str(item.get("spoke_id") or ""))
+    except ValueError:
+        return {}
+    if (same_tenant(owner, tenant_id)
+            and same_tenant(remote["owner_tenant_id"], owner)):
+        return remote
+    return {}
+
+
+def _remote_usb_visible_peers(hub, peers: Any, remote_configs: dict) -> list:
+    """Keep peer IDs and addresses only for agents with verified same-tenant configs."""
+    if not isinstance(peers, list):
+        return []
+    return [
+        peer for peer in peers
+        if isinstance(peer, dict) and peer.get("agent_id")
+        and hub._agent_primary_key(str(peer["agent_id"])) in remote_configs
+    ]
+
+
 def _remote_usb_spoke_is_valid(hub, spoke_id: str) -> bool:
     """Check that a stored USB/IP parent is an approved agent-hosting spoke."""
     spoke_pk = hub._primary_key(spoke_id)
@@ -1177,6 +1205,10 @@ async def pxmx_agents_payload(hub, tid):
     if scope is not None:
         # Spoke metadata, for tenants inherited from the parent spoke.
         md = hub.state.system_state.get("module_metadata", {}) or {}
+        visible_spokes = {
+            hub._primary_key(str(spoke_id)) for spoke_id in agent_spokes
+        }
+
         def _agent_tid(a):
             """Effective tenant of an agent: its own pinned tenant, else its parent spoke's tenant.
             """
@@ -1184,11 +1216,21 @@ async def pxmx_agents_payload(hub, tid):
             if pin:
                 return pin
             return (md.get(a.get("spoke_id"), {}) or {}).get("tenant_id")
-        # Filter all three lists down to agents in scope.
-        for _k in ("agents", "pending_agents", "offline_agents"):
+
+        # A tenant cache can be seeded from the full cache; recheck live rows
+        # against the currently allowed spokes after shared access changes.
+        for _k in ("agents", "pending_agents"):
             if isinstance(out.get(_k), list):
                 out[_k] = [a for a in out[_k]
-                           if access.in_tenant_scope(_agent_tid(a), scope)]
+                           if access.in_tenant_scope(_agent_tid(a), scope)
+                           and hub._primary_key(str(
+                               a.get("spoke_id") or a.get("spoke_guid") or ""
+                           )) in visible_spokes]
+        if isinstance(out.get("offline_agents"), list):
+            out["offline_agents"] = [
+                a for a in out["offline_agents"]
+                if access.in_tenant_scope(_agent_tid(a), scope)
+            ]
     # Return the (possibly filtered) roster.
     return out
 
@@ -1958,15 +2000,31 @@ def register(app, hub, ctx):
                     or importer.get("sources")):
                 roster_items.append(item)
         agents = []
+        remote_configs = {}
+        for item in roster_items:
+            agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
+            entry = store.get(agent_pk, {}) or {}
+            remote = _remote_usb_saved_config_for_tenant(
+                hub, agent_pk, item, entry, tenant_id)
+            if remote:
+                remote_configs[agent_pk] = remote
         for item in roster_items:
             agent_pk = hub._agent_primary_key(str(item.get("agent_id") or ""))
             entry = store.get(agent_pk, {}) or {}
             cs_config = entry.get("client_simulation") or {}
-            remote = entry.get("remote_usb") or {}
             info = (getattr(hub, "agent_info", {}) or {}).get(agent_pk, {}) or {}
-            runtime = info.get("remote_usb") or {}
+            remote = remote_configs.get(agent_pk, {})
+            runtime = item.get("remote_usb")
+            if not isinstance(runtime, dict):
+                runtime = {}
             exported = runtime.get("exported")
             imported = runtime.get("imported")
+            exporter = remote.get("exporter") or {}
+            importer = remote.get("importer") or {}
+            paired_importers = _remote_usb_visible_peers(
+                hub, exporter.get("paired_importers"), remote_configs)
+            sources = _remote_usb_visible_peers(
+                hub, importer.get("sources"), remote_configs)
             agents.append({
                 "agent_id": item.get("agent_id"),
                 "name": item.get("display_name") or item.get("hostname") or "Proxmox agent",
@@ -1980,34 +2038,30 @@ def register(app, hub, ctx):
                     and not isinstance(exported, bool) and exported >= 0 else 0,
                     "imported": imported if isinstance(imported, int)
                     and not isinstance(imported, bool) and imported >= 0 else 0,
-                    "exporter_enabled": bool((remote.get("exporter") or {}).get("enabled")),
-                    "exporter_address": (remote.get("exporter") or {}).get("address") or "",
+                    "exporter_enabled": bool(exporter.get("enabled")),
+                    "exporter_address": exporter.get("address") or "",
                     "paired_importers": [
                         {
                             "agent_id": str(source.get("agent_id") or ""),
                             "address": str(source.get("address") or ""),
                         }
-                        for source in ((remote.get("exporter") or {}).get("paired_importers") or [])
-                        if isinstance(source, dict) and source.get("agent_id")
+                        for source in paired_importers
                     ],
                     "paired_importer_ids": [
                         str(source.get("agent_id") or "")
-                        for source in ((remote.get("exporter") or {}).get("paired_importers") or [])
-                        if isinstance(source, dict) and source.get("agent_id")
+                        for source in paired_importers
                     ],
-                    "importer_sources": len((remote.get("importer") or {}).get("sources") or []),
+                    "importer_sources": len(sources),
                     "sources": [
                         {
                             "agent_id": str(source.get("agent_id") or ""),
                             "address": str(source.get("address") or ""),
                         }
-                        for source in ((remote.get("importer") or {}).get("sources") or [])
-                        if isinstance(source, dict) and source.get("agent_id")
+                        for source in sources
                     ],
                     "source_agent_ids": [
                         str(source.get("agent_id") or "")
-                        for source in ((remote.get("importer") or {}).get("sources") or [])
-                        if isinstance(source, dict) and source.get("agent_id")
+                        for source in sources
                     ],
                 },
             })

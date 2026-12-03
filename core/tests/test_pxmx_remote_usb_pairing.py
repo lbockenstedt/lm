@@ -250,6 +250,89 @@ def test_remote_usb_roster_keeps_missing_runtime_status_unreported(monkeypatch):
     assert response.json()["agents"][0]["remote_usb"]["runtime_status"] is None
 
 
+def test_remote_usb_roster_uses_reported_runtime_and_hides_foreign_pair_details(monkeypatch):
+    """Use scoped roster telemetry and suppress stale or unverifiable peer ownership."""
+    hub = _Hub()
+    config = hub.state.system_state["agent_config"]
+    config["exporter"]["remote_usb"] = {
+        "owner_tenant_id": "acme",
+        "owner_spoke_id": "pxmx-spoke",
+        "exporter": {
+            "enabled": True,
+            "address": "172.16.4.10",
+            "paired_importers": [
+                {"agent_id": "importer", "address": "172.16.4.11"},
+                {"agent_id": "legacy", "address": "172.16.4.12"},
+                {"agent_id": "unverified", "address": "172.16.4.13"},
+            ],
+        },
+    }
+    config["importer"]["remote_usb"] = {
+        "owner_tenant_id": "shared",
+        "owner_spoke_id": "cs-spoke",
+        "importer": {"sources": [{"agent_id": "exporter", "address": "172.16.4.10"}]},
+    }
+    config["legacy"] = {
+        "client_simulation": {"tenant_id": "acme", "tenant_pinned": True},
+        "remote_usb": {"importer": {"sources": [
+            {"agent_id": "exporter", "address": "172.16.4.10"},
+        ]}},
+    }
+    config["unverified"] = {
+        "client_simulation": {"tenant_id": "acme", "tenant_pinned": True},
+        "remote_usb": {
+            "owner_tenant_id": "acme",
+            "owner_spoke_id": "unknown-spoke",
+            "importer": {"sources": [
+                {"agent_id": "exporter", "address": "172.16.4.10"},
+            ]},
+        },
+    }
+    hub.agent_info["exporter"] = {
+        "remote_usb": {"status": "waiting_for_devices", "exported": 0},
+    }
+    client = _client(monkeypatch, hub)
+
+    async def roster(_hub, _tenant_id):
+        """Return the tenant-scoped connected-agent telemetry."""
+        return {"agents": [
+            {
+                "agent_id": "exporter", "spoke_id": "pxmx-spoke",
+                "remote_usb": {"status": "active", "exported": 2, "imported": 0},
+            },
+            {
+                "agent_id": "importer", "spoke_id": "cs-spoke",
+                "remote_usb": {"status": "active", "exported": 0, "imported": 1},
+            },
+            {
+                "agent_id": "legacy", "spoke_id": "cs-spoke",
+                "remote_usb": {"status": "active", "exported": 0, "imported": 1},
+            },
+            {
+                "agent_id": "unverified", "spoke_id": "unknown-spoke",
+                "remote_usb": {"status": "active", "exported": 0, "imported": 1},
+            },
+        ]}
+
+    monkeypatch.setattr(pxmx, "pxmx_agents_payload", roster)
+    response = client.get("/api/pxmx/remote-usb?tenant_id=acme")
+
+    assert response.status_code == 200
+    agents = {item["agent_id"]: item for item in response.json()["agents"]}
+    exporter = agents["exporter"]["remote_usb"]
+    assert exporter["runtime_status"] == "active"
+    assert exporter["exported"] == 2
+    assert exporter["paired_importers"] == []
+    assert exporter["paired_importer_ids"] == []
+    for agent_id in ("importer", "legacy", "unverified"):
+        config_view = agents[agent_id]["remote_usb"]
+        assert config_view["exporter_enabled"] is False
+        assert config_view["exporter_address"] == ""
+        assert config_view["sources"] == []
+        assert config_view["source_agent_ids"] == []
+        assert config_view["importer_sources"] == 0
+
+
 def test_allowlist_refresh_uses_relay_alias_after_agent_guid_migration(monkeypatch):
     """Revocation pushes target the relay-visible name, not the GUID primary key."""
     import asyncio
@@ -470,8 +553,14 @@ def test_saved_pair_stays_visible_and_unpairable_while_agents_are_offline(monkey
         return {
             "agents": [],
             "offline_agents": [
-                {"agent_id": "exporter", "display_name": "USB exporter", "offline": True},
-                {"agent_id": "importer", "display_name": "CS importer", "offline": True},
+                {
+                    "agent_id": "exporter", "spoke_id": "pxmx-spoke",
+                    "display_name": "USB exporter", "offline": True,
+                },
+                {
+                    "agent_id": "importer", "spoke_id": "cs-spoke",
+                    "display_name": "CS importer", "offline": True,
+                },
             ],
         }
 
