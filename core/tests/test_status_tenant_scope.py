@@ -23,6 +23,8 @@ class _State:
             "fw-shared": "shared",
             "net-shared": "shared",
             "hv-shared-pinned": "shared",
+            "hv-shared-unpinned": "shared",
+            "cs-shared-unpinned": "shared",
             "pending": "acme",
             "unassigned": "",
         }
@@ -38,6 +40,7 @@ class _Hub:
         self.is_ready = True
         self.active_connections = {
             "fw-acme", "fw-other", "fw-shared", "net-shared", "hv-shared-pinned",
+            "hv-shared-unpinned", "cs-shared-unpinned",
         }
         self.spoke_module_types = {
             "fw-acme": "firewall",
@@ -45,6 +48,8 @@ class _Hub:
             "fw-shared": "firewall",
             "net-shared": "netbox",
             "hv-shared-pinned": "hypervisor",
+            "hv-shared-unpinned": "hypervisor",
+            "cs-shared-unpinned": "simulation",
         }
         self.spoke_telemetry = {"fw-acme": {"error": "probe failed"}}
         self.agent_info = {
@@ -59,8 +64,12 @@ class _Hub:
         return spoke_id
 
     def _spoke_effective_tenants(self, spoke_id):
-        """Model a shared hypervisor whose hosted agent is pinned to Acme."""
-        return {"acme"} if spoke_id == "hv-shared-pinned" else set()
+        """Model tenant-pinned and shared-only agent-hosting spokes."""
+        if spoke_id == "hv-shared-pinned":
+            return {"acme"}
+        if spoke_id in {"hv-shared-unpinned", "cs-shared-unpinned"}:
+            return {"shared"}
+        return set()
 
 
 def _session(tenant_id=None, *, admin=False):
@@ -77,7 +86,8 @@ def _status_payload():
     """Return one cached fleet snapshot containing several tenant states."""
     spoke_ids = [
         "fw-acme", "fw-other", "fw-shared", "net-shared",
-        "hv-shared-pinned", "unassigned",
+        "hv-shared-pinned", "hv-shared-unpinned", "cs-shared-unpinned",
+        "unassigned",
     ]
     alerts = [
         {"source": "spoke_out_of_contact", "spoke_id": "fw-acme", "tier": "warning"},
@@ -85,6 +95,10 @@ def _status_payload():
         {"source": "spoke_out_of_contact", "spoke_id": "fw-shared", "tier": "warning"},
         {"source": "spoke_out_of_contact", "spoke_id": "net-shared", "tier": "warning"},
         {"source": "spoke_out_of_contact", "spoke_id": "hv-shared-pinned",
+         "tier": "warning"},
+        {"source": "spoke_out_of_contact", "spoke_id": "hv-shared-unpinned",
+         "tier": "warning"},
+        {"source": "spoke_out_of_contact", "spoke_id": "cs-shared-unpinned",
          "tier": "warning"},
         {"source": "fleet_availability", "spoke_id": "fleet:acme", "tier": "warning"},
         {"source": "fleet_availability", "spoke_id": "fleet:other", "tier": "error"},
@@ -155,6 +169,12 @@ def _rows():
         {"spoke_id": "hv-shared-pinned", "approved": True,
          "module_type": "hypervisor", "tenant_id": "shared",
          "display_name": "Pinned Acme hypervisor"},
+        {"spoke_id": "hv-shared-unpinned", "approved": True,
+         "module_type": "hypervisor", "tenant_id": "shared",
+         "display_name": "Shared hypervisor"},
+        {"spoke_id": "cs-shared-unpinned", "approved": True,
+         "module_type": "simulation", "tenant_id": "shared",
+         "display_name": "Shared simulation"},
         {"spoke_id": "pending", "approved": False, "module_type": "firewall",
          "tenant_id": "acme"},
         {"spoke_id": "unassigned", "approved": True, "module_type": "firewall",
@@ -167,7 +187,9 @@ def test_status_isolated_per_selected_tenant_even_with_shared_cache(monkeypatch)
     monkeypatch.setattr(access, "_SHARED_TENANT_ID", "shared")
     monkeypatch.setattr(
         setup, "_tenant_left_shared",
-        lambda _hub, tenant, module: tenant == "acme" and module == "firewall",
+        lambda _hub, tenant, module: (
+            tenant == "acme" and module in {"firewall", "hypervisor", "simulation"}
+        ),
     )
     hub = _Hub()
     payload = _status_payload()
@@ -197,13 +219,18 @@ def test_status_isolated_per_selected_tenant_even_with_shared_cache(monkeypatch)
 
     holder.current = _session("other", admin=True)
     other = client.get("/status?tenant=other").json()
-    assert set(other["spoke_health"]) == {"fw-other", "fw-shared", "net-shared"}
+    assert set(other["spoke_health"]) == {
+        "fw-other", "fw-shared", "net-shared",
+        "hv-shared-unpinned", "cs-shared-unpinned",
+    }
     assert {alert["spoke_id"] for alert in other["active_alerts"]} == {
         "fw-other", "fw-shared", "net-shared", "fleet:other",
         "agent:agent-other", "agent:agent-shared",
+        "hv-shared-unpinned", "cs-shared-unpinned",
     }
     assert set(other["metrics"]["backpressure"]["spokes_throttled"]) == {
         "fw-other", "fw-shared", "net-shared",
+        "hv-shared-unpinned", "cs-shared-unpinned",
     }
     assert other["active_alert_count"] == len(other["active_alerts"])
 
@@ -220,5 +247,5 @@ def test_status_isolated_per_selected_tenant_even_with_shared_cache(monkeypatch)
     full = client.get("/status").json()
     assert full["future_private_field"] == payload["future_private_field"]
     # Per-request filtering must never mutate the process-wide cache.
-    assert payload["active_alert_count"] == 11
-    assert len(payload["active_alerts"]) == 11
+    assert payload["active_alert_count"] == 13
+    assert len(payload["active_alerts"]) == 13

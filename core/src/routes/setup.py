@@ -780,7 +780,10 @@ def _status_spoke_visible(hub, row, tenant_id):
     if module_type in ("hypervisor", "simulation") and callable(effective_tenants):
         # A hosted agent's explicit tenant pin outranks its shared parent spoke.
         owners = effective_tenants(spoke_id) or set()
-        return any(_tenant_is_shared(owner) or _tenant_in(owner, tenant_id)
+        return any(_tenant_in(owner, tenant_id) or (
+            _tenant_is_shared(owner)
+            and not _tenant_left_shared(hub, tenant_id, module_type)
+        )
                    for owner in owners)
     owner = _spoke_data_owner(hub, spoke_id)
     if owner:
