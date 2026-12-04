@@ -10,6 +10,8 @@ from webui_src import main_js_source
 
 MAIN_JS = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", "..", "WebUI", "main.js"))
+INDEX_HTML = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "..", "WebUI", "index.html"))
 
 
 def _src():
@@ -53,8 +55,68 @@ def test_only_syslog_diagnostics_is_open_to_tenant_admins():
 
 def test_diagnostics_status_shortcut_requires_global_admin():
     indicators = _function("function renderSpokeIndicators(")
-    assert "_mdWrap && isAdmin() && !_mdWrap._diagBound" in indicators
-    assert "classList.toggle('cursor-pointer', isAdmin())" in indicators
+    assert "_hubWrap.classList.toggle('hidden', !isAdmin())" in indicators
+    assert "setSubView('Hub Status')" in indicators
+    assert "_mdWrap.classList.toggle('cursor-pointer', isAdmin())" in indicators
+    assert "if (!isAdmin()) return;" in indicators
+    assert "setSubView('Diagnostics')" in indicators
+    update_status = _function("async function updateStatus(")
+    assert "fetch('/status' + _footerStatusQuery())" in update_status
+    assert "tenantAtRequest !== currentTenant || userAtRequest !== currentUser" in update_status
+    assert update_status.rfind("tenantAtRequest !== currentTenant") > update_status.index(
+        "const diagData =")
+    assert "_applyHubHealth(diagData, statusData.spoke_health)" in update_status
+    assert "_clearFooterModuleStatus();" in _function("async function setTenant(")
+
+
+def test_footer_hub_status_is_hidden_for_tenants_and_opens_system_hub_status():
+    """Run footer handlers for both roles and verify the Hub Status destination."""
+    source = _function("function renderSpokeIndicators(")
+    test_js = "\n".join((
+        _function("function _statusCols("),
+        _function("function _statusGrid("),
+        source,
+        """
+const nav = [];
+function render(admin) {
+    const ids = [
+        'hub-status-dot', 'module-status-dot', 'hub-status-container',
+        'module-status-container', 'system-status-tooltip', 'system-status-group'
+    ];
+    const elements = Object.fromEntries(ids.map(id => [id, {
+        className: '', style: {}, innerHTML: '', hidden: false, listeners: {},
+        classList: { toggle(name, value) { if (name === 'hidden') this.hidden = value; } },
+        addEventListener(name, callback) { this.listeners[name] = callback; },
+        getBoundingClientRect() { return { right: 1200 }; }
+    }]));
+    globalThis.document = { getElementById: id => elements[id] || null };
+    globalThis.window = { hubOnline: true, innerWidth: 1200, spokeHealth: {}, activeAlerts: [] };
+    globalThis.isAdmin = () => admin;
+    globalThis.setView = value => nav.push(['view', value]);
+    globalThis.setSubView = value => nav.push(['subview', value]);
+    renderSpokeIndicators();
+    return elements;
+}
+const adminElements = render(true);
+adminElements['hub-status-container'].listeners.click({ stopPropagation() {} });
+const tenantElements = render(false);
+tenantElements['hub-status-container'].listeners.click({ stopPropagation() {} });
+console.log(JSON.stringify({
+    adminHidden: adminElements['hub-status-container'].classList.hidden,
+    tenantHidden: tenantElements['hub-status-container'].classList.hidden,
+    nav
+}));
+""",
+    ))
+    result = subprocess.run(["node", "-e", test_js], capture_output=True, text=True, check=True)
+    rendered = json.loads(result.stdout)
+    assert rendered["adminHidden"] is False
+    assert rendered["tenantHidden"] is True
+    assert rendered["nav"] == [["view", "settings"], ["subview", "Hub Status"]]
+    with open(INDEX_HTML, encoding="utf-8") as index:
+        footer = index.read()
+    assert 'id="hub-status-container" class="hidden' in footer
+    assert 'id="system-status-group" class="flex items-center gap-4 group relative" onclick=' not in footer
 
 
 def test_module_status_tooltip_lists_only_unhealthy_spokes():
