@@ -32,7 +32,10 @@ Every `ci.yml` also cancels an older run when a newer push lands on the same
 branch or PR, and caches pip downloads where the repo has requirements files.
 lm caches the Playwright Chromium download and runs the promotion tests
 (`.github/tests`, `.github/scripts/promotion_selftest.sh`) before the browser
-install.
+install. It launch-checks Chromium before installing system dependencies, so
+a runner that already supports the browser does not wait on Ubuntu package
+mirrors. A failed launch triggers the existing best-effort dependency install;
+the browser tests remain mandatory and fail if required libraries are missing.
 
 ## Fleet rules (`fleet-rules-reusable.yml`)
 
