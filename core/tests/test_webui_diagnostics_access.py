@@ -58,6 +58,7 @@ def test_diagnostics_status_shortcut_requires_global_admin():
 
 
 def test_module_status_tooltip_lists_only_unhealthy_spokes():
+    """Verify healthy spokes are omitted from the footer tooltip."""
     indicators = _function("function renderSpokeIndicators(")
     assert "if (!isPerfectGreen)" in indicators
     assert "problemCount++;" in indicators
@@ -65,6 +66,7 @@ def test_module_status_tooltip_lists_only_unhealthy_spokes():
 
 
 def test_module_status_tooltip_and_dot_show_active_alert_states():
+    """Exercise footer rendering across realtime and active-alert states."""
     source = "\n".join((
         _function("function _statusCols("),
         _function("function _statusGrid("),
