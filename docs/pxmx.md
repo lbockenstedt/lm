@@ -23,6 +23,18 @@ Linux USB/IP hides in-use devices from `usbip list -r`. Reconciliation retains a
 
 Dongles selected by a valid, hub-confirmed Remote USB exporter cannot back local Client-Sim VMs. On the next provisioning pass (normally every 60 seconds), tracked local sim VMs using those certified dongles are stopped and destroyed so the exporter can bind them, even with auto-provision off or no clone template configured. Local allocation cannot reclaim those buses during handoff. Pre-export handoff leaves templates, protected VMIDs, unrelated guests and untracked reservations untouched; ambiguous VID:PID reservations remain blocked rather than guessed. Template-refresh pauses defer cleanup. Failed teardown is logged, reported in Remote USB status and retried without blocking other clients; a failed teardown does not force an export. Imported dongles remain usable on the receiving host, which needs its own configured clone-source template to create clients.
 
+### VHCI capacity
+
+The stock Proxmox `vhci_hcd` tested has 8 ports on 1 controller. PXMX targets **15 ports x 8 controllers = 120 ports per USB2 or USB3 pool**, within stock `usbip`'s 8-bit port range. The agent reports active capacity only after verifying the live controllers and ports.
+
+The installer queues a supervised build requiring systemd 250 or later and cgroup v2, independently of the agent. It installs missing build tools and matching headers. An authenticated download of the exact installed kernel package identifies the Proxmox source commit; the build fetches that commit and its pinned kernel tree over HTTPS and replays the supported vendor patch series. DKMS builds only, with autoinstall disabled; the distribution module remains unchanged. The agent stores durable private copies of the patched module and authenticated stock recovery module. Verification includes kernel compatibility, signing policy, artifact digests, a unique compiled module version and live sysfs geometry; `srcversion` alone is not unique.
+
+On a kernel change, the importer queues a new supervised build. An interrupted or uncertain build remains fenced for operator investigation; do not blindly remove the fence or change DKMS state. A verified reload detaches live USB/IP ports, waits for them to disappear, unloads without force, inserts the verified module and reattaches approved devices. On failure it attempts recovery from the verified stock copy or reports that manual recovery is needed. An already-loaded unverified module is left in place and reported degraded. No reboot, MOK enrollment or Secure Boot change is performed.
+
+The exact installed kernel package must be available through authenticated apt indexes and the Proxmox source must be reachable over HTTPS. Reconstruction downloads substantial source and needs several GB of temporary disk; unknown vendor build recipes are refused rather than guessed. When Secure Boot or module signature enforcement is active, the DKMS signing key must already be trusted by the running kernel; otherwise operator maintenance is required.
+
+The stock Proxmox `usbip-host` tested also limits each exporter to **16 bound devices**, independently of the importer's 120/120 pools. The 240-import test used a test-only expanded exporter; hundreds of devices require multiple stock exporters or a separate exporter change.
+
 ## Entrypoints
 
 - **Spoke:** `python3 -m src.control_plane` (`PxmxControlPlane`), systemd `lm-pxmx.service`, `User=svc_lm`. Installer `install_pxmx.sh` (clones to `/opt/lm/pxmx`, `.env`, `lm-pxmx.service`, self-update rollback watchdog + sudoers, generates `agent_secret` at `/etc/lm-agent/config.json`).
