@@ -4661,7 +4661,11 @@ function renderSpokeIndicators() {
     hubDot.className = `w-2 h-2 rounded-full ${hubColor} transition-all`;
 
     const statuses = Object.entries(window.spokeHealth);
-    if (statuses.length === 0) {
+    const alerts = Array.isArray(window.activeAlerts) ? window.activeAlerts : [];
+    const hasVisibleAlerts = alerts.some(a => [
+        'spoke_out_of_contact', 'agent_out_of_contact', 'fleet_availability',
+    ].includes(a.source || 'spoke_out_of_contact'));
+    if (statuses.length === 0 && !hasVisibleAlerts) {
         moduleDot.className = 'w-2 h-2 rounded-full bg-slate-500 transition-all';
         tooltipEl.innerHTML = `<div class="text-center italic opacity-60">No spokes connected</div>`;
         return;
@@ -4670,6 +4674,7 @@ function renderSpokeIndicators() {
     let allGreen = true;
     let allRed = true;
     let tooltipHtml = '';
+    let problemCount = 0;
 
     statuses.forEach(([id, health]) => {
         const isOnline = health.online;
@@ -4687,12 +4692,15 @@ function renderSpokeIndicators() {
             statusText = hasError ? 'Online (Error)' : 'Online';
         }
 
-        tooltipHtml += `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${escapeHtml(id)}">${escapeHtml(health.name || id)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${dotColor}"></div><span class="text-xs">${statusText}</span></div></div>`;
+        if (!isPerfectGreen) {
+            problemCount++;
+            tooltipHtml += `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${escapeHtml(id)}">${escapeHtml(health.name || id)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${dotColor}"></div><span class="text-xs">${statusText}</span></div></div>`;
+        }
     });
 
-    let overallColor = 'bg-yellow-500';
-    if (allGreen) overallColor = 'bg-green-500';
-    else if (allRed) overallColor = 'bg-red-500';
+    let overallColor = statuses.length === 0 ? 'bg-slate-500' : 'bg-yellow-500';
+    if (statuses.length > 0 && allGreen) overallColor = 'bg-green-500';
+    else if (statuses.length > 0 && allRed) overallColor = 'bg-red-500';
 
     moduleDot.className = `w-2 h-2 rounded-full ${overallColor} transition-all`;
 
@@ -4701,7 +4709,6 @@ function renderSpokeIndicators() {
     // spoke has been out of contact >=5m (warning) / >=30m (error). A sustained
     // spoke/agent outage also turns the module dot red so an operator scanning
     // the header notices it.
-    const alerts = Array.isArray(window.activeAlerts) ? window.activeAlerts : [];
     let alertHtml = '';
     if (alerts.length) {
         // MODULE STATUS reports SPOKE AND AGENT health — nothing else may colour
@@ -4717,7 +4724,9 @@ function renderSpokeIndicators() {
         const _MODULE_SOURCES = new Set(['spoke_out_of_contact', 'agent_out_of_contact']);
         const isSpokeAlert = a => _MODULE_SOURCES.has(a.source || 'spoke_out_of_contact');
         const hasErr = alerts.some(a => isSpokeAlert(a) && String(a.tier) === 'error');
+        const hasWarn = alerts.some(a => isSpokeAlert(a) && String(a.tier) === 'warning');
         if (hasErr) overallColor = 'bg-red-500';
+        else if (hasWarn && (statuses.length === 0 || overallColor === 'bg-green-500')) overallColor = 'bg-yellow-500';
         moduleDot.className = `w-2 h-2 rounded-full ${overallColor} transition-all`;
         const esc = escapeHtml;  // shared escaper (escapes &<>"')
         const row = a => { const _h = (window.spokeHealth || {})[a.spoke_id]; const _nm = (a.display_name || a.name || (_h && _h.name) || a.spoke_id); return `<div class="flex items-center justify-between gap-4 py-0.5"><span class="opacity-80" title="${esc(a.spoke_id)}">${esc(_nm)}</span><div class="flex items-center gap-1.5"><div class="w-1.5 h-1.5 rounded-full ${a.tier === 'error' ? 'bg-red-400' : 'bg-amber-400'}"></div><span class="text-xs">${a.tier}</span></div></div>`; };
@@ -4749,7 +4758,10 @@ function renderSpokeIndicators() {
     tooltipEl.style.maxWidth = Math.max(220, (_grp ? _grp.getBoundingClientRect().right : window.innerWidth) - 8) + 'px';
     tooltipEl.style.maxHeight = '70vh';
     tooltipEl.style.overflowY = 'auto';
-    tooltipEl.innerHTML = _statusGrid(tooltipHtml, statuses.length) + alertHtml;
+    let statusSummary = '';
+    if (problemCount) statusSummary = _statusGrid(tooltipHtml, problemCount);
+    else if (!alertHtml) statusSummary = `<div class="text-center italic opacity-60">No errors or warnings</div>`;
+    tooltipEl.innerHTML = statusSummary + alertHtml;
 }
 
 async function setView(viewId) {
