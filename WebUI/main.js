@@ -773,6 +773,13 @@ function _consoleTenantQuery() {
     return `?tenant=${encodeURIComponent(t)}`;
 }
 
+// Scope the shared status snapshot to the tenant selected in the header.
+function _footerStatusQuery() {
+    const t = currentTenant || '';
+    return t && t !== 'all' && t !== '__all__'
+        ? `?tenant=${encodeURIComponent(t)}` : '';
+}
+
 function hasConsoleWrite() {
     const p = currentUser?.permissions || {};
     return isAdmin() || isTenantAdmin() || p.console_write === true;
@@ -813,6 +820,7 @@ function handleSessionExpired() {
     // off the screen (it stays only for the user who made it).
     lmViews.directoryHideEntra?.();
     currentUser = null;
+    _clearFooterModuleStatus();
     const errEl = document.getElementById('login-error');
     if (errEl) { errEl.textContent = 'Your session has expired. Please sign in again.'; errEl.classList.remove('hidden'); }
     document.getElementById('setup-panel')?.classList.add('hidden');
@@ -2659,6 +2667,7 @@ async function setTenant(tenant) {
         _lmCloseOldPage();
     }
     currentTenant = tenant;
+    _clearFooterModuleStatus();
     _lmShowTenantInHeader(tenant);
     _lmPageInert(true);
     try {
@@ -3695,6 +3704,8 @@ async function updateStatus() {
     // Honor hub overload backpressure: if the hub told us to back off, skip
     // this tick instead of hammering a saturated loop.
     if (Date.now() < _statusBackoffUntil) return;
+    const userAtRequest = currentUser;
+    const tenantAtRequest = currentTenant;
     try {
         // Each fetch is made non-fatal (.catch → null): a CONNECTION failure
         // ("Load failed" / "could not connect") on the expensive admin endpoints
@@ -3704,7 +3715,7 @@ async function updateStatus() {
         // module that connected AFTER the last good poll never gets its nav item).
         // A null response is then treated exactly like a !ok one below: fall back
         // to the last-known-good spoke list so the nav stays intact.
-        const requests = [fetch('/status').catch(() => null)];
+        const requests = [fetch('/status' + _footerStatusQuery()).catch(() => null)];
         if (isAdmin()) {
             requests.push(setupFetch('/setup/pending_spokes').catch(() => null),
                           setupFetch('/setup/diagnostics').catch(() => null));
@@ -3720,6 +3731,8 @@ async function updateStatus() {
                           Promise.resolve(null));
         }
         const [statusRes, approvalsRes, diagRes] = await Promise.all(requests);
+        // A tenant or session switch invalidates every response from the old view.
+        if (tenantAtRequest !== currentTenant || userAtRequest !== currentUser) return;
 
         // /status itself unreachable this tick → the hub is (re)starting or
         // briefly unreachable. Surface the SAME reassuring "please wait" message
@@ -3791,6 +3804,8 @@ async function updateStatus() {
             : (window.__lmLastDiag || { spokes: [] });
         if (diagOk) window.__lmLastDiag = diagData;
 
+        // Parsing can yield after the user has switched tenants or signed out.
+        if (tenantAtRequest !== currentTenant || userAtRequest !== currentUser) return;
         const allSpokes = approvalsData.spokes || [];
         const approvedSpokes = allSpokes.filter(s => s.approved);
         // Online/offline tiles use the grace-based "in contact" set (connected
@@ -3800,7 +3815,7 @@ async function updateStatus() {
         const connections = statusData.in_contact || statusData.active_connections || [];
 
         _updateMetrics(statusData);
-        _applyHubHealth(diagData);
+        _applyHubHealth(diagData, statusData.spoke_health);
         _updateSpokeCount(approvedSpokes);
         window.__lmNavArgs = [allSpokes, connections];
         _rebuildMainNav(allSpokes, connections);
@@ -4199,20 +4214,31 @@ async function saveRateLimit() {
 
 // Mark the hub online + build the spoke-health map (from /setup/diagnostics)
 // that renderSpokeIndicators() reads to color the header status dots.
-function _applyHubHealth(diagData) {
+function _applyHubHealth(diagData, scopedHealth) {
     window.hubOnline = true;
-    window.spokeHealth = {};
-    (diagData.spokes || []).forEach(s => {
-        window.spokeHealth[s.spoke_id] = {
-            // Grace-based: in contact now or recently (falls back to the live WS
-            // flag on an older hub) so a transient stall doesn't drop the dot.
-            online: (s.in_contact !== undefined ? s.in_contact : s.authenticated),
-            error: !!s.last_error,
-            // Friendly label for the tray tooltip — the spoke_id is a GUID after
-            // the guid-primary migration; show the name, keep the id on hover.
-            name: _spokeName(s),
-        };
-    });
+    if (scopedHealth !== undefined && scopedHealth !== null) {
+        window.spokeHealth = scopedHealth;
+    } else {
+        window.spokeHealth = {};
+        (diagData.spokes || []).forEach(s => {
+            window.spokeHealth[s.spoke_id] = {
+                // Grace-based: in contact now or recently (falls back to the live WS
+                // flag on an older hub) so a transient stall doesn't drop the dot.
+                online: (s.in_contact !== undefined ? s.in_contact : s.authenticated),
+                error: !!s.last_error,
+                // Friendly label for the tray tooltip — the spoke_id is a GUID after
+                // the guid-primary migration; show the name, keep the id on hover.
+                name: _spokeName(s),
+            };
+        });
+    }
+    renderSpokeIndicators();
+}
+
+// Clear the previous tenant's footer state before a switch or sign-out.
+function _clearFooterModuleStatus() {
+    Object.keys(window.spokeHealth || {}).forEach(id => delete window.spokeHealth[id]);
+    if (Array.isArray(window.activeAlerts)) window.activeAlerts.length = 0;
     renderSpokeIndicators();
 }
 
@@ -4639,14 +4665,33 @@ function _statusGrid(rowsHtml, n) {
 function renderSpokeIndicators() {
     const hubDot = document.getElementById('hub-status-dot');
     const moduleDot = document.getElementById('module-status-dot');
+    const _hubWrap = document.getElementById('hub-status-container');
+    if (_hubWrap) {
+        _hubWrap.classList.toggle('hidden', !isAdmin());
+        _hubWrap.classList.toggle('cursor-pointer', isAdmin());
+        if (!_hubWrap._statusBound) {
+            _hubWrap._statusBound = true;
+            _hubWrap.title = 'Open System → Hub Status';
+            _hubWrap.addEventListener('click', event => {
+                if (!isAdmin()) return;
+                event.stopPropagation();
+                try {
+                    setView('settings');
+                    setSubView('Hub Status');
+                } catch (e) { console.error('hub-status → System/Hub Status failed', e); }
+            });
+        }
+    }
     // The dot is the entry point to the diagnostics view — it merges four
     // producers, so "what is red?" is only answerable there. Bound once.
     const _mdWrap = document.getElementById('module-status-container');
     if (_mdWrap) _mdWrap.classList.toggle('cursor-pointer', isAdmin());
-    if (_mdWrap && isAdmin() && !_mdWrap._diagBound) {
+    if (_mdWrap && !_mdWrap._diagBound) {
         _mdWrap._diagBound = true;
         _mdWrap.title = 'Open Module Diagnostics — every producer behind this dot';
-        _mdWrap.addEventListener('click', () => {
+        _mdWrap.addEventListener('click', event => {
+            if (!isAdmin()) return;
+            event.stopPropagation();
             try {
                 setView('settings');
                 setSubView('Diagnostics');
