@@ -10,6 +10,9 @@ from api import (
 from access import (
     _norm_tenant_id, tenant_is_shared as _tenant_is_shared, spoke_visible_to_session as _spoke_visible,
     with_tenant_keys as _with_tenant_keys, same_tenant as _same_tenant,
+    request_effective_tenant as _request_effective_tenant,
+    spoke_data_owner as _spoke_data_owner, tenant_in as _tenant_in,
+    tenant_left_shared as _tenant_left_shared, raw_tenant_id as _raw_tenant_id,
 )
 # Ids of spokes that connect directly to the hub (not relayed through another spoke).
 from spoke_alert_sync import direct_module_ids as _direct_module_ids
@@ -756,6 +759,188 @@ async def _aggregate_status(hub):
     }
 
 
+def _status_primary_id(hub, spoke_id):
+    """Return the canonical spoke key used by hub status maps."""
+    return str(hub._primary_key(spoke_id) or spoke_id)
+
+
+def _status_filter_id_map(hub, values, visible_ids):
+    """Keep only entries keyed by a spoke visible in this tenant projection."""
+    if not isinstance(values, dict):
+        return {}
+    return {key: value for key, value in values.items()
+            if _status_primary_id(hub, key) in visible_ids}
+
+
+def _status_spoke_visible(hub, row, tenant_id):
+    """Whether an approved spoke belongs in the selected tenant's status view."""
+    spoke_id = row.get("spoke_id")
+    module_type = row.get("module_type") or ""
+    effective_tenants = getattr(hub, "_spoke_effective_tenants", None)
+    if module_type in ("hypervisor", "simulation") and callable(effective_tenants):
+        # A hosted agent's explicit tenant pin outranks its shared parent spoke.
+        owners = effective_tenants(spoke_id) or set()
+        return any(_tenant_in(owner, tenant_id) or (
+            _tenant_is_shared(owner)
+            and not _tenant_left_shared(hub, tenant_id, module_type)
+        )
+                   for owner in owners)
+    owner = _spoke_data_owner(hub, spoke_id)
+    if owner:
+        return _tenant_in(owner, tenant_id)
+    bound_tenant = row.get("tenant_id") or ""
+    if _tenant_is_shared(bound_tenant):
+        return not _tenant_left_shared(hub, tenant_id, module_type)
+    return _tenant_in(bound_tenant, tenant_id)
+
+
+def _status_agent_parents(hub):
+    """Map trusted agent ids to their owning spoke ids."""
+    parents = {}
+    agent_key = getattr(hub, "_agent_primary_key", lambda agent_id: agent_id)
+    # Index live ids and their canonical/raw aliases.
+    for agent_id, info in (getattr(hub, "agent_info", {}) or {}).items():
+        parent_id = (info or {}).get("spoke_id")
+        if parent_id:
+            parents[str(agent_id)] = parent_id
+            parents[str(agent_key(agent_id) or agent_id)] = parent_id
+            raw_id = (info or {}).get("agent_id")
+            if raw_id:
+                parents[str(raw_id)] = parent_id
+                parents[str(agent_key(raw_id) or raw_id)] = parent_id
+    # Recover parentage from durable composite heartbeat keys when needed.
+    for key in (getattr(getattr(hub, "heartbeat", None), "last_seen", {}) or {}):
+        if isinstance(key, str) and ":" in key:
+            parent_id, agent_id = key.split(":", 1)
+            parents.setdefault(agent_id, parent_id)
+            parents.setdefault(str(agent_key(agent_id) or agent_id), parent_id)
+    return parents
+
+
+def _status_alert_visible(hub, alert, visible_ids, tenant_id, agent_parents):
+    """Fail closed unless an alert is attributable to this tenant's module."""
+    source = alert.get("source") or "spoke_out_of_contact"
+    alert_id = str(alert.get("spoke_id") or "")
+    if source == "spoke_out_of_contact":
+        return _status_primary_id(hub, alert_id) in visible_ids
+    if source == "fleet_availability" and alert_id.startswith("fleet:"):
+        alert_tenant = _raw_tenant_id(
+            alert.get("tenant_id") or alert_id[len("fleet:"):])
+        return bool(alert_tenant and _tenant_in(alert_tenant, tenant_id))
+    if source != "agent_out_of_contact" or not alert_id.startswith("agent:"):
+        return False
+
+    # An agent's own tenant pin takes precedence over its parent's binding.
+    agent_id = alert_id[len("agent:"):]
+    agent_key = getattr(hub, "_agent_primary_key", lambda value: value)
+    agent_info = (getattr(hub, "agent_info", {}) or {}).get(agent_id) or {}
+    agent_config = hub.state.system_state.get("agent_config", {}) or {}
+    config = (
+        agent_config.get(agent_key(agent_id)) or agent_config.get(agent_id)
+        or agent_config.get(agent_info.get("agent_id")) or {}
+    )
+    pinned_tenant = _raw_tenant_id(
+        (config.get("client_simulation") or {}).get("tenant_id"))
+    if pinned_tenant and not _tenant_is_shared(pinned_tenant):
+        return _tenant_in(pinned_tenant, tenant_id)
+    parent_id = agent_parents.get(agent_id)
+    return bool(parent_id and _status_primary_id(hub, parent_id) in visible_ids)
+
+
+def _status_metrics_for_tenant(hub, metrics, visible_ids):
+    """Copy metrics while removing per-spoke entries outside the tenant view."""
+    scoped = dict(metrics or {})
+    # Filter flat maps keyed by spoke identity.
+    for key in ("spoke_mps", "rate_limit_drops", "probe_counts", "probe_gaps"):
+        scoped[key] = _status_filter_id_map(hub, scoped.get(key), visible_ids)
+    # Filter the nested per-spoke backlog breakdown.
+    backlog = dict(scoped.get("backlog_stats") or {})
+    if "by_spoke" in backlog:
+        backlog["by_spoke"] = _status_filter_id_map(
+            hub, backlog.get("by_spoke"), visible_ids)
+    scoped["backlog_stats"] = backlog
+    # Keep only visible spokes in hub backpressure state.
+    backpressure = dict(scoped.get("backpressure") or {})
+    for key in ("spokes_throttled", "quarantined"):
+        if key in backpressure:
+            backpressure[key] = [
+                spoke_id for spoke_id in (backpressure.get(key) or [])
+                if _status_primary_id(hub, spoke_id) in visible_ids
+            ]
+    if "spoke_levels" in backpressure:
+        backpressure["spoke_levels"] = _status_filter_id_map(
+            hub, backpressure.get("spoke_levels"), visible_ids)
+    scoped["backpressure"] = backpressure
+    return scoped
+
+
+def _scope_status_to_tenant(hub, status, rows, tenant_id):
+    """Project the cached fleet snapshot into a minimal tenant-authorized view."""
+    if not isinstance(status, dict):
+        return status
+    # Only approved rows are modules the tenant can currently use.
+    visible_rows = [
+        row for row in (rows or [])
+        if row.get("approved") and _status_spoke_visible(hub, row, tenant_id)
+    ]
+    visible_ids = {
+        _status_primary_id(hub, row.get("spoke_id")) for row in visible_rows
+    }
+
+    # Project list/map fields, then filter alerts using trusted ownership data.
+    active_connections = [
+        sid for sid in (status.get("active_connections") or [])
+        if _status_primary_id(hub, sid) in visible_ids
+    ]
+    in_contact = [
+        sid for sid in (status.get("in_contact") or [])
+        if _status_primary_id(hub, sid) in visible_ids
+    ]
+    agent_parents = _status_agent_parents(hub)
+    alerts = [
+        dict(alert) for alert in (status.get("active_alerts") or [])
+        if isinstance(alert, dict)
+        and _status_alert_visible(hub, alert, visible_ids, tenant_id, agent_parents)
+    ]
+    metrics = _status_metrics_for_tenant(hub, status.get("metrics"), visible_ids)
+
+    # Return only the status contract needed by tenant-facing UI; future fields
+    # stay private until they receive an explicit tenant-safe projection.
+    scoped = {
+        "ready": status.get("ready", True),
+        "active_connections": active_connections,
+        "in_contact": in_contact,
+        "spoke_module_types": _status_filter_id_map(
+            hub, status.get("spoke_module_types"), visible_ids),
+        "heartbeats": _status_filter_id_map(
+            hub, status.get("heartbeats"), visible_ids),
+        "active_alert_count": len(alerts),
+        "active_alerts": alerts,
+        "metrics": metrics,
+        "spoke_health": {},
+    }
+    contact_ids = {
+        _status_primary_id(hub, sid)
+        for sid in (status.get("in_contact") or status.get("active_connections") or [])
+    }
+    telemetry = getattr(hub, "spoke_telemetry", {}) or {}
+    # Build the small realtime map the footer needs without returning diagnostics.
+    for row in visible_rows:
+        spoke_id = row.get("spoke_id")
+        primary_id = _status_primary_id(hub, spoke_id)
+        details = telemetry.get(primary_id, {}) or {}
+        name = (row.get("display_name") or row.get("hostname")
+                or row.get("module_type") or "Module")
+        if name == spoke_id:
+            name = row.get("hostname") or row.get("module_type") or "Module"
+        scoped["spoke_health"][primary_id] = {
+            "online": primary_id in contact_ids,
+            "error": bool(details.get("error")),
+            "name": name,
+        }
+    return scoped
+
+
 async def _maybe_refresh_status(hub, force=False):
     """Under ``_status_lock``: serve the cached body if fresh (unless ``force``);
     otherwise recompute and store. Serializes concurrent first-loaders into a
@@ -916,9 +1101,18 @@ def register(app, hub, ctx):
         if cached is not None and age is not None and age < _STATUS_STALE_S:
             if age >= _STATUS_FRESH_S and not _STATUS_CACHE["refreshing"]:
                 asyncio.create_task(_maybe_refresh_status(hub))
-            return cached
-        # No servable cache → forced refresh (the lock serializes first-loaders).
-        return await _maybe_refresh_status(hub, force=True)
+            status_data = cached
+        else:
+            # No servable cache → forced refresh (the lock serializes first-loaders).
+            status_data = await _maybe_refresh_status(hub, force=True)
+        tenant_id = _request_effective_tenant(sess, request)
+        if _is_admin(sess) and not tenant_id:
+            return status_data
+        # Keep the process-wide cache private; derive a fresh projection per
+        # request so alternating tenants can never receive each other's view.
+        spokes_data = await _maybe_refresh_spokes(hub)
+        return _scope_status_to_tenant(
+            hub, status_data, (spokes_data or {}).get("spokes", []), tenant_id or "")
 
 
     @app.get("/vm/{vm_id}/firewall")
