@@ -798,6 +798,7 @@ def _status_agent_parents(hub):
     """Map trusted agent ids to their owning spoke ids."""
     parents = {}
     agent_key = getattr(hub, "_agent_primary_key", lambda agent_id: agent_id)
+    # Index live ids and their canonical/raw aliases.
     for agent_id, info in (getattr(hub, "agent_info", {}) or {}).items():
         parent_id = (info or {}).get("spoke_id")
         if parent_id:
@@ -807,6 +808,7 @@ def _status_agent_parents(hub):
             if raw_id:
                 parents[str(raw_id)] = parent_id
                 parents[str(agent_key(raw_id) or raw_id)] = parent_id
+    # Recover parentage from durable composite heartbeat keys when needed.
     for key in (getattr(getattr(hub, "heartbeat", None), "last_seen", {}) or {}):
         if isinstance(key, str) and ":" in key:
             parent_id, agent_id = key.split(":", 1)
@@ -848,13 +850,16 @@ def _status_alert_visible(hub, alert, visible_ids, tenant_id, agent_parents):
 def _status_metrics_for_tenant(hub, metrics, visible_ids):
     """Copy metrics while removing per-spoke entries outside the tenant view."""
     scoped = dict(metrics or {})
+    # Filter flat maps keyed by spoke identity.
     for key in ("spoke_mps", "rate_limit_drops", "probe_counts", "probe_gaps"):
         scoped[key] = _status_filter_id_map(hub, scoped.get(key), visible_ids)
+    # Filter the nested per-spoke backlog breakdown.
     backlog = dict(scoped.get("backlog_stats") or {})
     if "by_spoke" in backlog:
         backlog["by_spoke"] = _status_filter_id_map(
             hub, backlog.get("by_spoke"), visible_ids)
     scoped["backlog_stats"] = backlog
+    # Keep only visible spokes in hub backpressure state.
     backpressure = dict(scoped.get("backpressure") or {})
     for key in ("spokes_throttled", "quarantined"):
         if key in backpressure:

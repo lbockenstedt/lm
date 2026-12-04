@@ -4216,10 +4216,10 @@ async function saveRateLimit() {
 // that renderSpokeIndicators() reads to color the header status dots.
 function _applyHubHealth(diagData, scopedHealth) {
     window.hubOnline = true;
+    window.spokeHealth = {};
     if (scopedHealth !== undefined && scopedHealth !== null) {
-        window.spokeHealth = scopedHealth;
+        Object.assign(window.spokeHealth, scopedHealth);
     } else {
-        window.spokeHealth = {};
         (diagData.spokes || []).forEach(s => {
             window.spokeHealth[s.spoke_id] = {
                 // Grace-based: in contact now or recently (falls back to the live WS
