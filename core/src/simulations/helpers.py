@@ -203,6 +203,7 @@ _HUB_CONFIG_LIST_KEYS = (
     "t1_pci_vidpids",        # list of "vid:pid"
     "t3_pci_vidpids",        # list of "vid:pid"
     "t1_exclude_hosts",      # list of str (hostname/prefix — per-host T1 opt-out / hub mode)
+    "t3_exclude_hosts",      # list of str (hostname/prefix — per-host T3 opt-out / hub mode)
     "ignored_hostnames",     # list of str
 )
 # Hub-config field that is a list of {vidpid,type,label} objects.
@@ -284,7 +285,7 @@ def _hub_config_list_value(key: str, raw: Any, stored_raw: Any = None) -> list:
     # All other keys are simple string lists.
     items = _coerce_to_list(raw)
     # Hostname lists keep tokens verbatim.
-    if key in ("ignored_hostnames", "t1_exclude_hosts"):
+    if key in ("ignored_hostnames", "t1_exclude_hosts", "t3_exclude_hosts"):
         # Plain hostname/prefix string lists — NOT vid:pid. Keep non-empty tokens
         # verbatim (order/case preserved). Must NOT fall through to the vidpid
         # branch below, which would drop every hostname (fails _USB_VIDPID_RE).
