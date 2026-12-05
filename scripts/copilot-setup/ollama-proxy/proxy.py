@@ -13,8 +13,18 @@ Spreading load: models listed in POOLS can also run on other Ollama hosts
 one host, keyed on its first two messages, so Ollama's prompt cache keeps
 working across turns. A new conversation goes to the host with the fewest
 conversations active in the last 10 minutes (ties go to the first host
-listed, the fastest). If a remote host can't be reached, the request falls
-back to the local Ollama.
+listed, the fastest). If the chosen host refuses the connection before any
+request bytes are sent, the chat moves to another configured host that still
+advertises the model, and its pin moves with it. A failure after the request
+was sent is ambiguous, so the chat gets an explicit 502 and is not retried.
+
+Model discovery: for Ollama chat requests, the proxy queries GET /api/tags on
+each configured candidate host and selects only hosts advertising the exact
+requested model. Ollama's untagged name matches its :latest tag, but we never
+silently pick a different model, quantization or context. When a model has no
+pool we use only UPSTREAM; we do not silently add an unconfigured remote host.
+If the pinned host still advertises the model we keep the pin; if not we
+reselect from available hosts and update the pin.
 
 llama.cpp: requests under /llamacpp/ (the "llamacpp" provider in
 providers.json) go to the llama-server router on 127.0.0.1:18080 that
@@ -60,6 +70,67 @@ ACTIVE_S = 600
 _pins = {}  # conversation key -> (host, last seen)
 _lock = threading.Lock()
 
+# Inventory is never cached: /api/tags is queried fresh for each pooled chat (see
+# _fetch_tags), so a model removed from a host is seen on the very next request.
+TAGS_TIMEOUT = 2.0  # seconds; a host that doesn't answer in time is not eligible
+CONNECT_TIMEOUT = 2.0  # seconds to open a pooled chat's connection; the chat itself gets 1800
+
+
+def _normalize_model_name(name):
+    """Ollama's untagged name matches its :latest tag. Normalise for comparison."""
+    if ":" not in name:
+        return name + ":latest"
+    return name
+
+
+def _fetch_tags(host, port):
+    """Query GET /api/tags on an Ollama host now and return the model names it advertises.
+
+    Returns an empty set on any error or timeout, so that host is not eligible.
+    Holds no lock; the bounded TAGS_TIMEOUT keeps a hung host from stalling a chat.
+    """
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=TAGS_TIMEOUT)
+        try:
+            conn.request("GET", "/api/tags")
+            resp = conn.getresponse()
+            if resp.status != 200:
+                print(f"model discovery {host}:{port}: HTTP {resp.status}", file=sys.stderr, flush=True)
+                return set()
+            return {m.get("name", "") for m in json.loads(resp.read()).get("models", [])}
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as exc:
+        print(f"model discovery {host}:{port} failed: {exc}", file=sys.stderr, flush=True)
+        return set()
+
+
+def _advertises(tags, model):
+    """True if *tags* (names one host advertises) include *model* exactly.
+
+    Only the untagged name and its :latest tag are treated as the same model.
+    Any other tag or quantization is a different model and never matches.
+    """
+    want = _normalize_model_name(model)
+    return any(t and _normalize_model_name(t) == want for t in tags)
+
+
+def _pool_hosts(model):
+    """Configured pool hosts for *model*: a list (possibly empty), or None when no pool is configured.
+
+    A configured pool with no hosts is not an absent pool: it routes nowhere and
+    answers 503, while an absent pool routes to the local Ollama as before.
+    The pools.json key matches exactly or by :latest equivalence, in either direction.
+    """
+    if model in POOLS:
+        return POOLS[model]
+    want = _normalize_model_name(model)
+    for key, hosts in POOLS.items():
+        if _normalize_model_name(key) == want:
+            return hosts
+    return None
+
+
 # Statistics: one JSON line per chat call, in a monthly file, so failure rates and
 # their causes can be analysed later (see the model-ledger skill, lm/.claude/skills/model-ledger/localstat.py).
 STATS_DIR = os.path.expanduser(os.environ.get("LOCAL_STATS_DIR", "~/.copilot/local-stats"))
@@ -75,25 +146,45 @@ def conv_key(req):
     return hashlib.sha1(json.dumps(msgs[:2], sort_keys=True).encode()).hexdigest()
 
 
-def pick_upstream(req):
-    """Return the host for this request: the conversation's pinned host, or the least busy one."""
-    hosts = POOLS.get(str(req.get("model", "")))
-    if not hosts:
+def pick_upstream(req, exclude=()):
+    """Return the host for this chat request: the pinned host, or the least busy eligible one.
+
+    Non-pooled models go to UPSTREAM. For a pooled model, each configured host is
+    asked for its current inventory first (outside _lock, bounded timeout), and only
+    hosts advertising the exact model (:latest equivalence only) are eligible. A pin
+    is kept while its host stays eligible. Hosts in *exclude* (ones that just refused
+    a connection) are skipped. Returns None when no host is eligible, so the caller
+    can answer 503 instead of forwarding.
+    """
+    model = str(req.get("model", ""))
+    hosts = _pool_hosts(model)
+    if hosts is None:
         return UPSTREAM
+    # Discovery does network I/O, so it runs before taking _lock.
+    eligible = [h for h in hosts if h not in exclude and _advertises(_fetch_tags(*h), model)]
     key = conv_key(req)
     now = time.time()
     with _lock:
         # Forget conversations idle for longer than ACTIVE_S.
         for k in [k for k, (_, seen) in _pins.items() if now - seen > ACTIVE_S]:
             del _pins[k]
-        host = _pins.get(key, (None, 0))[0]
-        if host is None:
-            busy = {h: 0 for h in hosts}
-            for h, _ in _pins.values():
-                if h in busy:
+        pinned = _pins.get(key, (None, 0))[0]
+        if not eligible:
+            # Drop the pin so the next request reselects once a host advertises the model again.
+            _pins.pop(key, None)
+            print(f"conversation {key[:8]}: no pool host advertises {model}", file=sys.stderr, flush=True)
+            return None
+        if pinned in eligible:
+            host = pinned
+        else:
+            # Least busy among eligible hosts; min() keeps POOLS order for ties.
+            busy = {h: 0 for h in eligible}
+            for other, (h, _) in _pins.items():
+                if other != key and h in busy:
                     busy[h] += 1
-            host = min(hosts, key=lambda h: busy[h])
-            print(f"new conversation {key[:8]} -> {host[0]} (busy {busy})", file=sys.stderr, flush=True)
+            host = min(eligible, key=lambda h: busy[h])
+            why = f"repinned from {pinned[0]}" if pinned else "new"
+            print(f"conversation {key[:8]} -> {host[0]} ({why}, busy {busy})", file=sys.stderr, flush=True)
         _pins[key] = (host, now)
     return host
 
@@ -248,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
         llamacpp = path.startswith("/llamacpp/")
         if llamacpp:
             upstream, path = LLAMACPP, path[len("/llamacpp"):]
-        meta, t0 = None, time.time()
+        meta, t0, pooled, req = None, time.time(), False, None
         if self.path.endswith("/chat/completions") and body:
             req = json.loads(body)
             try:
@@ -267,7 +358,17 @@ class Handler(BaseHTTPRequestHandler):
                 req["chat_template_kwargs"] = {"enable_thinking": False, "thinking": False}
             body = json.dumps(req).encode()
             if not llamacpp:
+                # One routing decision per chat: pick_upstream owns discovery, pins and busy counts.
+                model = str(req.get("model", ""))
+                pooled = _pool_hosts(model) is not None
                 upstream = pick_upstream(req)
+                if upstream is None:
+                    # Pooled model with no eligible host: say so explicitly, never forward.
+                    message = f"model '{model}' not available on any pool host"
+                    self._send_error(503, "model_unavailable", message)
+                    if meta is not None:
+                        log_call(meta, 503, None, t0, None, message)
+                    return
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection")}
         headers["Content-Length"] = str(len(body))
         if meta:
@@ -275,9 +376,23 @@ class Handler(BaseHTTPRequestHandler):
         raw, ttft, status, error = bytearray(), None, None, None
         try:
             try:
-                up = http.client.HTTPConnection(*upstream, timeout=1800)
+                if pooled:
+                    # Connect before sending anything: a refusal here is safe to move to another host.
+                    up, upstream, reason = self._connect_pooled(req, upstream)
+                    if up is None:
+                        self._send_error(503, "model_unavailable", reason)
+                        status, error = 503, reason
+                        return
+                    if meta:
+                        meta["host"] = upstream[0]
+                else:
+                    up = http.client.HTTPConnection(*upstream, timeout=1800)
                 up.request(self.command, path, body=body if body else None, headers=headers)
             except OSError as e:
+                if pooled:
+                    # Bytes may already be sent: the outcome is ambiguous, so never retried.
+                    status, error = self._upstream_failed(upstream, e)
+                    return
                 # Remote host down: serve this request locally instead. Ollama
                 # doesn't have the llama.cpp models, so those fail here.
                 if llamacpp:
@@ -287,7 +402,20 @@ class Handler(BaseHTTPRequestHandler):
                     meta.update(host=UPSTREAM[0], fallback_from=upstream[0])
                 up = http.client.HTTPConnection(*UPSTREAM, timeout=1800)
                 up.request(self.command, self.path, body=body if body else None, headers=headers)
-            resp = up.getresponse()
+            except http.client.HTTPException as e:
+                # A malformed reply to a request that was sent: ambiguous, so never retried.
+                if not pooled:
+                    raise
+                status, error = self._upstream_failed(upstream, e)
+                return
+            try:
+                resp = up.getresponse()
+            except (OSError, http.client.HTTPException) as e:
+                # Sent, then a dropped or malformed status line: ambiguous, so never retried.
+                if not pooled:
+                    raise
+                status, error = self._upstream_failed(upstream, e)
+                return
             status = resp.status
             self.send_response(resp.status)
             for k, v in resp.getheaders():
@@ -313,6 +441,46 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if meta is not None:
                 log_call(meta, status, raw, t0, ttft, error)
+
+    def _connect_pooled(self, req, host):
+        """Open a pooled chat's connection before any request bytes are sent.
+
+        A refused or timed-out connect is safe to retry because nothing was sent yet,
+        so the chat moves to another configured host that still advertises the model.
+        pick_upstream makes that choice (least busy, and the pin moves to it). Discovery
+        and the retry never run under _lock. Returns (connection, host, None), or
+        (None, None, reason) once no candidate remains.
+        """
+        tried = []
+        while True:
+            conn = http.client.HTTPConnection(*host, timeout=CONNECT_TIMEOUT)
+            try:
+                conn.connect()
+                conn.sock.settimeout(1800)  # the connect is bounded; the chat itself is not
+                return conn, host, None
+            except OSError as e:
+                conn.close()
+                tried.append(host)
+                print(f"connect to {host[0]}:{host[1]} refused ({e}); trying another pool host",
+                      file=sys.stderr, flush=True)
+                host = pick_upstream(req, exclude=tried)
+                if host is None:
+                    return None, None, f"model '{req.get('model')}' not reachable on any pool host"
+
+    def _send_error(self, code, kind, message):
+        """Send a JSON error with an exact Content-Length, so an HTTP/1.1 client can frame it."""
+        payload = json.dumps({"error": {"message": message, "type": kind, "code": code}}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _upstream_failed(self, upstream, exc):
+        """Answer a pooled chat whose chosen host failed with a framed 502; returns (status, error)."""
+        error = f"upstream {upstream[0]} failed: {exc}"[:300]
+        self._send_error(502, "upstream_unavailable", error)
+        return 502, error
 
     do_GET = do_POST = do_DELETE = _forward
 
