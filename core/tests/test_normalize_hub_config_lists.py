@@ -10,6 +10,8 @@ passthrough; dedup + lowercase for vidpid fields; invalid vidpids dropped;
 """
 import json
 
+import pytest
+
 from simulations.routes import normalize_hub_config_lists
 
 
@@ -109,3 +111,23 @@ def test_full_round_trip_matches_downstream_parse():
                                       "usb_ignored_vidpids": "dead:beef"})
     assert isinstance(json.loads(json.dumps(out["usb_vidpids"])), list)
     assert isinstance(json.loads(json.dumps(out["usb_ignored_vidpids"])), list)
+
+# ── host-exclusion lists (t1/t3_exclude_hosts) ───────────────────────────────
+# The Setup/Proxmox picker sends a real array (possibly []), so t1 and t3 must
+# both keep saved hostnames verbatim: delimited text, JSON text, arrays and empty
+# values all normalize the same way for either key.
+
+@pytest.mark.parametrize("key", ["t1_exclude_hosts", "t3_exclude_hosts"])
+@pytest.mark.parametrize("raw, expected", [
+    ("sim-svr-05, sim-svr-06", ["sim-svr-05", "sim-svr-06"]),          # comma
+    ("sim-svr-05 sim-svr-06\n", ["sim-svr-05", "sim-svr-06"]),         # whitespace/newline
+    ('["sim-svr-05", "sim-svr-06"]', ["sim-svr-05", "sim-svr-06"]),    # JSON text
+    (["sim-svr-05", "sim-svr-06"], ["sim-svr-05", "sim-svr-06"]),      # actual list
+    ([], []),                                                          # empty array
+    ("", []),                                                          # empty string
+    ("[]", []),                                                        # empty JSON text
+    ("Pxmx-CS-Svr-06, sim-", ["Pxmx-CS-Svr-06", "sim-"]),              # case + legacy prefix kept
+])
+def test_exclude_hosts_normalized_to_list(key, raw, expected):
+    """Keep hostnames, legacy prefixes and explicit clears in both exclusion lists."""
+    assert normalize_hub_config_lists({key: raw})[key] == expected
