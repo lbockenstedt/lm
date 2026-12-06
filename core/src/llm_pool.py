@@ -1362,13 +1362,16 @@ class LlmPool:
             if payload.get("code") in (
                     "busy", "runtime_unavailable", "model_unavailable", "runtime_version_mismatch"):
                 continue
+            metrics = payload.get("metrics")
+            safe_metrics = {name: metrics[name] for name in (
+                "load_duration", "prompt_eval_duration", "eval_duration", "eval_count",
+                "prompt_eval_count", "num_predict", "response_chars",
+            ) if isinstance(metrics, dict) and type(metrics.get(name)) is int
+                and 0 <= metrics[name] < 2**53}
+            if isinstance(metrics, dict) and metrics.get("done_reason") in ("stop", "length"):
+                safe_metrics["done_reason"] = metrics["done_reason"]
             if (payload.get("status") == "SUCCESS" and isinstance(payload.get("text"), str)
                     and 0 < len(payload["text"].encode("utf-8", errors="replace")) <= 262144):
-                metrics = payload.get("metrics")
-                safe_metrics = {name: metrics[name] for name in (
-                    "load_duration", "prompt_eval_duration", "eval_duration", "eval_count",
-                ) if isinstance(metrics, dict) and type(metrics.get(name)) is int
-                    and 0 <= metrics[name] < 2**53}
                 elapsed = round(time.monotonic() - started, 3)
                 # Near-deadline CPU jobs are advisory only: latency is not corruption.
                 notes = [diagnostic("slow_cpu_inference")] if elapsed >= 600 else []
@@ -1377,7 +1380,7 @@ class LlmPool:
             code = payload.get("code")
             if not isinstance(code, str) or code not in REMEDIATION:
                 code = "inference_failed"
-            return {"status": "ERROR", **diagnostic(code)}
+            return {"status": "ERROR", **diagnostic(code), "metrics": safe_metrics}
         return None
 
     def _eligible(self, key, tenant, model, digest, minimums=(0, 0), sampling=(), busy_ok=False):
