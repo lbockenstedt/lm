@@ -201,6 +201,11 @@ ladder. It is fleet-owned (edit only in lm) and synced to every repo.
   (`gpt-5.6-sol` for Anthropic-written code, else `claude-opus-5.5`). Only
   the frontier verdict gates the push: Approve at 0.90 or more. A cheap
   model's confidence never passes a panel.
+  Local/free preparatory review and remediation have no fixed round ceiling
+  while verified fixes, relevant regression tests or review results improve;
+  stop when stuck or looping. Cloud-assisted rounds retain the two-stall/five-
+  round limits and daily spend gate; local-only rounds never reset those
+  counters. Both final frontier approvals remain required.
 
 Who reads it:
 
