@@ -23,7 +23,8 @@ class _Store:
 
     async def get_hub_config(self, tenant_id):
         return {"hub_config_enabled": True,
-                "hub_config": {"image1_template_id": "9000", "usb_vidpids": "[]"}}
+                "hub_config": {"image1_template_id": "9000", "usb_vidpids": "[]",
+                               "t1_exclude_hosts": [], "t3_exclude_hosts": ["SIM-HOST-07"]}}
 
     async def get_sim_conf_content(self, tenant_id):
         return self.sim_conf
@@ -123,6 +124,8 @@ def test_full_push_reaches_only_requested_spoke_with_all_keys_and_hash():
     assert payload["sim_conf_override"].startswith("[simulation]")
     assert payload["config_source"] == "hub"
     assert payload["image1_template_id"] == "9000"
+    assert payload["t1_exclude_hosts"] == []
+    assert payload["t3_exclude_hosts"] == ["SIM-HOST-07"]
     assert payload["agent_relay_timeout_long_s"] == 600
     assert "effective_sim_quotas" in payload
     # Effective (global + tenant) USB list replaced the placeholder.

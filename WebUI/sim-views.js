@@ -177,7 +177,7 @@ async function csFetch(path, opts = {}) {
     // data instead of blanking with a "backing off" error. Reads only — a
     // mutation still surfaces the 503 so the operator knows it didn't apply.
     const _method = (opts.method || 'GET').toUpperCase();
-    if (res.status === 503 && _method === 'GET' && _csLastGood[url] !== undefined) {
+    if (res.status === 503 && _method === 'GET' && opts.cache !== 'no-store' && _csLastGood[url] !== undefined) {
         window.__csServingStale = true;
         return _csLastGood[url];
     }
@@ -256,6 +256,7 @@ const SIM_ROUTES = {
 
     // ── Hub-config (Setup → Hub Config card) ──
     csHubConfigCard:             { m: 'GET',    p: '/tenant/{tenant}/hub-config',                api: 'get_hub_config' },
+    csInitHostPickers:           { m: 'GET',    p: '/aggregate/proxmox',                         api: 'get_proxmox' },
     csSaveHubConfig:             { m: 'PUT',    p: '/tenant/{tenant}/hub-config',                api: 'set_hub_config' },
     csResetHubConfig:            { m: 'POST',   p: '/tenant/{tenant}/hub-config/reset',          api: 'reset_hub_config' },
 
@@ -4532,6 +4533,7 @@ async function csRenderConfigSimulation() {
         `<div class="rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs px-4 py-2">GitHub is the source of truth and no API key is configured — the config below is read-only. Add a GitHub API key (Setup → GitHub) or switch Source of Truth to Hub.</div>`;
     const roWrap = cfgWritable ? '' : 'pointer-events-none opacity-60 select-none';
     csSet(`<div class="space-y-4">${sotCard}${roBanner}<div class="${roWrap} space-y-4">${simCard}${uoCard}</div>${hubCard}</div>`);
+    csInitHostPickers();
 }
 
 // ── Config → Engine sub-tab (sim quotas + pool/SSID) ─────────────────
@@ -7077,7 +7079,8 @@ function csFmtFetched(iso) {
  * the structured VM Auto-Provisioning card (CS_AUTOPROV_FIELDS). Because
  * store.set_hub_config REPLACES (not merges), csSaveHubConfig does GET-merge-PUT
  * so saving this card does not wipe the Auto-Provisioning card's keys (and vice
- * versa). Empty fields are omitted from the collected patch (as in webui-hub). */
+ * versa). Each save sends only the field that changed; a blank value is not saved (see
+ * _csHcSnapshot). */
 const CS_HUB_CONFIG_FIELDS = [
     { key: 'repo_branch',                 label: 'Repo Branch',                type: 'branch', repo: 'pxmx' },
     { key: 'reclone_schedule_enabled',    label: 'Reclone Schedule',           type: 'onoff' },
@@ -7119,14 +7122,15 @@ const CS_HUB_CONFIG_FIELDS = [
     { key: 'usb_ignored_vidpids',         label: 'USB Ignored VID:PIDs', type: 'list', ph: '1a2b:3c4d, 5678:9abc  (comma or space separated)', full: true },
     { key: 't1_pci_vidpids',              label: 'T1 PCI VID:PIDs (VM whose PCI passthrough matches → T1)', type: 'list', ph: '1912:0015, 168c:0034  (comma or space separated)', full: true },
     { key: 't3_pci_vidpids',              label: 'T3 PCI VID:PIDs (VM whose PCI passthrough matches → T3)', type: 'list', ph: '168c:0034  (comma or space separated)', full: true },
-    { key: 't1_exclude_hosts',            label: 'T1 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T1 card; its dongles run as USB/T2 clients)', type: 'list', ph: 'sim-svr-05, sim-svr-06  (hostname or prefix)', full: true },
-    { key: 't3_exclude_hosts',            label: 'T3 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T3 card; its dongles run as USB/T2 clients)', type: 'list', ph: 'sim-svr-05, sim-svr-06  (hostname or prefix)', full: true },
+    { key: 't1_exclude_hosts',            label: 'T1 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T1 card; its dongles run as USB/T2 clients)', type: 'hostpick', what: 'T1', full: true },
+    { key: 't3_exclude_hosts',            label: 'T3 Exclude Hosts (hub mode — these hosts do NOT PCI-pass their T3 card; its dongles run as USB/T2 clients)', type: 'hostpick', what: 'T3', full: true },
     { key: 'ignored_hostnames',           label: 'Ignored Hostnames', type: 'list', ph: 'sim-rpi-0000, sim-rpi-0001  (comma or space separated)', full: true },
 ];
 
+// The change handler receives the select itself, so the save knows which field changed.
 function _csHcOnOff(id, val, onChangeFn) {
     const on = String(val || 'off').toLowerCase() === 'on' || val === true;
-    const onchange = onChangeFn ? ` onchange="${onChangeFn}()"` : '';
+    const onchange = onChangeFn ? ` onchange="${onChangeFn}(this)"` : '';
     return `<select id="${id}"${onchange} class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">
       <option value="off" ${!on ? 'selected' : ''}>Off</option>
       <option value="on"  ${on ? 'selected' : ''}>On</option>
@@ -7170,10 +7174,10 @@ function _csBranchSelect(id, currentVal, branches, onChangeFn) {
     // fn; cards with an explicit Save button (GitHub) omit it so the picker
     // just holds its value until the user clicks Save.
     if (!branches) {
-        const onblur = onChangeFn ? ` onblur="${onChangeFn}()"` : '';
-        return `<input id="${id}" type="text" value="${csEscape(cur)}" placeholder="main"${onblur} class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+        const attr = onChangeFn ? ` onchange="${onChangeFn}(this)"` : '';
+        return `<input id="${id}" type="text" value="${csEscape(cur)}" placeholder="main"${attr} class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
     }
-    const onchange = onChangeFn ? ` onchange="${onChangeFn}()"` : '';
+    const onchange = onChangeFn ? ` onchange="${onChangeFn}(this)"` : '';
     const list = branches.includes(cur) || !cur ? branches.slice() : [cur, ...branches];
     const opts = list.map(b =>
         `<option value="${csEscape(b)}" ${b === cur ? 'selected' : ''}>${csEscape(b)}</option>`).join('');
@@ -7204,6 +7208,192 @@ function _csListDisplay(valRaw, isObj) {
     return arr.map(it => String(it)).join(', ');
 }
 
+/* ── Host picker for the exclusion lists (t1/t3_exclude_hosts) ────────────────
+ * A saved exclusion can only be ADDED by picking a host from this tenant's
+ * Proxmox inventory (/aggregate/proxmox), so a typo cannot create an exclusion
+ * that matches nothing. Saved entries missing from the inventory (offline host,
+ * legacy prefix) are kept and annotated, never dropped. The selection lives on
+ * the placeholder's data-selected attribute (JSON array), so csSaveHubConfig
+ * reads it without a window global. */
+const CS_HOST_PICK_MAX = 50;
+
+// Trimmed string, or '' for anything that is not a string (only non-empty strings count).
+function _csStr(v) { return typeof v === 'string' ? v.trim() : ''; }
+
+// Parse a saved exclusion value: a JSON array string, a real array, or comma/space
+// delimited text. Keeps saved spelling, case and legacy prefixes; drops only blanks
+// and exact duplicates.
+function _csParseHostList(valRaw) {
+    let arr = valRaw;
+    if (typeof valRaw === 'string') {
+        const s = valRaw.trim();
+        if (!s) return [];
+        if (s.startsWith('[')) {
+            try { arr = JSON.parse(s); } catch (e) { arr = s.split(/[\s,]+/); }
+        } else {
+            arr = s.split(/[\s,]+/);
+        }
+    }
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    arr.forEach(x => {
+        const v = typeof x === 'number' ? String(x) : _csStr(x);
+        if (v && !out.includes(v)) out.push(v);
+    });
+    return out;
+}
+
+// Hostnames offered by the picker: the node hostname, else the top-level hostname.
+// Nothing else (no spoke IDs, no CS spoke names). Deduped case-insensitively, naturally sorted.
+function _csHostCandidates(hosts) {
+    const byKey = new Map();
+    (Array.isArray(hosts) ? hosts : []).forEach(h => {
+        const name = _csStr(h && h.proxmox && h.proxmox.node && h.proxmox.node.hostname) || _csStr(h && h.hostname);
+        if (name && !byKey.has(name.toLowerCase())) byKey.set(name.toLowerCase(), name);
+    });
+    return [...byKey.values()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+// Placeholder div in the hub-config grid (not a <label>: buttons are not valid inside one).
+// csInitHostPickers fills it in after the card is mounted.
+function _csHostPickPlaceholder(col, valRaw) {
+    const saved = _csParseHostList(valRaw);
+    return `<div class="md:col-span-3">
+      <div class="text-xs text-slate-500 mb-1">${csEscape(col.label)}</div>
+      <div id="cs-hc-${csEscape(col.key)}" data-cs-hostpick="${csEscape(col.key)}" data-cs-hostpick-what="${csEscape(col.what || col.key)}" data-selected="${csEscape(JSON.stringify(saved))}" class="space-y-2">
+        <p class="text-xs text-slate-400">Loading host inventory…</p>
+      </div></div>`;
+}
+
+// Read the picker-owned serialized selection using the same legacy-compatible parser.
+function _csHostPickSelected(el) {
+    return _csParseHostList(el.dataset.selected || '[]');
+}
+
+// Fill every host picker on the page from ONE inventory read. The tenant is captured
+// before the await; if the tenant switched or the picker was re-rendered meanwhile,
+// the result is dropped (stale-render guard).
+async function csInitHostPickers() {
+    const roots = [...document.querySelectorAll('[data-cs-hostpick]')];
+    if (!roots.length) return;
+    const tenant = csTenant();
+    let hosts = [], loadErr = null;
+    try {
+        // Standalone can return hosts: [] on relay failure (cs#308); either way,
+        // saved exclusions remain intact. Fixing that older API behavior is separate.
+        const r = await csFetch('/aggregate/proxmox?tenant_id=' + tenant);
+        hosts = _csHostCandidates(r && r.hosts);
+    } catch (e) {
+        console.error('csInitHostPickers: host inventory load failed', e);
+        loadErr = e;
+    }
+    if (csTenant() !== tenant) return;
+    roots.forEach(root => { if (root.isConnected) _csRenderHostPicker(root, hosts, loadErr); });
+}
+
+// Render one picker: saved chips with remove buttons, plus a native <select> of matching
+// inventory hosts (max CS_HOST_PICK_MAX). Choosing a host adds it at once, then clears the
+// search. Built with DOM APIs; listeners are bound after the elements exist.
+function _csRenderHostPicker(root, inv, loadErr) {
+    const key = root.dataset.csHostpick;
+    const what = root.dataset.csHostpickWhat || key;
+    let sel = _csHostPickSelected(root);
+    root.replaceChildren();
+
+    const chips = document.createElement('div');
+    chips.className = 'flex flex-wrap gap-1';
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.id = 'cs-hc-' + key + '-search';
+    search.className = 'w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm';
+    search.placeholder = 'Search hostnames…';
+    search.setAttribute('aria-label', 'Search hosts to exclude from ' + what);
+    search.title = 'Type part of a hostname to narrow the ' + what + ' host list';
+    const pick = document.createElement('select');
+    pick.id = 'cs-hc-' + key + '-select';
+    pick.className = 'w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm';
+    pick.setAttribute('aria-label', 'Add a host to ' + what + ' exclusions');
+    pick.title = 'Choose a host to exclude from ' + what + '; it is added immediately';
+    const status = document.createElement('p');
+    status.className = 'text-xs text-slate-500';
+    status.setAttribute('aria-live', 'polite');
+    root.append(chips, search, pick, status);
+
+    if (loadErr) {
+        const err = document.createElement('p');
+        err.className = 'text-xs text-red-600';
+        err.setAttribute('role', 'alert');
+        err.textContent = 'Could not load host inventory: ' + (loadErr.message || loadErr) + '. Saved exclusions can still be removed.';
+        root.append(err);
+        search.disabled = true;
+        pick.disabled = true;
+    }
+
+    // Redraw chips, the dropdown options and the result count from the current selection.
+    const draw = () => {
+        chips.replaceChildren();
+        sel.forEach(name => {
+            const chip = document.createElement('span');
+            chip.className = 'inline-flex items-center gap-1 rounded-full bg-slate-100 text-slate-700 px-2 py-0.5 text-xs';
+            const txt = document.createElement('span');
+            txt.textContent = name;
+            chip.append(txt);
+            if (!loadErr && !inv.some(h => h.toLowerCase() === name.toLowerCase())) {
+                const note = document.createElement('span');
+                note.className = 'text-amber-700';
+                note.textContent = ' (not in inventory)';
+                chip.append(note);
+            }
+            const rm = document.createElement('button');
+            rm.type = 'button';
+            rm.textContent = '×';
+            rm.title = 'Remove ' + name + ' from ' + what + ' exclusions';
+            rm.setAttribute('aria-label', rm.title);
+            rm.addEventListener('click', () => commit(sel.filter(s => s !== name)));
+            chip.append(rm);
+            chips.append(chip);
+        });
+
+        const q = search.value.trim().toLowerCase();
+        const taken = new Set(sel.map(s => s.toLowerCase()));
+        const avail = loadErr ? [] : inv.filter(h => !taken.has(h.toLowerCase()) && (!q || h.toLowerCase().includes(q)));
+        pick.replaceChildren();
+        const ph = document.createElement('option');
+        ph.value = '';
+        ph.textContent = loadErr ? 'Inventory unavailable' : 'Add a host…';
+        pick.append(ph);
+        avail.slice(0, CS_HOST_PICK_MAX).forEach(h => {
+            const o = document.createElement('option');
+            o.value = h;
+            o.textContent = h;
+            pick.append(o);
+        });
+
+        if (loadErr) status.textContent = '';
+        else if (!inv.length) status.textContent = 'No Proxmox hosts found in this tenant’s inventory.';
+        else if (!avail.length) status.textContent = q ? 'No matching hosts.' : 'Every inventory host is already excluded.';
+        else if (avail.length > CS_HOST_PICK_MAX) status.textContent = 'Showing first ' + CS_HOST_PICK_MAX + ' of ' + avail.length + ' matching hosts. Type more of the name to narrow the list.';
+        else status.textContent = avail.length + ' matching host' + (avail.length === 1 ? '' : 's') + '.';
+    };
+
+    // Store the new selection on the placeholder, redraw, then autosave the card.
+    const commit = next => {
+        sel = next;
+        root.dataset.selected = JSON.stringify(sel);
+        draw();
+        csSaveHubConfig(root);
+    };
+
+    search.addEventListener('input', draw);
+    pick.addEventListener('change', () => {
+        const v = pick.value;
+        if (!v) return;
+        search.value = '';
+        commit(sel.concat([v]));
+    });
+    draw();
+}
+
 async function csHubConfigCard(path) {
     const data = await csFetch(path);
     const enabled = !!(data && data.hub_config_enabled);
@@ -7217,75 +7407,153 @@ async function csHubConfigCard(path) {
     await Promise.all(branchRepos.map(async r => { branchMap[r] = await csFetchBranches(r); }));
     const fields = CS_HUB_CONFIG_FIELDS.map(col => {
         const valRaw = hc[col.key];
+        if (col.type === 'hostpick') return _csHostPickPlaceholder(col, valRaw);
         const valStr = (valRaw != null && typeof valRaw !== 'object') ? String(valRaw)
                      : (typeof valRaw === 'object' && valRaw != null) ? JSON.stringify(valRaw) : '';
         const label = `<label class="text-xs text-slate-500 ${col.full ? 'md:col-span-3' : ''}">${csEscape(col.label)}`;
         let input;
         if (col.type === 'onoff') input = _csHcOnOff('cs-hc-' + col.key, valRaw, 'csSaveHubConfig');
         else if (col.type === 'branch') input = _csBranchSelect('cs-hc-' + col.key, valStr, branchMap[col.repo], 'csSaveHubConfig');
-        else if (col.type === 'number') input = `<input id="cs-hc-${col.key}" type="number" value="${csEscape(valStr)}" ${col.min != null ? `min="${col.min}"` : ''} ${col.max != null ? `max="${col.max}"` : ''} placeholder="${csEscape(col.ph || '')}" onblur="csSaveHubConfig()" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+        else if (col.type === 'number') input = `<input id="cs-hc-${col.key}" type="number" value="${csEscape(valStr)}" ${col.min != null ? `min="${col.min}"` : ''} ${col.max != null ? `max="${col.max}"` : ''} placeholder="${csEscape(col.ph || '')}" onchange="csSaveHubConfig(this)" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
         else if (col.type === 'list') {
             // Comma/space-delimited text; backend normalize_hub_config_lists converts to a list.
             const disp = _csListDisplay(valRaw, !!col.obj);
-            input = `<input id="cs-hc-${col.key}" type="text" value="${csEscape(disp)}" placeholder="${csEscape(col.ph || '')}" onblur="csSaveHubConfig()" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
-        } else input = `<input id="cs-hc-${col.key}" type="text" value="${csEscape(valStr)}" placeholder="${csEscape(col.ph || '')}" onblur="csSaveHubConfig()" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+            input = `<input id="cs-hc-${col.key}" type="text" value="${csEscape(disp)}" placeholder="${csEscape(col.ph || '')}" onchange="csSaveHubConfig(this)" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+        } else input = `<input id="cs-hc-${col.key}" type="text" value="${csEscape(valStr)}" placeholder="${csEscape(col.ph || '')}" onchange="csSaveHubConfig(this)" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
         return `${label}${input}</label>`;
     }).join('');
     return `<div class="hpe-card rounded-lg p-5 shadow-sm">
       <h3 class="text-sm font-bold text-slate-500 mb-2">Hub Config ${helpIcon('cs', null, 'Simulations help')}</h3>
       <p class="text-xs text-slate-500 mb-3">Changes save automatically — a select/checkbox saves on change, a text/number field saves when you click or tab away from it.</p>
-      <label class="flex items-center gap-2 text-xs text-slate-600 mb-3"><input id="cs-hc-enabled" type="checkbox" ${enabled ? 'checked' : ''} onchange="csHcToggleEnabled(this.checked)"> Enable hub as source of truth</label>
+      <label class="flex items-center gap-2 text-xs text-slate-600 mb-3"><input id="cs-hc-enabled" type="checkbox" ${enabled ? 'checked' : ''} onchange="csHcToggleEnabled(this)"> Enable hub as source of truth</label>
       <div id="cs-hc-fields" class="${enabled ? '' : 'hidden'} grid grid-cols-1 md:grid-cols-3 gap-3">
         ${fields}
       </div>
     </div>`;
 }
 
-window.csHcToggleEnabled = function (checked) {
+// The master checkbox is the source: its own checked state is the enable flag, and the
+// fields are shown or hidden to match. It sends that flag only, never the other fields.
+window.csHcToggleEnabled = function (el) {
     const fields = csEl('cs-hc-fields');
-    if (fields) fields.classList.toggle('hidden', !checked);
-    csSaveHubConfig();
+    if (fields) fields.classList.toggle('hidden', !el.checked);
+    return csSaveHubConfig(el);
 };
 
-window.csSaveHubConfig = async function () {
-    // Mirror webui-hub saveHubConfig: skip empty fields; list fields are sent as
-    // the raw comma/space-delimited string and the hub normalizes them to lists
-    // (normalize_hub_config_lists); scalars (incl. numbers) are sent as strings —
-    // the spoke stores them as-is and normalizes the on/off keys via
-    // _normalize_relay_enabled.
+// Autosaves run one at a time. Each save is a GET-merge-PUT, so two overlapping saves
+// could overwrite each other's rapid selections. The chain never rejects: _csHcPutSnapshot
+// reports its own errors, so one failed save does not stop the next.
+let csHcSaveChain = Promise.resolve();
+
+// Maps a save source id to the field this card owns, or null. Only ids the cards render
+// qualify: the hub schema keys, the auto-provision schema keys, the VM image count, and image
+// rows 1-20 (the regex rejects 0 and 21+). Section rows and the vm_images placeholder have no key.
+function _csHcFieldFor(id, autoProvision) {
+    if (!autoProvision) {
+        const col = id.startsWith('cs-hc-') ? CS_HUB_CONFIG_FIELDS.find(c => 'cs-hc-' + c.key === id) : null;
+        return col ? { key: col.key, col, label: col.label } : null;
+    }
+    if (!id.startsWith('cs-ap-')) return null;
+    const key = id.slice('cs-ap-'.length);
+    if (key === 'vm_image_count') return { key, col: null, label: 'VM Images' };
+    if (/^vm_image_([1-9]|1\d|20)_(template_id|pct)$/.test(key)) return { key, col: null, label: key };
+    const col = CS_AUTOPROV_FIELDS.find(c => c.key === key);
+    return col ? { key, col, label: col.label } : null;
+}
+
+// Snapshot ONE field now, not when the queued save runs: the user may keep editing, or the
+// tenant may switch, while the save waits its turn. `source` is the element the user changed.
+// Only that field is sent, so a value the card rendered earlier can never be written back over
+// another editor's change. Returns null (after a log and a toast, with no GET or PUT) for an
+// unknown source or a blank value. The hub master checkbox sends its enable flag and no fields.
+function _csHcSnapshot(source, autoProvision) {
+    const tenant = csTenant();
+    const id = source && typeof source.id === 'string' ? source.id : '';
+    if (!autoProvision && id === 'cs-hc-enabled') {
+        return { tenant, enabled: !!source.checked, config: {}, autoProvision: false, label: 'Enable hub as source of truth' };
+    }
+    const field = _csHcFieldFor(id, autoProvision);
+    if (!field) {
+        // Refuse rather than fall back to the whole card: an unknown source must write nothing.
+        console.error((autoProvision ? 'csSaveAutoProvConfig' : 'csSaveHubConfig') + ': unknown save source', id);
+        showToast('Save skipped: this field is not part of the card. Reload the page and try again.', 'error');
+        return null;
+    }
+    const col = field.col;
     const config = {};
-    CS_HUB_CONFIG_FIELDS.forEach(col => {
-        const el = csEl('cs-hc-' + col.key);
-        if (!el) return;
-        const v = (el.value || '').trim();
-        if (!v) return;
-        if (col.type === 'list') {
-            config[col.key] = v;   // delimited string — backend converts to a list
-        } else if (col.type === 'json') {
-            try { config[col.key] = JSON.parse(v); } catch (e) { console.error('csSaveHubConfig: JSON field parse failed, sending raw string', e); config[col.key] = v; }
-        } else {
-            config[col.key] = v;
+    if (col && col.type === 'hostpick') {
+        // The picker's placeholder holds the selection; [] is valid and clears the list.
+        config[field.key] = _csHostPickSelected(source);
+    } else if (field.key === 'vm_image_count') {
+        // Clamp here and show the clamped value, so the input matches what is stored.
+        let n = parseInt(source.value, 10);
+        if (!Number.isFinite(n) || n < 1) n = 1;
+        if (n > 20) n = 20;
+        source.value = String(n);
+        config[field.key] = String(n);
+    } else {
+        const v = (source.value || '').trim();
+        // Only a schema field with allowEmpty (sim_pool) may be cleared to ''. Any other blank is
+        // not saved, and the user is told so; it is never silently dropped.
+        if (!v && !(col && col.allowEmpty)) {
+            showToast('Blank value was not saved; edit this field to retry', 'info');
+            return null;
         }
-    });
+        config[field.key] = v;
+    }
+    return { tenant, enabled: undefined, config, autoProvision, label: field.label };
+}
+
+// One GET-merge-PUT for a snapshot. Uses only the snapshot's tenant, never a fresh csTenant().
+async function _csHcPutSnapshot(snap) {
     try {
         // store.set_hub_config REPLACES (not merges), so two cards that each own a
         // subset of hub_config keys would wipe each other on save. GET the current
         // snapshot, merge our collected fields over it, then PUT the full merged
         // hub_config — the VM Auto-Provisioning card's keys are preserved.
-        const cur = await csFetch('/tenant/' + csTenant() + '/hub-config');
-        const merged = Object.assign({}, (cur && cur.hub_config) || {}, config);
-        // Only send the enable flag when this card's toggle checkbox is actually in
-        // the DOM. Otherwise OMIT it so the route preserves the stored value — a
-        // field save must never silently disable "hub as source of truth".
-        const _enEl = csEl('cs-hc-enabled');
-        const body = { hub_config: merged };
-        if (_enEl) body.hub_config_enabled = !!_enEl.checked;
-        const r = await csFetch('/tenant/' + csTenant() + '/hub-config', { method: 'PUT', body: JSON.stringify(body) });
+        const base = '/tenant/' + snap.tenant + '/hub-config?tenant_id=' + snap.tenant;
+        const cur = await csFetch(base, { cache: 'no-store' });
+        const merged = Object.assign({}, (cur && cur.hub_config) || {}, snap.config);
+        // Always send the enable flag explicitly. The standalone setter treats an omitted
+        // hub_config_enabled as False, so a save that does not own the flag echoes the flag it read.
+        // Only AP On (sets true) and the hub enable checkbox (its own value) change it.
+        const body = { hub_config: merged, hub_config_enabled: !!(cur && cur.hub_config_enabled) };
+        if (snap.autoProvision) {
+            // Only a save that itself sets Auto-Provision On enables the hub push (mirrors the Overview
+            // toggle in routes.py). An unrelated Auto-Provision edit cannot re-enable a hub disabled
+            // elsewhere. Off PRESERVES the fetched flag (sent above), so it cannot disable the hub.
+            if (String(snap.config.usb_auto_provision || '').toLowerCase() === 'on') body.hub_config_enabled = true;
+        } else if (snap.enabled !== undefined) {
+            body.hub_config_enabled = snap.enabled;
+        }
+        const r = await csFetch(base, { method: 'PUT', body: JSON.stringify(body) });
+        // A write counts only when the reply says saved:true. HTTP 200 alone is not enough:
+        // the standalone route answers saved:false with HTTP 200 when the command fails.
+        if (!r || r.saved !== true) {
+            const why = r && (r.detail || r.message || r.error);
+            throw new Error(typeof why === 'string' && why ? why : 'Configuration was not saved');
+        }
         csPushToast(r, 'Saved');
+        return true;
     } catch (e) {
-        console.error('csSaveHubConfig: hub-config push failed', e);
-        showToast(e.message, 'error');
+        console.error((snap.autoProvision ? 'csSaveAutoProvConfig' : 'csSaveHubConfig') + ': hub-config push failed', e);
+        showToast(e.message + '. Edit ' + snap.label + ' again to retry.', 'error');
+        return false;
     }
+}
+
+// Every GET-merge-PUT on hub_config (both cards) runs through this one chain.
+// Resolves true only when the PUT succeeded. The chain never rejects.
+function _csHcQueueSnapshot(snap) {
+    csHcSaveChain = csHcSaveChain.then(() => _csHcPutSnapshot(snap));
+    return csHcSaveChain;
+}
+
+// Hub Config autosave for one changed element (a field or the master checkbox). Resolves true
+// only when the PUT is saved; a missing or unknown source resolves false with no request.
+window.csSaveHubConfig = function (source) {
+    const snap = _csHcSnapshot(source, false);
+    return snap ? _csHcQueueSnapshot(snap) : Promise.resolve(false);
 };
 
 /* ===========================================================================
@@ -7335,7 +7603,7 @@ const CS_AUTOPROV_FIELDS = [
     { section: 'VM Templates' },
     // Dynamic VM Images section: a count (vm_image_count) then N rows of
     // (vm_image_{i}_template_id = VMID or name) + (vm_image_{i}_pct). Rendered by
-    // csApVmImagesHtml and collected by csSaveAutoProvConfig.
+    // csApVmImagesHtml and saved one field at a time by csSaveAutoProvConfig.
     { type: 'vm_images', full: true },
     { section: 'Parallel Provisioning' },
     { key: 'reclone_concurrency', label: 'Max parallel operations', type: 'number', ph: '1', min: 1, max: 20 },
@@ -7350,7 +7618,7 @@ const CS_AUTOPROV_FIELDS = [
 // (vm_image_count) then one row per image — a VMID/name (vm_image_{i}_template_id)
 // and a % target (vm_image_{i}_pct). The pxmx clone engine fills the fleet to
 // these proportions. Values come from hub_config (hc); inputs use the cs-ap-
-// prefix so csSaveAutoProvConfig collects them.
+// prefix; csSaveAutoProvConfig saves each one when it changes.
 function csApVmImageRowsHtml(hc, count) {
     let out = '';
     for (let i = 1; i <= count; i++) {
@@ -7358,8 +7626,8 @@ function csApVmImageRowsHtml(hc, count) {
         const pct = hc['vm_image_' + i + '_pct'];
         out += `<div class="flex items-center gap-2">
           <span class="text-xs text-slate-500 w-16 shrink-0">Image ${i}</span>
-          <input id="cs-ap-vm_image_${i}_template_id" type="text" value="${csEscape(tid != null ? String(tid) : '')}" placeholder="VMID or template name" onblur="csSaveAutoProvConfig()" class="flex-1 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm">
-          <input id="cs-ap-vm_image_${i}_pct" type="number" min="0" max="100" value="${csEscape(pct != null ? String(pct) : '')}" placeholder="%" onblur="csSaveAutoProvConfig()" class="w-20 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm">
+          <input id="cs-ap-vm_image_${i}_template_id" type="text" value="${csEscape(tid != null ? String(tid) : '')}" placeholder="VMID or template name" onchange="csSaveAutoProvConfig(this)" class="flex-1 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm">
+          <input id="cs-ap-vm_image_${i}_pct" type="number" min="0" max="100" value="${csEscape(pct != null ? String(pct) : '')}" placeholder="%" onchange="csSaveAutoProvConfig(this)" class="w-20 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm">
           <span class="text-xs text-slate-500">%</span>
         </div>`;
     }
@@ -7372,7 +7640,7 @@ function csApVmImagesHtml(hc) {
     if (count > 20) count = 20;
     return `<div class="md:col-span-3">
       <label class="text-xs text-slate-500">VM Images (number of clone-source images)
-        <input id="cs-ap-vm_image_count" type="number" min="1" max="20" value="${count}" onchange="csApVmImagesRebuild()" onblur="csSaveAutoProvConfig()" class="w-32 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1 block">
+        <input id="cs-ap-vm_image_count" type="number" min="1" max="20" value="${count}" onchange="csApVmImagesRebuild()" class="w-32 bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1 block">
       </label>
       <p class="text-xs text-slate-500 mt-1 mb-1 leading-snug">Set how many images, then a VMID or template name and a % for each. The %s should total 100.</p>
       <div id="cs-ap-vm-images-rows" class="space-y-2 mt-1">${csApVmImageRowsHtml(hc, count)}</div>
@@ -7394,6 +7662,8 @@ window.csApVmImagesRebuild = function () {
         if (m) hc[m[1]] = inp.value;
     });
     rowsEl.innerHTML = csApVmImageRowsHtml(hc, count);
+    // The count is the only field this change saves; the rows above are local until edited.
+    return csSaveAutoProvConfig(countEl);
 };
 
 async function csSetupAutoProvConfigCard() {
@@ -7416,8 +7686,8 @@ async function csSetupAutoProvConfigCard() {
         let input;
         if (col.type === 'onoff') input = _csHcOnOff('cs-ap-' + col.key, valRaw, 'csSaveAutoProvConfig');
         else if (col.type === 'pool') { input = csPoolSelectHtml(valStr); csPoolOptionsAsync(valStr); }
-        else if (col.type === 'number') input = `<input id="cs-ap-${col.key}" type="number" value="${csEscape(valStr)}" ${col.min != null ? `min="${col.min}"` : ''} ${col.max != null ? `max="${col.max}"` : ''} placeholder="${csEscape(col.ph || '')}" onblur="csSaveAutoProvConfig()" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
-        else input = `<input id="cs-ap-${col.key}" type="text" value="${csEscape(valStr)}" placeholder="${csEscape(col.ph || '')}" onblur="csSaveAutoProvConfig()" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+        else if (col.type === 'number') input = `<input id="cs-ap-${col.key}" type="number" value="${csEscape(valStr)}" ${col.min != null ? `min="${col.min}"` : ''} ${col.max != null ? `max="${col.max}"` : ''} placeholder="${csEscape(col.ph || '')}" onchange="csSaveAutoProvConfig(this)" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
+        else input = `<input id="cs-ap-${col.key}" type="text" value="${csEscape(valStr)}" placeholder="${csEscape(col.ph || '')}" onchange="csSaveAutoProvConfig(this)" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">`;
         return `${label}${input}</label>`;
     }).join('');
     const note = enabled ? '<span class="text-slate-500">Hub-owned knobs; saved automatically as you edit (a select/checkbox on change, a text/number field when you click or tab away). Turning Auto-Provision VMs On also enables hub config (mirrors the Overview/USB toggle).</span>'
@@ -7436,7 +7706,7 @@ async function csSetupAutoProvConfigCard() {
 // but flagged, because that is exactly the case that would half-work.
 function csPoolSelectHtml(selected) {
     return `<div class="mt-1 flex flex-wrap items-center gap-2">
-        <select id="cs-ap-sim_pool" onchange="csSaveAutoProvConfig()"
+        <select id="cs-ap-sim_pool" onchange="csSaveAutoProvConfig(this)"
                 class="bg-white border border-slate-300 rounded-md px-3 py-2 text-sm min-w-[16rem]">
           <option value="">— none —</option>
           ${selected ? `<option value="${csEscape(selected)}" selected>${csEscape(selected)}</option>` : ''}
@@ -7494,63 +7764,35 @@ window.csPoolAddExisting = async function () {
     } catch (e) { showToast('Add to pool failed: ' + ((e && e.message) || e), 'error'); }
 };
 
-window.csSaveAutoProvConfig = async function () {
-    // Collect only this card's fields (cs-ap- prefix). Numbers/scalars are sent
-    // as strings — the cs speak stores + normalizes them (usb_missing_timeout
-    // minutes→seconds, protected_vmids parsed + 1001 merged, thresholds clamped).
-    const config = {};
-    CS_AUTOPROV_FIELDS.forEach(col => {
-        if (col.section) return;
-        const el = csEl('cs-ap-' + col.key);
-        if (!el) return;
-        const v = (el.value || '').trim();
-        if (!v && !col.allowEmpty) return;
-        config[col.key] = v;
-    });
-    // VM Images dynamic section: vm_image_count + per-image template_id/pct.
-    const _vmiCount = csEl('cs-ap-vm_image_count');
-    if (_vmiCount) {
-        let _n = parseInt(_vmiCount.value, 10);
-        if (!Number.isFinite(_n) || _n < 1) _n = 1;
-        if (_n > 20) _n = 20;
-        config.vm_image_count = String(_n);
-        for (let _i = 1; _i <= _n; _i++) {
-            const _t = csEl('cs-ap-vm_image_' + _i + '_template_id');
-            const _p = csEl('cs-ap-vm_image_' + _i + '_pct');
-            if (_t && (_t.value || '').trim()) config['vm_image_' + _i + '_template_id'] = _t.value.trim();
-            if (_p && (_p.value || '').trim()) config['vm_image_' + _i + '_pct'] = _p.value.trim();
-        }
-    }
-    try {
-        // store.set_hub_config REPLACES (not merges) → GET-merge-PUT so saving
-        // this card does not wipe the Hub Config card's keys (VID/PID lists,
-        // watchdog group, VLANs, VMID range, …).
-        const cur = await csFetch('/tenant/' + csTenant() + '/hub-config');
-        const merged = Object.assign({}, (cur && cur.hub_config) || {}, config);
-        // Mirror the Overview toggle's semantics (POST /toggle-auto-provision,
-        // routes.py): turning Auto-Provision VMs On must also enable hub_config
-        // so the set_hub_config route actually pushes to spokes (it only pushes
-        // `if enabled`, routes.py:996). Without this, saving On here wrote the
-        // key but never pushed it → the Overview checkbox showed On yet the
-        // provision loop never started (the Setup dropdown looked "not linked"
-        // to the real auto-provision the Overview checkbox controls).
-        const autoProvOn = String(merged.usb_auto_provision || '').toLowerCase() === 'on';
-        // The Auto-Provisioning card does NOT own the "hub as source of truth"
-        // toggle — OMIT hub_config_enabled so the route preserves the stored value
-        // (a field edit here must not flip it off). Turning Auto-Provision ON still
-        // enables the hub push, so send true only in that case.
-        const body = { hub_config: merged };
-        if (autoProvOn) body.hub_config_enabled = true;
-        const r = await csFetch('/tenant/' + csTenant() + '/hub-config', { method: 'PUT', body: JSON.stringify(body) });
-        csPushToast(r, 'Saved');
-        // Keep the Overview/USB auto-provision checkbox + status in sync with
-        // this save (same underlying key) so the two controls never drift.
-        try { if (typeof csRefreshAutoProvStatus === 'function') csRefreshAutoProvStatus(); } catch (_) {}
-    } catch (e) {
-        console.error('csSaveAutoProvConfig: hub-config push failed', e);
-        showToast(e.message, 'error');
-    }
+// Auto-Provisioning autosave for one changed element. Saves only that field (see _csHcSnapshot).
+window.csSaveAutoProvConfig = async function (source) {
+    // Snapshot the one changed field now, before any await.
+    const snap = _csHcSnapshot(source, true);
+    if (!snap) return false;
+    // Same queue as csSaveHubConfig: each GET-merge-PUT replaces hub_config, so the two cards
+    // must not interleave.
+    const saved = await _csHcQueueSnapshot(snap);
+    if (saved) await _csRefreshApStatusAfterSave();
+    return saved;
 };
+
+// Keeps the Overview/USB auto-provision checkbox + status in sync after a successful save (same
+// underlying key). It runs outside the config-write queue, so a slow refresh cannot stall later
+// saves. A refresh failure is logged and toasted as a refresh failure: the config write succeeded.
+async function _csRefreshApStatusAfterSave() {
+    if (typeof csRefreshAutoProvStatus !== 'function') return;
+    // csRefreshAutoProvStatus reports its own HTTP/status failures by returning false (it logs them).
+    // Only an unexpected thrown error lands in the catch. Neither path is reported as a failed save.
+    let refreshed = false;
+    try {
+        refreshed = await csRefreshAutoProvStatus(true);
+    } catch (e) {
+        console.error('csSaveAutoProvConfig: auto-provision status refresh threw unexpectedly', e);
+    }
+    if (!refreshed) {
+        showToast('Config saved, but the auto-provision status did not refresh; the status shown may be stale.', 'error');
+    }
+}
 
 async function csRenderSetup() {
     csSetToolbar('');
@@ -8630,6 +8872,7 @@ async function csRenderSetupProxmox() {
           <h3 class="text-sm font-bold text-slate-500 mb-2">Hub Config ${helpIcon('cs', null, 'Simulations help')}</h3>
           <p class="text-xs text-slate-500 mb-3">Remaining hub-owned knobs (reclone schedule, VMID range, VLANs, USB VID/PID lists, watchdog group). Pushed to the spoke on save.</p>
         </div>${card}${resetBar}</div>`);
+        csInitHostPickers();
     } catch (e) { console.error('csRenderSetupProxmox: proxmox config load failed', e); csSet(csErrorBox('Could not load Proxmox config', e)); }
 }
 
@@ -9823,10 +10066,12 @@ window.csBackupTemplateToHub = async function (key) {
     });
 };
 
-async function csRefreshAutoProvStatus() {
+// Refreshes were already fire-and-forget before the shared save queue.
+// Stale/out-of-order status rendering is tracked separately in cs#309.
+async function csRefreshAutoProvStatus(requireFresh = false) {
     const st = csEl('cs-autoprov-status');
     try {
-        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`);
+        const s = await csFetch(`/${csTenant()}/usb-provisioning-status?tenant_id=${csTenant()}`, requireFresh ? { cache: 'no-store' } : {});
         const on = String(s.usb_auto_provision || 'off').toLowerCase() === 'on';
         csAutoProvOn = on;
         // Button reflects STATE (green "Enabled" when on, grey "Disabled" when
@@ -9838,7 +10083,7 @@ async function csRefreshAutoProvStatus() {
                 ? 'px-3 py-1 rounded-md text-xs font-bold border bg-brand/10 text-primary-text border-brand'
                 : 'px-3 py-1 rounded-md text-xs font-bold border bg-slate-100 text-slate-500 border-slate-300';
         }
-        if (!st) return;
+        if (!st) return true;
         const csCount = Number(s.cs_enabled_agent_count || 0);
         let html = '';
         // Most common cause of "I enabled Auto-Provisioning but nothing happens":
@@ -9850,9 +10095,11 @@ async function csRefreshAutoProvStatus() {
         st.innerHTML = html;
         // csAutoProvOn is now fresh → re-render the live in-flight panel.
         csAutoProvLivePanel();
+        return true;
     } catch (e) {
         console.error('csRefreshAutoProvStatus: usb-provisioning-status fetch failed (best-effort)', e);
         if (st) st.textContent = 'Status: unavailable';
+        return false;
     }
 }
 

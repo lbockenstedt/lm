@@ -95,6 +95,8 @@ async def test_repush_merges_global_and_tenant_usb_and_threads_templates():
             "usb_auto_provision": "on",
             "vm_image_1_template_id": 100,
             "vm_image_2_template_id": 200,
+            "t1_exclude_hosts": ["SIM-HOST-07", "legacy-prefix-"],
+            "t3_exclude_hosts": [],
         },
     }
     hub = _Hub(
@@ -118,6 +120,8 @@ async def test_repush_merges_global_and_tenant_usb_and_threads_templates():
     assert data["vm_image_1_template_id"] == 100
     assert data["vm_image_2_template_id"] == 200
     assert data["usb_auto_provision"] == "on"
+    assert data["t1_exclude_hosts"] == ["SIM-HOST-07", "legacy-prefix-"]
+    assert data["t3_exclude_hosts"] == []
 
 
 async def test_repush_noop_without_tenant_binding():
