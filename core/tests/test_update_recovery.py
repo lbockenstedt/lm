@@ -112,6 +112,64 @@ def test_snapshot_skips_missing_trees(tmp_path):
     assert os.path.isdir(bdir)
 
 
+def test_restore_required_fails_optional_succeeds(comp, monkeypatch, caplog, capsys):
+    """Required tree copytree raises → False; optional tree still copies."""
+    # Snapshot both trees BEFORE monkeypatching.
+    bdir = snapshot_code(comp["root"], "ts_req_fail", state_dir=comp["state"])
+    assert os.path.isdir(os.path.join(bdir, "src"))
+    assert os.path.isdir(os.path.join(bdir, "WebUI"))
+
+    # Monkeypatch: required 'src' copytree raises; WebUI copytree works.
+    import shutil as _shutil
+    _real_copytree = _shutil.copytree
+
+    def _copytree_fail_required(*args, **kwargs):
+        if args[0].endswith("src"):
+            raise OSError("disk full")
+        return _real_copytree(*args, **kwargs)
+
+    monkeypatch.setattr("shutil.copytree", _copytree_fail_required)
+    ok = restore_snapshot(bdir, comp["root"])
+
+    assert ok is False
+    assert "required snapshot tree could not be restored" in caplog.text
+    assert "snapshot restored from" not in caplog.text
+    # Optional WebUI was still restored despite required failure.
+    assert os.path.isfile(os.path.join(comp["root"], "WebUI", "index.html"))
+    from types import SimpleNamespace
+    import update_recovery
+
+    args = SimpleNamespace(backup_dir=bdir, hub_root=comp["root"], tree=None, chown_user=None)
+    assert update_recovery._cli_rollback(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert "restore failed" in result["reason"]
+
+
+def test_restore_required_succeeds_optional_fails(comp, monkeypatch):
+    """Required tree copytree succeeds, optional raises → True."""
+    # Snapshot both trees BEFORE monkeypatching.
+    bdir = snapshot_code(comp["root"], "ts_opt_fail", state_dir=comp["state"])
+    assert os.path.isdir(os.path.join(bdir, "src"))
+    assert os.path.isdir(os.path.join(bdir, "WebUI"))
+
+    # Monkeypatch: WebUI copytree raises; src copytree works.
+    import shutil as _shutil
+    _real_copytree = _shutil.copytree
+
+    def _copytree_fail_optional(*args, **kwargs):
+        if "WebUI" in args[0]:
+            raise OSError("disk full")
+        return _real_copytree(*args, **kwargs)
+
+    monkeypatch.setattr("shutil.copytree", _copytree_fail_optional)
+    ok = restore_snapshot(bdir, comp["root"])
+
+    assert ok is True
+    # Required src was restored.
+    assert open(os.path.join(comp["root"], "core", "src", "main.py")).read() == "OLD_HUB\n"
+
+
 # ── pending manifest ───────────────────────────────────────────────────────
 
 def test_pending_write_read_clear(comp, tmp_path):
