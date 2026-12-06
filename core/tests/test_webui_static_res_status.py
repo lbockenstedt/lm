@@ -207,3 +207,111 @@ def test_the_auto_replace_box_follows_the_setting_and_is_saved():
         posts = [s for s in seen if s[1] == "POST"]
         browser.close()
     assert json.loads(posts[0][2])["config"]["static_ip_reservations"]["auto_replace"] is True
+
+
+# ── the repo-sync card: spoke names, status dots and the hub update message ──
+
+NAMED = "11111111-1111-4111-8111-111111111111"      # named by its hostname
+ESCAPED = "22222222-2222-4222-8222-222222222222"    # display name holds markup
+UNNAMED = "33333333-3333-4333-8333-333333333333"    # roster name is the id itself
+UUID_NAME = "44444444-4444-4444-8444-444444444444"  # its only name is a UUID
+HEALTHY = "66666666-6666-4666-8666-666666666666"    # not in the roster; header knows it
+ESC_NAME = '<img src=x onerror="window.x()">&'
+PENDING = {"spokes": [
+    {"spoke_id": NAMED, "display_name": NAMED, "hostname": "PXMX-01"},
+    {"spoke_id": ESCAPED, "display_name": ESC_NAME, "hostname": "physical-host"},
+    {"spoke_id": UNNAMED, "display_name": UNNAMED, "hostname": ""},
+    {"spoke_id": UUID_NAME, "display_name": "55555555-5555-4555-8555-555555555555", "hostname": ""},
+    {"spoke_id": "ab", "display_name": "ab", "hostname": ""},
+]}
+SPOKES = [f"{NAMED}: triggered (pxmx)", f"{ESCAPED}: failed (pxmx)", f"{UNNAMED}: up-to-date",
+          f"{UUID_NAME}: cooldown", f"{HEALTHY}: offline", "ab: deferred"]
+# (status dot, label, hover title) for each row in SPOKES, in order.
+EXPECT_ROWS = [("bg-green-500", "PXMX-01", "PXMX-01"), ("bg-red-500", ESC_NAME, ESC_NAME),
+               ("bg-slate-400", "Unknown device", "Unknown device"),
+               ("bg-amber-400", "Unknown device", "Unknown device"),
+               ("bg-amber-400", "Health Name", "Health Name"), ("bg-amber-400", "ab", "ab")]
+ROWS_JS = ("Array.from(document.querySelectorAll('#repo-sync-status .space-y-1')[0].children)"
+           ".map(d => [d.children[0].className, d.children[1].textContent, d.children[1].title])")
+# The page has no escapeHtml or fmtDate (they live in other WebUI files): a copy of the escaper.
+ESCAPE_JS = """
+window.escapeHtml = s => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+window.fmtDate = () => 'date';
+"""
+# (hub.message from the hub, what the card shows). The first four are the legacy
+# update_pipeline.py messages; the last two must pass through unchanged.
+MESSAGES = [
+    ("Updated Hub to 2.9.1. No restart needed — only static assets changed, already live. Spoke updates triggered.",
+     "Updated Hub. No restart needed — only static assets changed, already live. Spoke updates triggered."),
+    ("Updated Hub to 2.9.1 and triggered spoke updates. Server is restarting (rolled back automatically if it fails to boot)...",
+     "Updated Hub and triggered spoke updates. Server is restarting (rolled back automatically if it fails to boot)..."),
+    ("Hub update FAILED — still at 2.9.0, target was 2.9.1. Check hub logs (update_pipeline). 2 spoke update(s) attempted.",
+     "Hub update FAILED. Check hub logs (update_pipeline). 2 spoke update(s) attempted."),
+    ("Update successful. Hub is current at 2.9.1. 3 spoke(s) updating to latest.",
+     "Update successful. Hub is current. 3 spoke(s) updating to latest."),
+    ("Hub update FAILED: disk full at /opt/lm (errno 28).", "Hub update FAILED: disk full at /opt/lm (errno 28)."),
+    ("Updated Hub to 2.9.1 in dry-run mode. Nothing changed.", "Updated Hub to 2.9.1 in dry-run mode. Nothing changed."),
+]
+
+
+def _repo_sync(hub_message=None, spokes=()):
+    """A repo-sync status body with one successful hub pass and ``spokes`` lines."""
+    return {"last_sync_ts": 1700000000, "hub": {"status": "success", "message": hub_message},
+            "spokes": list(spokes), "provisioning_repos": []}
+
+
+def _repo_page(p, routes):
+    """_page with the repo-sync card's element, the escaper and a header spokeHealth map."""
+    browser, page, _seen = _page(p, routes)
+    page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=\"repo-sync-status\"></div>')")
+    page.add_script_tag(content=ESCAPE_JS)
+    page.evaluate(f"window.spokeHealth = {json.dumps({HEALTHY: {'name': 'Health Name'}})}")
+    return browser, page
+
+
+def test_repo_sync_names_spokes_and_never_shows_a_uuid():
+    """Display name, then hostname, then header name; escape names and hide UUIDs."""
+    routes = {"/setup/repo-sync/status": (200, _repo_sync(spokes=SPOKES)),
+              "/setup/pending_spokes": (200, PENDING)}
+    with sync_api.sync_playwright() as p:
+        browser, page = _repo_page(p, routes)
+        page.evaluate("loadRepoSyncStatus()")
+        rows = page.evaluate(ROWS_JS)
+        html = page.inner_html("#repo-sync-status")
+        has_img = page.query_selector("#repo-sync-status img") is not None
+        browser.close()
+    got = [(next(c for c in cls.split() if c.startswith("bg-")), text, title) for cls, text, title in rows]
+    assert got == EXPECT_ROWS
+    assert not has_img
+    assert all(sid not in html for sid in (NAMED, ESCAPED, UNNAMED, UUID_NAME, HEALTHY, "55555555"))
+
+
+def test_repo_sync_names_fall_back_when_the_roster_fails():
+    """A failed name fetch is logged, and the rows still show health names or 'Unknown device'."""
+    routes = {"/setup/repo-sync/status": (200, _repo_sync(spokes=SPOKES)),
+              "/setup/pending_spokes": (500, {"detail": "boom"})}
+    with sync_api.sync_playwright() as p:
+        browser, page = _repo_page(p, routes)
+        logs = []
+        page.on("console", lambda m: logs.append((m.type, m.text)))
+        page.evaluate("loadRepoSyncStatus()")
+        rows = page.evaluate(ROWS_JS)
+        browser.close()
+    assert [label for _cls, label, _title in rows] == ["Unknown device"] * 4 + ["Health Name", "ab"]
+    assert any(t == "error" and "spoke names unavailable" in txt for t, txt in logs)
+
+
+def test_repo_sync_hub_message_drops_only_the_legacy_version_numbers():
+    """The four legacy update messages lose their version numbers; anything else is unchanged."""
+    routes = {"/setup/repo-sync/status": (200, _repo_sync()), "/setup/pending_spokes": (200, PENDING)}
+    with sync_api.sync_playwright() as p:
+        browser, page = _repo_page(p, routes)
+        got = []
+        for msg, _want in MESSAGES:
+            routes["/setup/repo-sync/status"] = (200, _repo_sync(msg))
+            page.evaluate("loadRepoSyncStatus()")
+            got.append(page.evaluate("document.querySelector('#repo-sync-status p.mt-1').textContent"))
+        browser.close()
+    assert got == [want for _msg, want in MESSAGES]
