@@ -952,6 +952,44 @@ async function loadRepoSyncConfig() {
     } catch (e) { console.error('loadRepoSyncConfig failed', e); }
 }
 
+// A spoke id is a UUID for most spokes; a UUID is never shown as a name.
+// Returns true when the string has the 8-4-4-4-12 hex UUID shape.
+function _isUuidLike(s) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+}
+
+// A name is real when it is set, is not just the spoke id, and is not a UUID.
+// Returns the trimmed name, or '' when it is not real.
+function _realSpokeName(name, sid) {
+    const n = String(name || '').trim();
+    return (n && n !== sid && !_isUuidLike(n)) ? n : '';
+}
+
+// Label and hover title for one spoke row. Order: display_name, hostname, then
+// the header spokeHealth name. With none of them, a non-UUID id is shown as is
+// and a UUID shows as 'Unknown device' (also in the title, so the UUID never shows).
+function _repoSyncSpokeLabel(sid, names) {
+    const n = names.get(sid) || {};
+    const h = (window.spokeHealth || {})[sid] || {};
+    const name = _realSpokeName(n.display_name, sid) || _realSpokeName(n.hostname, sid)
+        || _realSpokeName(h.name, sid);
+    if (name) return { label: name, title: name };
+    if (_isUuidLike(sid)) return { label: 'Unknown device', title: 'Unknown device' };
+    return { label: sid, title: sid };
+}
+
+// Legacy hub update messages (core/src/update_pipeline.py) carry version numbers.
+// Show them without the numbers; the result and the other words stay as they are.
+// Only these four exact patterns change, so any other message is shown unchanged.
+function _hubMessageForDisplay(msg) {
+    return String(msg || '')
+        .replace(/^Updated Hub to \S+?\. /, 'Updated Hub. ')
+        .replace(/^Updated Hub to \S+? and triggered/, 'Updated Hub and triggered')
+        .replace(/^Hub update FAILED — still at \S+?, target was \S+?\. /,
+                 'Hub update FAILED. ')
+        .replace(/^Update successful\. Hub is current at \S+?\. /, 'Update successful. Hub is current. ');
+}
+
 async function loadRepoSyncStatus() {
     const wrap = document.getElementById('repo-sync-status');
     if (!wrap) return;
@@ -967,6 +1005,17 @@ async function loadRepoSyncStatus() {
     if (!data || !data.last_sync_ts) {
         wrap.innerHTML = '<p class="text-xs text-slate-500 italic">No sync recorded yet. Click “Sync now” to run one.</p>';
         return;
+    }
+    // Friendly names for the spoke rows. Best effort: if the roster can't be read,
+    // the rows still show the health names, or the id / Unknown device.
+    const names = new Map();
+    try {
+        const pr = await setupFetch('/setup/pending_spokes');
+        if (!pr.ok) throw new Error(`${pr.status}`);
+        const pj = await pr.json();
+        for (const s of ((pj && pj.spokes) || [])) if (s && s.spoke_id) names.set(s.spoke_id, s);
+    } catch (e) {
+        console.error('loadRepoSyncStatus: spoke names unavailable', e);
     }
     const esc = escapeHtml;  // shared escaper (escapes &<>"')
     const hub = data.hub || {};
@@ -1003,13 +1052,10 @@ async function loadRepoSyncStatus() {
         const i = str.indexOf(':');
         const sid = (i >= 0 ? str.slice(0, i) : str).trim();
         const txt = i >= 0 ? str.slice(i + 1).trim() : '';
-        // Resolve the spoke UUID → friendly name (same spokeHealth map the header
-        // tray uses; /setup/diagnostics lists every approved spoke incl. offline).
-        // Keep the raw id on hover. Falls back to the UUID if the map isn't loaded.
-        const _h = (window.spokeHealth || {})[sid];
-        const nm = (_h && _h.name && _h.name !== sid) ? _h.name : sid;
+        // Resolve the spoke id to a friendly name, including in the hover title.
+        const { label, title } = _repoSyncSpokeLabel(sid, names);
         return `<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full ${_spokeDot(txt)}"></span>
-            <span class="text-xs text-slate-600 font-medium" title="${esc(sid)}">${esc(nm)}</span>
+            <span class="text-xs text-slate-600 font-medium" title="${esc(title)}">${esc(label)}</span>
             <span class="text-xs text-slate-500">${esc(txt)}</span></div>`;
     }).join('') : '<p class="text-xs text-slate-500 italic">No module updates this sync (the hub was current — spokes fan out only when the hub or a module repo advances, or on a forced Sync).</p>';
     wrap.innerHTML = `<div class="border border-slate-200 rounded-md p-3">
@@ -1017,7 +1063,7 @@ async function loadRepoSyncStatus() {
             <span class="text-sm font-bold text-slate-700">Hub update</span>
             <span class="text-xs px-2 py-0.5 rounded-full ${pill}">${esc(hs || '—')}</span>
         </div>
-        ${hub.message ? `<p class="text-xs text-slate-500 mt-1">${esc(hub.message)}</p>` : ''}
+        ${hub.message ? `<p class="text-xs text-slate-500 mt-1">${esc(_hubMessageForDisplay(hub.message))}</p>` : ''}
         <div class="mt-3">
             <div class="text-xs font-bold text-slate-500 mb-2">Module updates <span class="text-slate-500 font-normal normal-case">(spokes — pxmx / opnsense / cs / cppm / netbox / ldap / nw / le / roles)</span></div>
             <div class="space-y-1">${spokeRows}</div>
