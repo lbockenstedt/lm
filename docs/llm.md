@@ -93,6 +93,8 @@ approving a model. Test candidate runtimes side by side on a spare port and
 check open regressions before changing the pin. No prompts or completions are
 written to the pool's metadata or offline mailbox.
 
+Worker completion replies include optional validated metrics: `done_reason` (`stop` or `length`), effective `num_predict`, `eval_count`, `prompt_eval_count`, and `response_chars`, including on inference-output errors. Older workers omit them; missing values are unknown, not zero. The hub forwards only allowlisted metrics and no generated text on errors.
+
 ## AppBuilder and cloud routing
 
 Opt advisory PR summaries in by listing exact `owner/repo` names in AB's

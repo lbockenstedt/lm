@@ -509,28 +509,33 @@ class LlmSpoke(BaseSpoke):
             return {"status": "ERROR", "code": "invalid_response"}
         except (OSError, ValueError, http.client.HTTPException):
             return {"status": "ERROR", "code": "inference_failed"}
+        metrics = {key: result[key] for key in (
+            "load_duration", "prompt_eval_duration", "eval_duration", "eval_count", "prompt_eval_count",
+        ) if type(result.get(key)) is int and 0 <= result[key] < 2**53}
+        metrics["num_predict"] = body["options"]["num_predict"]
+        if result.get("done_reason") in ("stop", "length"):
+            metrics["done_reason"] = result["done_reason"]
+        if isinstance(result.get("response"), str):
+            metrics["response_chars"] = len(result["response"])
         if result.get("done_reason") == "length":
-            return {"status": "ERROR", "code": "truncated_response"}
+            return {"status": "ERROR", "code": "truncated_response", "metrics": metrics}
         text = result.get("response")
         if (result.get("done") is not True or result.get("done_reason") != "stop"
                 or result.get("model") != model or not isinstance(text, str)
                 or not text.strip() or "\ufffd" in text
                 or any(0xD800 <= ord(char) <= 0xDFFF for char in text)):
-            return {"status": "ERROR", "code": "invalid_response"}
+            return {"status": "ERROR", "code": "invalid_response", "metrics": metrics}
         if output_format == "json":
             try:
                 structured = json.loads(text)
             except (ValueError, RecursionError):
-                return {"status": "ERROR", "code": "invalid_response"}
+                return {"status": "ERROR", "code": "invalid_response", "metrics": metrics}
             if not isinstance(structured, (list, dict)):
-                return {"status": "ERROR", "code": "invalid_response"}
+                return {"status": "ERROR", "code": "invalid_response", "metrics": metrics}
         elif output_format == "python":
             try:
                 # Validate complete Python drafts without executing generated code.
                 ast.parse(text)
             except (SyntaxError, ValueError, RecursionError):
-                return {"status": "ERROR", "code": "invalid_python"}
-        metrics = {key: result[key] for key in (
-            "load_duration", "prompt_eval_duration", "eval_duration", "eval_count",
-        ) if type(result.get(key)) is int and 0 <= result[key] < 2**53}
+                return {"status": "ERROR", "code": "invalid_python", "metrics": metrics}
         return {"status": "SUCCESS", "text": text, "metrics": metrics}
