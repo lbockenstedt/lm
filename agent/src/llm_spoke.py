@@ -476,6 +476,13 @@ class LlmSpoke(BaseSpoke):
                 return {"status": "ERROR", "code": "invalid_request"}
             if not isinstance(model, str) or not isinstance(digest, str) or not valid_sampling(sampling):
                 return {"status": "ERROR", "code": "invalid_request"}
+            # Preparation yields; another command may have occupied or stopped the worker.
+            if self._stopping or self._job is not None or (self._startup and not self._startup.done()):
+                return {"status": "ERROR", "code": "busy"}
+            if not self._service_started:
+                return {"status": "ERROR", "code": "runtime_unavailable"}
+            if self._runtime_version != CHAT_RUNTIME_VERSION:
+                return {"status": "ERROR", "code": "unsupported_chat"}
             job = self._job = asyncio.create_task(self._chat(messages, tools, model, digest, sampling))
             job.add_done_callback(self._release)
             return await asyncio.shield(job)

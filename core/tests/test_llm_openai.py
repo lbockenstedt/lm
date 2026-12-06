@@ -286,6 +286,114 @@ def test_chat_worker_pinned_model_tools_and_old_completion(monkeypatch):
     assert _redact("LLM_CHAT", CHAT) == {"<redacted>": True}
 
 
+@pytest.mark.parametrize(("change", "code"), [
+    ("completion", "busy"), ("startup", "busy"), ("stopping", "busy"),
+    ("service", "runtime_unavailable"), ("version", "unsupported_chat"),
+])
+def test_chat_rechecks_worker_state_after_preparation(monkeypatch, change, code):
+    """Schema preparation cannot reserve a worker that changed state meanwhile."""
+    from agent.src import llm_spoke
+
+    entered, proceed = threading.Event(), threading.Event()
+
+    def prepare(chat):
+        """Hold preparation while another operation changes worker state."""
+        entered.set()
+        if not proceed.wait(5):
+            raise TimeoutError("preparation did not resume")
+        return [], []
+
+    monkeypatch.setattr(llm_spoke, "native_request", prepare)
+    worker = llm_spoke.LlmSpoke("test", {})
+    worker._service_started = True
+    worker._runtime_version = llm_spoke.CHAT_RUNTIME_VERSION
+
+    async def run():
+        """Change state while the chat request is suspended in a thread."""
+        hold = asyncio.Event()
+
+        async def running(*args):
+            """Keep the other operation active until the assertion completes."""
+            await hold.wait()
+            return {"status": "SUCCESS"}
+
+        async def unexpected_chat(*args):
+            """Expose an incorrectly admitted chat without waiting for inference."""
+            return {"status": "SUCCESS"}
+
+        monkeypatch.setattr(worker, "_chat", unexpected_chat)
+        monkeypatch.setattr(worker, "_complete", running)
+        chat = asyncio.create_task(worker.handle_command(
+            "LLM_CHAT", {"model": JOB["model"], "digest": DIGEST, "chat": CHAT}))
+        other = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            if change == "completion":
+                other = asyncio.create_task(worker.handle_command("LLM_COMPLETE", JOB))
+                await asyncio.sleep(0)
+                assert worker._job is not None
+            elif change == "startup":
+                worker._startup = other = asyncio.create_task(running())
+            elif change == "stopping":
+                worker._stopping = True
+            elif change == "service":
+                worker._service_started = False
+            else:
+                worker._runtime_version = "0.40.18"
+            proceed.set()
+            result = await asyncio.wait_for(chat, 5)
+            assert result == {"status": "ERROR", "code": code}
+        finally:
+            proceed.set()
+            hold.set()
+            await asyncio.gather(chat, *([other] if other else []), return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_concurrent_chat_preparations_only_start_one_job(monkeypatch):
+    """Two chat requests cannot both claim the single worker slot."""
+    from agent.src import llm_spoke
+
+    barrier = threading.Barrier(2)
+
+    def prepare(chat):
+        """Make both requests pass the initial admission check."""
+        barrier.wait(timeout=5)
+        return [], []
+
+    monkeypatch.setattr(llm_spoke, "native_request", prepare)
+    worker = llm_spoke.LlmSpoke("test", {})
+    worker._service_started = True
+    worker._runtime_version = llm_spoke.CHAT_RUNTIME_VERSION
+
+    async def run():
+        """Hold the admitted job until both requests have finished preparation."""
+        release = asyncio.Event()
+        started = []
+
+        async def chat(*args):
+            """Record and hold each inference job."""
+            started.append(True)
+            await release.wait()
+            return {"status": "SUCCESS"}
+
+        monkeypatch.setattr(worker, "_chat", chat)
+        data = {"model": JOB["model"], "digest": DIGEST, "chat": CHAT}
+        calls = [asyncio.create_task(worker.handle_command("LLM_CHAT", data)) for _ in range(2)]
+        try:
+            done, _ = await asyncio.wait(calls, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            assert len(done) == 1
+            assert next(iter(done)).result() == {"status": "ERROR", "code": "busy"}
+        finally:
+            release.set()
+            results = await asyncio.gather(*calls, return_exceptions=True)
+        assert len(started) == 1
+        assert sum(result.get("status") == "SUCCESS" for result in results if isinstance(result, dict)) == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("detail", "code"), [
     ("the prompt is longer than the context length currently available", "context_too_large"),
     ("model does not support tools", "tools_unsupported"),
