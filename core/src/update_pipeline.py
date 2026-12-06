@@ -23,6 +23,7 @@ Audience: Hub developers. See ``docs/user_manual.md`` for the update flow;
 # Stdlib for files, archives, subprocesses, timing, and logging.
 import os
 import io
+import re
 import time
 import uuid
 import shutil
@@ -1105,11 +1106,12 @@ class UpdatePipelineMixin:
         # Repair did not succeed.
         return False
 
-    async def _download_update(self, hub_root: str, repo_url: str, branch: str) -> bool:
+    async def _download_update(self, hub_root: str, repo_url: str, branch: str,
+                               target_commit: Optional[str] = None) -> bool:
         """
         Alternative update mechanism for non-git installations.
-        Downloads a tarball from GitHub and extracts it over the existing install.
-        Returns True only if the local VERSION actually changes to match the remote.
+        Downloads the selected commit's immutable GitHub archive and extracts it
+        over the existing install. Returns True only when the merge completes.
 
         Refuses to run against a git working tree. This path merges a tarball
         *over* ``hub_root`` with ``copytree(dirs_exist_ok=True)``, which silently
@@ -1130,6 +1132,10 @@ class UpdatePipelineMixin:
                 hub_root,
             )
             return False
+        if not isinstance(target_commit, str) or not re.fullmatch(
+                r"(?:[0-9a-f]{40}|[0-9a-f]{64})", target_commit):
+            logger.error("Refusing tarball update without a full commit SHA: %r", target_commit)
+            return False
         # Temp dir, cleaned up in finally.
         tmp_dir = None
         # Any error returns False.
@@ -1143,7 +1149,7 @@ class UpdatePipelineMixin:
                 repo_path = parts[1].rstrip("/")
                 if repo_path.endswith(".git"):
                     repo_path = repo_path[:-4]
-                tarball_url = f"https://github.com/{repo_path}/archive/refs/heads/{branch}.tar.gz"
+                tarball_url = f"https://github.com/{repo_path}/archive/{target_commit}.tar.gz"
             # Not GitHub: unsupported.
             else:
                 logger.error(f"Non-GitHub repository URL configured ({repo_url}). Cannot perform download-based update.")
@@ -1179,8 +1185,8 @@ class UpdatePipelineMixin:
             # Locate the extracted top-level directory
             # Extracted root must be a single directory.
             entries = os.listdir(tmp_dir)
-            if not entries:
-                logger.error("Update tarball is empty.")
+            if len(entries) != 1 or not entries[0].endswith("-" + target_commit):
+                logger.error("Update tarball does not identify commit %s.", target_commit)
                 return False
             extracted_root = os.path.join(tmp_dir, entries[0])
             if not os.path.isdir(extracted_root):
@@ -1204,25 +1210,8 @@ class UpdatePipelineMixin:
                 else:
                     shutil.copy2(src, dst)
 
-            # Verify update actually took effect. A tarball install has no local
-            # git HEAD to compare, and post the v.01 reset a VERSION-equality
-            # check is always true (both ends v.01), so the success signal is
-            # the exception-free merge of a 200 tarball above. Resolve the remote
-            # tip via ls-remote for logging; perform_update() records
-            # ``last_update_commit = remote_commit`` on success, which is how the
-            # *next* advance is detected for a non-git install.
-            # Log the remote tip (ls-remote) for the record.
-            remote_commit = await self.get_remote_commit(repo_url, branch)
-            if remote_commit != "unknown":
-                logger.info(
-                    f"Hub tarball update applied from {branch} tip {remote_commit[:10]} "
-                    f"(repo {repo_url})."
-                )
-            else:
-                logger.warning(
-                    f"Tarball merge completed but ls-remote failed; recording "
-                    f"last_update_commit will be skipped this cycle."
-                )
+            logger.info("Hub tarball update applied at %s on %s (repo %s).",
+                        target_commit[:10], branch, repo_url)
             # Merge succeeded.
             return True
         # Failure: log with traceback.
@@ -1812,7 +1801,8 @@ class UpdatePipelineMixin:
                             f"Hub installation directory {hub_root} is NOT a git repo. "
                             f"Using download-based (tarball) update mechanism."
                         )
-                        hub_updated = await self._download_update(hub_root, hub_repo, branch)
+                        hub_updated = await self._download_update(
+                            hub_root, hub_repo, branch, target_commit=remote_commit)
 
                     # Applied: record the commit and clear the update flag.
                     if hub_updated:
