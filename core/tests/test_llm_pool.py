@@ -420,6 +420,32 @@ def test_pool_tries_second_own_worker_and_never_spills_to_shared():
     assert pool.hub.request_response.call_count == 2
 
 
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"status": "SUCCESS", "text": "answer", "metrics": {
+        "done_reason": "stop", "eval_count": 14, "prompt_eval_count": 33,
+        "num_predict": 512, "response_chars": 6}},
+     {"done_reason": "stop", "eval_count": 14, "prompt_eval_count": 33,
+      "num_predict": 512, "response_chars": 6}),
+    ({"status": "ERROR", "code": "truncated_response", "metrics": {
+        "done_reason": "length", "eval_count": 512, "num_predict": 512}},
+     {"done_reason": "length", "eval_count": 512, "num_predict": 512}),
+    ({"status": "SUCCESS", "text": "old worker"}, {}),
+    ({"status": "ERROR", "code": "invalid_response", "metrics": {
+        "done_reason": "private text", "eval_count": True, "num_predict": -1,
+        "prompt_eval_count": 2**53, "other": "private text"}}, {}),
+])
+def test_completion_diagnostics_forward_only_safe_metadata(payload, expected):
+    """Keep the original outcome and only allowlisted metrics from old or new workers."""
+    pool = make_pool()
+    pool.hub.request_response.return_value = payload
+    result = asyncio.run(pool.complete("tenant-a", JOB))
+    assert result["status"] == payload["status"]
+    assert result["metrics"] == expected
+    assert "private text" not in repr(result)
+    if payload["status"] == "ERROR":
+        assert result["code"] == payload["code"] and "text" not in result
+
+
 def test_task_routes_only_to_workers_meeting_reported_guest_capacity():
     """Skip old peers and undersized workers without spilling into Shared."""
     pool = make_pool()
@@ -910,6 +936,82 @@ def test_worker_validates_cpu_output(monkeypatch, response, code):
     reply = asyncio.run(worker.handle_command("LLM_COMPLETE", {**JOB, "format": "json"}))
     assert reply.get("code") == code
     assert reply["status"] == ("ERROR" if code else "SUCCESS")
+
+
+@pytest.mark.parametrize(("done_reason", "expected_code"), [
+    ("stop", "SUCCESS"),
+    ("length", "truncated_response"),
+])
+def test_worker_completion_diagnostics(monkeypatch, done_reason, expected_code):
+    """LLM_COMPLETE with text format and num_predict=512 returns diagnostics in metrics."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from agent.src import llm_spoke
+
+    def fake_request(path, body=None, timeout=3):
+        """Provide synthetic native Ollama replies and inspect its options."""
+        if path == "/api/version":
+            return {"version": "0.40.16"}
+        if path == "/api/tags":
+            return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
+        assert path == "/api/generate"
+        assert body["options"]["num_predict"] == 512
+        assert body["options"]["num_gpu"] == 0
+        assert body["think"] is False and body["stream"] is False
+        return {"done": True, "done_reason": done_reason, "model": JOB["model"],
+                "response": "partial", "eval_count": 512, "prompt_eval_count": 100,
+                "eval_duration": 120_000_000_000}
+
+    monkeypatch.setattr(llm_spoke, "ollama_request", fake_request)
+    worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
+    worker._service_started = True
+    reply = asyncio.run(worker.handle_command("LLM_COMPLETE", {
+        **JOB, "format": "text", "options": {"num_predict": 512},
+    }))
+    assert reply["status"] == ("SUCCESS" if expected_code == "SUCCESS" else "ERROR")
+    if expected_code == "truncated_response":
+        assert reply.get("code") == "truncated_response"
+    else:
+        assert "code" not in reply
+    metrics = reply["metrics"]
+    assert metrics["done_reason"] == done_reason
+    assert metrics["num_predict"] == 512
+    assert metrics["eval_count"] == 512
+    assert metrics["prompt_eval_count"] == 100
+    assert metrics["response_chars"] == 7
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_worker_diagnostics_reach_hub_on_success_and_limit(monkeypatch, reason):
+    """Relay the actual worker envelope, including errors, without leaking its output."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from agent.src import llm_spoke
+
+    def fake_request(path, body=None, timeout=3):
+        """Return synthetic runtime metadata."""
+        if path == "/api/version":
+            return {"version": "0.40.16"}
+        if path == "/api/tags":
+            return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
+        return {"done": True, "done_reason": reason, "model": JOB["model"],
+                "response": "private output", "eval_count": 18, "prompt_eval_count": 24}
+
+    monkeypatch.setattr(llm_spoke, "ollama_request", fake_request)
+    worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
+    worker._service_started = True
+    pool = make_pool()
+
+    async def relay(_key, command, data, timeout):
+        """Route the real command to the in-process worker."""
+        return await worker.handle_command(command, data)
+
+    pool.hub.request_response.side_effect = relay
+    result = asyncio.run(pool.complete("tenant-a", JOB))
+    assert result["metrics"] == {"done_reason": reason, "num_predict": llm_spoke.DEFAULT_NUM_PREDICT,
+                                 "eval_count": 18, "prompt_eval_count": 24, "response_chars": 14}
+    if reason == "length":
+        assert result["code"] == "truncated_response" and "text" not in result
+    else:
+        assert result["status"] == "SUCCESS" and result["text"] == "private output"
 
 
 def test_worker_detects_corrupted_indentation_and_version_drift(monkeypatch):
