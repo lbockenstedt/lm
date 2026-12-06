@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from core.src.base_spoke import BaseSpoke
+from core.src.llm_chat import SchemaValidatorUnavailable, native_request, openai_message
 from agent.src.llm_install import PUBLIC_RUNTIME_VERSION
 from agent.src.llm_options import SAMPLING_LIMITS, valid_sampling
 
@@ -27,6 +28,8 @@ DEFAULT_NUM_PREDICT = 1024  # reply cap when the task profile sets no num_predic
 INFERENCE_TIMEOUT = 7200  # slow CPU models may take hours; speed does not matter
 # Start from the owner's CLI pin; Linux CPU artifacts still need qualification.
 DEFAULT_OLLAMA_VERSION = PUBLIC_RUNTIME_VERSION
+# The owner-pinned runtime supports chat's no-truncation/shift flags.
+CHAT_RUNTIME_VERSION = "0.40.16"
 SERVICE = "lm-llm-ollama.service"
 SERVICE_UNIT_PATH = Path("/etc/systemd/system") / SERVICE
 RUNTIME_BINARY_PATH = Path("/opt/lm-llm/bin/ollama")
@@ -363,6 +366,7 @@ class LlmSpoke(BaseSpoke):
             "status": "SUCCESS", "models": models, "version": self._runtime_version,
             "available": bool(models) and self._job is None and not self._stopping,
             "supported_options": sorted(SAMPLING_LIMITS),
+            "supports_chat_v1": self._runtime_version == CHAT_RUNTIME_VERSION,
             **hardware,
         }
 
@@ -391,7 +395,7 @@ class LlmSpoke(BaseSpoke):
             return await self.get_status()
         if command_type == "LLM_START_RUNTIME":
             return await self._start_runtime()
-        if command_type in ("LLM_COMPLETE", "LLM_QUALIFY", "LLM_PREPARE", "LLM_ACTIVATE") and self._startup and not self._startup.done():
+        if command_type in ("LLM_COMPLETE", "LLM_CHAT", "LLM_QUALIFY", "LLM_PREPARE", "LLM_ACTIVATE") and self._startup and not self._startup.done():
             return {"status": "ERROR", "code": "busy"}
         if command_type == "LLM_PREPARE":
             from core.src.llm_candidates import CANDIDATES
@@ -454,12 +458,27 @@ class LlmSpoke(BaseSpoke):
         if command_type == "GET_VERSION":
             return {"status": "SUCCESS", "version": await asyncio.to_thread(
                 lambda: (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip())}
-        if command_type != "LLM_COMPLETE":
+        if command_type not in ("LLM_COMPLETE", "LLM_CHAT"):
             return {"status": "ERROR", "code": "unsupported_command"}
         if self._stopping or self._job is not None:
             return {"status": "ERROR", "code": "busy"}
         if not self._service_started:
             return {"status": "ERROR", "code": "runtime_unavailable"}
+        if command_type == "LLM_CHAT":
+            if self._runtime_version != CHAT_RUNTIME_VERSION:
+                return {"status": "ERROR", "code": "unsupported_chat"}
+            model, digest, sampling = data.get("model"), data.get("digest"), data.get("options", {})
+            try:
+                messages, tools = await asyncio.to_thread(native_request, data.get("chat"))
+            except SchemaValidatorUnavailable:
+                return {"status": "ERROR", "code": "schema_validator_unavailable"}
+            except (TypeError, ValueError, RecursionError):
+                return {"status": "ERROR", "code": "invalid_request"}
+            if not isinstance(model, str) or not isinstance(digest, str) or not valid_sampling(sampling):
+                return {"status": "ERROR", "code": "invalid_request"}
+            job = self._job = asyncio.create_task(self._chat(messages, tools, model, digest, sampling))
+            job.add_done_callback(self._release)
+            return await asyncio.shield(job)
         prompt, model, digest = (data.get(key) for key in ("prompt", "model", "digest"))
         output_format = data.get("format", "text")
         sampling = data.get("options", {})
@@ -482,6 +501,42 @@ class LlmSpoke(BaseSpoke):
             if self._preparation_job is job:
                 self._preparation_job = None
             self._provision_phase = None
+
+    async def _chat(self, messages, tools, model, digest, sampling):
+        """Run one nonstreaming native chat on the pinned local artifact."""
+        try:
+            installed = await self._available_models()
+        except RuntimeVersionMismatch:
+            return {"status": "ERROR", "code": "runtime_version_mismatch"}
+        except (OSError, ValueError, http.client.HTTPException):
+            return {"status": "ERROR", "code": "runtime_unavailable"}
+        if installed.get(model) != digest:
+            return {"status": "ERROR", "code": "model_unavailable"}
+        body = {"model": model, "messages": messages, "stream": False, "think": False,
+                "truncate": False, "shift": False,
+                "options": {"num_predict": DEFAULT_NUM_PREDICT, **sampling, "num_gpu": 0}}
+        if tools:
+            body["tools"] = tools
+        try:
+            result = await asyncio.to_thread(ollama_request, "/api/chat", body, INFERENCE_TIMEOUT)
+            if result.get("done_reason") == "length":
+                return {"status": "ERROR", "code": "truncated_response"}
+            message = openai_message(result, model, tools)
+        except TimeoutError:
+            return {"status": "ERROR", "code": "inference_timeout"}
+        except ValueError as exc:
+            # Only classify known fixed runtime phrases; never log or return the body.
+            detail = str(exc).lower()
+            if "prompt is longer than the context length currently available" in detail:
+                return {"status": "ERROR", "code": "context_too_large"}
+            if "does not support tools" in detail:
+                return {"status": "ERROR", "code": "tools_unsupported"}
+            return {"status": "ERROR", "code": "inference_failed"}
+        except (TypeError, RecursionError, http.client.HTTPException, OSError):
+            return {"status": "ERROR", "code": "inference_failed"}
+        metrics = {key: result[key] for key in ("prompt_eval_count", "eval_count")
+                   if type(result.get(key)) is int and 0 <= result[key] < 2**53}
+        return {"status": "SUCCESS", "message": message, "metrics": metrics}
 
     async def _complete(self, prompt, model, digest, output_format, sampling=None):
         """Recheck the pinned model immediately before calling local inference."""
