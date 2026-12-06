@@ -155,6 +155,9 @@ requires those client updates to generate this traffic.
 
 ## Notable behaviors & gotchas
 
+- **Linux terminal dashboard:** `PHY` and `Adapter` describe the hardware selected by the effective simulation transport, including the USB hint, rather than a management/default-route NIC.
+  A present wired simulation adapter shows `ethernet` even before DHCP or a default route. Missing matching hardware shows `unknown` and `-`; gateway reachability is reported separately.
+
 - **lm-spoke is relay-only for Proxmox** — `proxmox_deploy.py` ingests telemetry + builds `relay_payload` (per-host `provision` diagnostic with `cs_enabled`/`loop_running`/`auto_provision_on`/`reason`/`halt`); the brain is `pxmx/agent/src/usb_provision.py`.
 - **Client API port 8080** (was 8000) — at the time, the hub owned :8000 in hub mode; a second bind failed with `[Errno 98]` and crash-looped `lm-cs`. The hub has since moved to unified :443, but cs stays on 8080. Installer migrates stale `.env`.
 - **Two flags trap** — tenant `usb_auto_provision` toggle ≠ per-agent `client_simulation.enabled`; the provision loop only spawns on the latter (the "enabled but nothing provisions" root cause).
