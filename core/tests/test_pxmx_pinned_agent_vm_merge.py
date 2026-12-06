@@ -59,7 +59,7 @@ def test_no_tid_returns_data_unchanged():
 
 def test_no_pinned_agents_for_tenant_returns_data_unchanged():
     hub = _FakeHub(
-        agent_config={"agent-ra-1": {"client_simulation": {"tenant_id": "ra"}}},
+        agent_config={"agent-ra-1": {"client_simulation": {"tenant_id": "ra", "tenant_pinned": True}}},
         agent_spokes={"agent-ra-1": "shared-pxmx"},
         responses={},
     )
@@ -74,8 +74,8 @@ def test_pinned_host_vms_unioned_in_unconditionally():
     added back unconditionally."""
     filtered = {"vms": [_vm(1)]}  # only the on-subnet VM survived _filter_tenant
     hub = _FakeHub(
-        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default"}},
-                      "agent-ra-1": {"client_simulation": {"tenant_id": "ra"}}},
+        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default", "tenant_pinned": True}},
+                      "agent-ra-1": {"client_simulation": {"tenant_id": "ra", "tenant_pinned": True}}},
         agent_spokes={"agent-default-1": "shared-pxmx", "agent-ra-1": "shared-pxmx"},
         responses={("shared-pxmx", "PXMX_LIST_VMS", "agent-default-1"):
                    {"vms": [_vm(1), _vm(2), _vm(3)]}},
@@ -90,7 +90,7 @@ def test_restricted_to_visible_spokes():
     merge must never widen spoke-level tenant visibility."""
     filtered = {"vms": []}
     hub = _FakeHub(
-        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default"}}},
+        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default", "tenant_pinned": True}}},
         agent_spokes={"agent-default-1": "other-pxmx"},
         responses={("other-pxmx", "PXMX_LIST_VMS", "agent-default-1"): {"vms": [_vm(9)]}},
     )
@@ -101,7 +101,7 @@ def test_restricted_to_visible_spokes():
 def test_visible_spokes_none_means_no_restriction():
     filtered = {"vms": []}
     hub = _FakeHub(
-        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default"}}},
+        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default", "tenant_pinned": True}}},
         agent_spokes={"agent-default-1": "any-pxmx"},
         responses={("any-pxmx", "PXMX_LIST_VMS", "agent-default-1"): {"vms": [_vm(9)]}},
     )
@@ -114,7 +114,7 @@ def test_dedupe_by_unique_id_against_already_filtered_vm():
     pinned-agent query must not be duplicated."""
     filtered = {"vms": [_vm(1)]}
     hub = _FakeHub(
-        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default"}}},
+        agent_config={"agent-default-1": {"client_simulation": {"tenant_id": "default", "tenant_pinned": True}}},
         agent_spokes={"agent-default-1": "shared-pxmx"},
         responses={("shared-pxmx", "PXMX_LIST_VMS", "agent-default-1"): {"vms": [_vm(1), _vm(2)]}},
     )
@@ -130,7 +130,7 @@ def test_pinned_agent_queried_by_wire_name_not_guid():
     guid = "c3b11aff-5f63-4ed2-ac98-9bca95bf78d5"
     filtered = {"vms": [_vm(1)]}
     hub = _FakeHub(
-        agent_config={guid: {"client_simulation": {"tenant_id": "default"}}},
+        agent_config={guid: {"client_simulation": {"tenant_id": "default", "tenant_pinned": True}}},
         agent_spokes={guid: "shared-pxmx"},
         responses={("shared-pxmx", "PXMX_LIST_VMS", "mipbe-ssplm-pxmx01"):
                    {"payload": {"data": {"vms": [_vm(1), _vm(2), _vm(3)]}}},
@@ -148,7 +148,7 @@ def test_pinned_agent_request_prefers_telemetry_cache():
     for the agent's cached telemetry rather than a live 10-15s PVE query."""
     sent = []
     hub = _FakeHub(
-        agent_config={"ag1": {"client_simulation": {"tenant_id": "central"}}},
+        agent_config={"ag1": {"client_simulation": {"tenant_id": "central", "tenant_pinned": True}}},
         agent_spokes={"ag1": "cs-spoke"},
         responses={},
     )
@@ -181,8 +181,8 @@ def test_hosts_pinned_to_legacy_twin_tenants_stay_apart(monkeypatch):
     import access
     monkeypatch.setattr(access, "_AMBIGUOUS_TENANT_IDS", frozenset({"acme"}))
     hub = _FakeHub(
-        agent_config={"a1": {"client_simulation": {"tenant_id": "ACME"}},
-                      "b1": {"client_simulation": {"tenant_id": "BETA"}}},
+        agent_config={"a1": {"client_simulation": {"tenant_id": "ACME", "tenant_pinned": True}},
+                      "b1": {"client_simulation": {"tenant_id": "BETA", "tenant_pinned": True}}},
         agent_spokes={"a1": "shared-pxmx", "b1": "shared-pxmx"},
         responses={("shared-pxmx", "PXMX_LIST_VMS", "a1"): {"vms": [_vm(1)]},
                    ("shared-pxmx", "PXMX_LIST_VMS", "b1"): {"vms": [_vm(2)]}},

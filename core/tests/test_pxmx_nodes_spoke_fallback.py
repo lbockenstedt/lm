@@ -67,7 +67,7 @@ class _Hub(WarmCacheMixin):
             self.state.system_state.setdefault("agent_config", {})[aid] = {
                 "agent_id": aid,
                 "hostname": oh["hostname"],
-                "client_simulation": {"tenant_id": oh.get("tenant", "")},
+                "client_simulation": {"tenant_id": oh.get("tenant", ""), "tenant_pinned": True},
             }
             self.heartbeat.last_seen[f"{oh.get('spoke', 'sp-' + aid)}:{aid}"] = \
                 oh.get("last_seen", 100.0)
@@ -282,7 +282,8 @@ def test_admin_unscoped_nodes_cached_under_all_key():
 
 def test_fresh_cached_nodes_served_without_relay():
     hub = _Hub(bound_spoke="pxmx-acme", global_spoke="pxmx-global")
-    hub.seed_warm("pxmx_nodes", "acme", {"nodes": [{"node": "cached-pve", "status": "online"}]})
+    hub.seed_warm("pxmx_nodes", "acme", {
+        "nodes": [{"node": "cached-pve", "status": "online", "spoke_id": "pxmx-acme"}]})
     c = _build(hub, admin=True, tenant="acme")
     body = c.get("/api/pxmx/nodes?tenant=acme").json()
     assert [n["node"] for n in body["nodes"]] == ["cached-pve"]
@@ -295,7 +296,9 @@ def test_spoke_down_serves_stale_warm_cache():
     last-known nodes are served (stale) instead of an empty list — mirroring the
     VM tab so the Overview doesn't blank while VMs render from their cache."""
     hub = _Hub(bound_spoke=None, global_spoke=None)
-    hub.seed_warm("pxmx_nodes", "acme", {"nodes": [{"node": "pve1", "status": "online"}]},
+    hub.state.system_state["module_metadata"] = {"pxmx-acme": {"tenant_id": "acme"}}
+    hub.seed_warm("pxmx_nodes", "acme", {
+        "nodes": [{"node": "pve1", "status": "online", "spoke_id": "pxmx-acme"}]},
                   age=STALE_AFTER_S + 60)
     c = _build(hub, admin=True, tenant="acme")
     r = c.get("/api/pxmx/nodes?tenant=acme")
@@ -309,7 +312,8 @@ def test_spoke_down_serves_stale_warm_cache():
 def test_live_fetch_failure_falls_back_to_warm_cache():
     """A live GET_NODE_STATS timeout serves stale nodes rather than a 500."""
     hub = _Hub(bound_spoke="pxmx-acme", raise_on_relay=True)
-    hub.seed_warm("pxmx_nodes", "acme", {"nodes": [{"node": "pve1", "status": "online"}]}, age=300)
+    hub.seed_warm("pxmx_nodes", "acme", {
+        "nodes": [{"node": "pve1", "status": "online", "spoke_id": "pxmx-acme"}]}, age=300)
     c = _build(hub, admin=True, tenant="acme")
     r = c.get("/api/pxmx/nodes?tenant=acme")
     assert r.status_code == 200
