@@ -146,7 +146,7 @@ class _StubHub(UpdatePipelineMixin):
         self.hub_update_calls.append(("git", hub_root, repo_url, branch))
         return False
 
-    async def _download_update(self, hub_root, repo_url, branch):
+    async def _download_update(self, hub_root, repo_url, branch, target_commit=None):
         # See _git_update. This one matters especially: unstubbed it downloaded
         # the live lm tarball and copytree'd it over the developer's working
         # tree, destroying uncommitted edits (lm#490). force=True makes
@@ -221,6 +221,37 @@ async def test_force_reaches_hub_self_update_and_it_stays_stubbed(patched_clock)
     assert os.path.abspath(hub_root) == repo_root, (
         "hub_root is derived from __file__, so it resolves to this very "
         "checkout — which is why an unstubbed update overwrote it")
+
+
+@pytest.mark.asyncio
+async def test_tarball_update_records_selected_commit(monkeypatch, patched_clock):
+    """A later branch advance must not change the recorded installed commit."""
+    hub = _StubHub(remote_tip="b" * 40)
+    target = "a" * 40
+    downloaded = []
+
+    async def local_commit():
+        return "unknown"
+
+    async def remote_commit(repo_url=None, branch=None):
+        return target
+
+    async def download(root, repo, branch, target_commit=None):
+        downloaded.append(target_commit)
+        return True
+
+    hub.get_local_commit = local_commit
+    hub.get_remote_commit = remote_commit
+    hub._download_update = download
+    hub._gate_allows_restart_now = lambda: False
+    hub._request_watchdog_restart = lambda *a, **k: None
+    monkeypatch.setattr(update_pipeline, "clear_pending", lambda: None)
+    monkeypatch.setattr(update_pipeline.subprocess, "Popen", lambda *a, **k: None)
+    await hub.perform_update()
+    assert downloaded == [target]
+    assert hub.state.get_global_config()["last_update_commit"] == target
+    await hub.perform_update()
+    assert downloaded == [target]
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,10 @@ install type was mis-detected, and the safe response is to decline the update
 rather than clobber the tree.
 """
 
+import io
 import os
+import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,3 +88,80 @@ async def test_non_git_install_is_still_allowed_past_the_guard(tmp_path):
         str(tmp_path), "not-a-github-url", "main")
     assert result is False
     assert hub.probed == [str(tmp_path)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", ["a" * 40, "b" * 64])
+async def test_tarball_installs_the_selected_commit(tmp_path, monkeypatch, commit):
+    """The branch can advance without changing which archive gets installed."""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        content = b"selected commit"
+        member = tarfile.TarInfo(f"lm-{commit}/file.txt")
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    urls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url):
+            urls.append(url)
+            return SimpleNamespace(status_code=200, content=data.getvalue())
+
+    monkeypatch.setattr("update_pipeline.httpx.AsyncClient", Client)
+    hub = _Hub(is_git=False)
+    assert await hub._download_update(str(tmp_path), "https://github.com/example/lm.git",
+                                      "main", target_commit=commit)
+    assert urls == [f"https://github.com/example/lm/archive/{commit}.tar.gz"]
+    assert (tmp_path / "file.txt").read_bytes() == b"selected commit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [None, "unknown", "main", "abc", "A" * 40])
+async def test_tarball_without_exact_commit_makes_no_request(tmp_path, monkeypatch, commit):
+    """Unknown identities must not install a moving branch."""
+    def fail_request(*args, **kwargs):
+        raise AssertionError("unexpected network request")
+
+    monkeypatch.setattr("update_pipeline.httpx.AsyncClient", fail_request)
+    hub = _Hub(is_git=False)
+    assert not await hub._download_update(str(tmp_path), "https://github.com/example/lm.git",
+                                          "main", target_commit=commit)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_tarball_with_wrong_root_does_not_change_install(tmp_path, monkeypatch):
+    """Reject an archive whose top-level directory identifies another commit."""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        member = tarfile.TarInfo(f"lm-{'b' * 40}/file.txt")
+        member.size = 3
+        archive.addfile(member, io.BytesIO(b"bad"))
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url):
+            return SimpleNamespace(status_code=200, content=data.getvalue())
+
+    monkeypatch.setattr("update_pipeline.httpx.AsyncClient", Client)
+    hub = _Hub(is_git=False)
+    assert not await hub._download_update(str(tmp_path), "https://github.com/example/lm.git",
+                                          "main", target_commit="a" * 40)
+    assert not list(tmp_path.iterdir())
