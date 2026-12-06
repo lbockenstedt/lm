@@ -16,6 +16,7 @@ from update_recovery import (
     DEFAULT_TREE_LIST,
     add_bad_commit,
     add_bad_version,
+    clear_bad_versions_older_than,
     clear_pending,
     is_bad_commit,
     is_version_bad,
@@ -176,6 +177,27 @@ def test_bad_versions_and_commits_are_separate_registries(tmp_path):
     # a version is not a commit and vice versa
     assert is_bad_commit("1.0.9", state_dir=state) is False
     assert is_version_bad("abc123", state_dir=state) is False
+
+
+# ── clear_bad_versions_older_than ──────────────────────────────────────────
+
+@pytest.mark.parametrize("sha_val", ["a" * 40, "a" * 64, "1" * 40])
+def test_clear_preserves_sha_ids(sha_val, tmp_path):
+    state = str(tmp_path / "st")
+    add_bad_version("1.0.9", state_dir=state)
+    add_bad_version("1.0.10", state_dir=state)
+    add_bad_version(sha_val, state_dir=state)
+    removed = clear_bad_versions_older_than("1.0.10", state_dir=state)
+    assert removed == 1
+    remaining = read_bad_versions(state_dir=state)
+    assert remaining == {sha_val, "1.0.10"}
+
+
+def test_clear_tolerates_non_string_registry_entries(tmp_path):
+    """Malformed legacy entries do not stop cleanup of otherwise valid data."""
+    (tmp_path / "bad_versions.json").write_text(json.dumps({"versions": [42, "a" * 40]}))
+    assert clear_bad_versions_older_than("1.0.10", state_dir=str(tmp_path)) == 1
+    assert read_bad_versions(state_dir=str(tmp_path)) == {"a" * 40}
 
 
 # ── prune ──────────────────────────────────────────────────────────────────
