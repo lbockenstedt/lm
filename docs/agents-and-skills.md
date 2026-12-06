@@ -169,8 +169,8 @@ Where it applies:
 ## The model policy
 
 `.github/model-policy.json` says which Copilot model and effort each role
-uses, so CLI sessions and AB climb the same ladder. It is fleet-owned (edit
-only in lm) and synced to every repo with the rules.
+uses. CLI sessions try suitable local resources first, then share AB's cloud
+ladder. It is fleet-owned (edit only in lm) and synced to every repo.
 
 - **`effort`**: `medium` for every role. Measured Nov 2026: about 80% of this
   Mac's Opus spend was at max effort, and low effort is not a usable rung
@@ -178,12 +178,16 @@ only in lm) and synced to every repo with the rules.
   Sonnet at low passed none).
 - **`coordinator`**: the interactive session's model. It plans, scopes,
   reviews every diff, runs the tests and commits; it does not code.
-- **`coding.ladder`**: cheapest first: Haiku 5.5 (`cloud-coder`), Sonnet 5.5
+- **`coding.ladder`**: cloud fallback for local CLI sessions; suitable local
+  agents run first, including bounded review fixes. Use configured agents
+  and their model pool across available hosts, not only localhost.
+  AB's cloud routing is unchanged. The cloud rungs, cheapest first:
+  Haiku 5.5 (`cloud-coder`), Sonnet 5.5
   (`cloud-coder-plus`), then Opus 5.5. Climb one rung only when the tests
   still fail. On three real fleet fixes with a precise spec, Haiku passed 2
   (about $0.02 each), Opus and GPT-5.6-sol 1 each (about $0.40), and Sonnet
-  came closest on the hardest (37 of 39 tests). Review findings are fixed
-  on the same ladder: the critique goes to `cloud-coder` (or to
+  came closest on the hardest (37 of 39 tests). Suitable CLI review fixes try `local-coder` first.
+  Otherwise, or in AB, the critique goes to `cloud-coder` (or to
   `cloud-coder-plus` when it wrote the change), which climbs one rung when
   the same finding comes back. The coordinator fixes only edits of 5 lines
   or fewer, design, security, auth, tenant or credential code, or after
