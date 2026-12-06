@@ -67,7 +67,7 @@ class _Hub(WarmCacheMixin):
             self.state.system_state.setdefault("agent_config", {})[aid] = {
                 "agent_id": aid,
                 "hostname": oh["hostname"],
-                "client_simulation": {"tenant_id": oh.get("tenant", "")},
+                "client_simulation": {"tenant_id": oh.get("tenant", ""), "tenant_pinned": True},
             }
             self.heartbeat.last_seen[f"{oh.get('spoke', 'sp-' + aid)}:{aid}"] = \
                 oh.get("last_seen", 100.0)

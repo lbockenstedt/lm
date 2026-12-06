@@ -163,10 +163,13 @@ def test_same_hostname_does_not_merge_distinct_installations(hub, kind):
 
 
 @pytest.mark.parametrize("kind", ["nodes", "vms"])
-def test_parent_reassignment_overrides_old_inherited_tenant(hub, kind):
+@pytest.mark.parametrize("marker", [False, None, "true", 1])
+def test_parent_reassignment_overrides_old_inherited_tenant(hub, kind, marker):
     """An unpinned inherited value is not a permanent grant to the previous tenant."""
     cfg = hub.state.system_state["agent_config"]["host-guid"]["client_simulation"]
-    cfg.update(tenant_id="reader", tenant_pinned=False)
+    cfg.update(tenant_id="reader", tenant_pinned=marker)
+    if marker is None:
+        cfg.pop("tenant_pinned")
     _seed(hub, "reader", {
         "node": "host", "agent_id": "owner-host", "spoke_id": "bridge", "vmid": 100,
     }, kind)
@@ -174,6 +177,7 @@ def test_parent_reassignment_overrides_old_inherited_tenant(hub, kind):
     response = _client(hub).get(f"/api/pxmx/{kind}?tenant=reader")
 
     assert response.json()[kind] == []
+    assert hub.calls == []
 
 
 @pytest.mark.parametrize("kind", ["nodes", "vms"])

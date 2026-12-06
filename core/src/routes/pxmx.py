@@ -1342,7 +1342,7 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
             return False
         binding = raw_tenant_id((metadata.get(parent, {}) or {}).get("tenant_id"))
         cfg = (configs.get(apk, {}) or {}).get("client_simulation") or {}
-        pin = raw_tenant_id(cfg.get("tenant_id")) if cfg.get("tenant_pinned") is not False else ""
+        pin = raw_tenant_id(cfg.get("tenant_id")) if cfg.get("tenant_pinned") is True else ""
         owner = pin or binding
         # An anonymous legacy row can use a dedicated/unbound source, but a
         # shared source requires an identifiable agent before exposing data.
@@ -1517,7 +1517,7 @@ async def _merge_pinned_agent_vms(hub, data, tid, visible_spokes, timeout=10.0, 
             continue
         # The agent's pinned tenant (blank when not pinned).
         cs_cfg = (cfg or {}).get("client_simulation") or {}
-        pin = cs_cfg.get("tenant_id") if cs_cfg.get("tenant_pinned") is not False else None
+        pin = cs_cfg.get("tenant_id") if cs_cfg.get("tenant_pinned") is True else None
         if not tenant_among(pin, [tid]):
             continue
         # The agent's spoke must be known and visible to the caller.
