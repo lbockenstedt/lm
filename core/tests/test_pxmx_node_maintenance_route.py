@@ -140,6 +140,8 @@ def test_node_list_is_fetched_live_not_trusted_from_cache():
 
 def test_unconnected_agent_is_not_routed_through_another_spoke():
     hub = _Hub()
+    hub.state.system_state["agent_config"] = {
+        "ag-1": {"client_simulation": {"tenant_id": "acme", "tenant_pinned": True}}}
     hub.agent_spoke = None
     r = _client(hub).post("/api/pxmx/server/maintenance?tenant=acme",
                           json={"node": "pve1", "enable": True})
