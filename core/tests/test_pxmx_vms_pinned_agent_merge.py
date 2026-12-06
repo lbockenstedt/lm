@@ -42,7 +42,7 @@ class _Hub(WarmCacheMixin):
                  other_agent="shared-agent-2", shared_spoke="pxmx-shared"):
         agent_config = {}
         if pinned_agent:
-            agent_config[pinned_agent] = {"client_simulation": {"tenant_id": pin}}
+            agent_config[pinned_agent] = {"client_simulation": {"tenant_id": pin, "tenant_pinned": True}}
         if other_agent:
             agent_config[other_agent] = {"client_simulation": {"tenant_id": ""}}
         self.state = _State(system_state={
