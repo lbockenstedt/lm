@@ -394,13 +394,20 @@ def test_concurrent_chat_preparations_only_start_one_job(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("invalid", [None, "spoke", "hub"])
-def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
-    """Only mutually authenticated spokes receive signed chat commands."""
+@pytest.mark.parametrize("invalid", [None, "spoke", "hub", "tls"])
+def test_chat_over_authenticated_websocket_rpc(monkeypatch, tmp_path, invalid):
+    """Only mutually authenticated spokes receive signed chat commands over verified TLS."""
+    import datetime
+    import ipaddress
     import secrets
+    import ssl
     from dataclasses import asdict
 
     import websockets
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
 
     monkeypatch.syspath_prepend(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
     from agent.src import llm_spoke
@@ -428,6 +435,32 @@ def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
         """Replace unrelated telemetry loops in the connection fixture."""
         await asyncio.Event().wait()
 
+    def certificate(key):
+        """Create a short-lived synthetic CA/server certificate for loopback."""
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "loopback")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(minutes=1))
+                .not_valid_after(now + datetime.timedelta(hours=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                               critical=False)
+                .sign(key, hashes.SHA256()))
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert_path, key_path = tmp_path / "ca.pem", tmp_path / "key.pem"
+    cert_path.write_bytes(certificate(key).public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    trust_path = cert_path
+    if invalid == "tls":
+        trust_path = tmp_path / "other-ca.pem"
+        trust_path.write_bytes(certificate(ec.generate_private_key(ec.SECP256R1())).public_bytes(
+            serialization.Encoding.PEM))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_path, key_path)
+
     async def run():
         """Exchange a chat after real mutual authentication on a loopback socket."""
         worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
@@ -450,6 +483,10 @@ def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
         spoke._heartbeat_thread_target = lambda *args: None
         spoke._log_relay_task = spoke._health_heartbeat_task = idle
         spoke._create_spoke_tasks = lambda ws: []
+        spoke._tls_verify = True
+        spoke._tls_verify_mode = "on"
+        spoke._tls_ca_cert = str(trust_path)
+        spoke._present_client_cert = lambda ctx: ctx
 
         # Use the real hub phases and key checks with synthetic persistent state.
         harness = Run(Script(overrides=BASE))
@@ -486,10 +523,15 @@ def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
             finally:
                 hub_finished.set()
 
-        async with websockets.serve(serve, "127.0.0.1", 0) as server:
-            spoke.hub_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with websockets.serve(serve, "127.0.0.1", 0, ssl=tls) as server:
+            spoke.hub_url = f"wss://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             client = asyncio.create_task(spoke._connect_and_serve())
             try:
+                if invalid == "tls":
+                    with pytest.raises(ssl.SSLCertVerificationError):
+                        await asyncio.wait_for(client, 10)
+                    assert not auth_hub.active_connections and not rpc.sent
+                    return
                 if invalid:
                     await asyncio.wait_for(client, 10)
                     await asyncio.wait_for(hub_finished.wait(), 10)
@@ -660,6 +702,40 @@ def test_full_hub_middleware_accepts_user_bearer_only_in_own_tenant(monkeypatch,
     assert client.post(path, json=payload, headers=headers).status_code == 200
     assert hub.llm_pool.complete.await_count == 1
     assert hub.llm_pool.complete.await_args.args[0] == "tenant-a"
+
+
+def test_issued_api_token_can_call_chat_and_obeys_rotation_and_revocation(monkeypatch, tmp_path):
+    """A real LM API token works for chat, then stops working when rotated or revoked."""
+    import api as api_mod
+    from test_auth_session_security import _build
+
+    monkeypatch.setattr(api_tokens, "_access", {})
+    monkeypatch.setattr(api_tokens, "_refresh", {})
+    user = {"auth_type": "local", "password_hash": api_mod._hash_password("test-password"),
+            "permissions": {"edit": True}, "tenants": ["tenant-a"], "protected": False}
+    client, hub = _build(users={"fixture": user}, tmp_path=tmp_path)
+    hub.state.get_tenant = lambda tenant: tenant == "tenant-a"
+    hub.llm_pool = SimpleNamespace(complete=AsyncMock(return_value={
+        "status": "SUCCESS", "model": JOB["model"], "message": {"role": "assistant", "content": "ok"}}))
+    issued = client.post("/auth/token", json={"username": "fixture", "password": "test-password",
+                                               "name": "CLI integration"})
+    assert issued.status_code == 200
+    pair = issued.json()
+    path = "/api/llm/openai/tenant-a/v1/chat/completions"
+    payload = {"model": "task:coding", **CHAT}
+    headers = {"Authorization": "Bearer " + pair["access_token"]}
+    assert client.post(path, json=payload, headers=headers).status_code == 200
+    assert client.post(path, json=payload, headers={
+        "Authorization": "Bearer " + pair["refresh_token"]}).status_code == 401
+    refreshed = client.post("/auth/token/refresh", json={"refresh_token": pair["refresh_token"]})
+    assert refreshed.status_code == 200
+    assert client.post(path, json=payload, headers=headers).status_code == 401
+    headers = {"Authorization": "Bearer " + refreshed.json()["access_token"]}
+    assert client.post(path, json=payload, headers=headers).status_code == 200
+    tokens = client.get("/auth/tokens", headers=headers).json()["tokens"]
+    assert len(tokens) == 1
+    assert client.post("/auth/token/revoke", json={"id": tokens[0]["id"]}, headers=headers).json()["status"] == "ok"
+    assert client.post(path, json=payload, headers=headers).status_code == 401
 
 
 @pytest.mark.parametrize("stream", [False, True])

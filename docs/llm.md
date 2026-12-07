@@ -174,7 +174,8 @@ default-tool CLI `view` round trip through the hub, an in-process worker and
 Ollama 0.40.16/Gemma; it simulated worker status and transport. A CPU-mode
 local run also completed `view` with all 19 default tools through loopback
 mutual authentication and signed WebSocket RPC at a 32,768-token context; its
-hub state and inventory were synthetic. Deployed Linux workers and production
+hub state and inventory were synthetic. A separate loopback test also uses
+verified TLS and synthetic certificates. Deployed Linux workers and production
 TLS still need qualification.
 
 Both nonstreaming responses and SSE are supported, but SSE is **buffered**:
