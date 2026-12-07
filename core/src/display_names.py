@@ -7,6 +7,39 @@ one-liner leaked UUIDs to the UI. Route name lookups through here instead.
 """
 
 
+def agent_name_to_guid(agent_config, agent_info):
+    """``{raw agent name: guid}`` built from persisted ``agent_config``
+    (hostname / display_name) and in-memory ``agent_info`` (agent_id).
+    Only keys whose own id differs from the name (i.e. guid-migrated) count,
+    and a name claimed by two different guids is dropped as ambiguous rather
+    than guessed. Pure for unit tests."""
+    # Name -> guid map, plus names seen with more than one guid.
+    found = {}
+    ambiguous = set()
+
+    def _add(name, guid):
+        """Record ``name`` -> ``guid``, marking the name ambiguous if it maps to another guid."""
+        # Ignore empty values and ids that are not migrated (name equals guid).
+        if not name or not guid or name == guid:
+            return
+        # A second, different guid for the same name makes it ambiguous.
+        if found.get(name, guid) != guid:
+            ambiguous.add(name)
+        found[name] = guid
+
+    # Names from persisted agent config.
+    for guid, cfg in (agent_config or {}).items():
+        if isinstance(cfg, dict):
+            for field in ("agent_id", "hostname", "display_name"):
+                _add(cfg.get(field), guid)
+    # Names from live agent info.
+    for guid, info in (agent_info or {}).items():
+        if isinstance(info, dict):
+            _add(info.get("agent_id"), guid)
+    # Drop ambiguous names.
+    return {n: g for n, g in found.items() if n not in ambiguous}
+
+
 def node_name(system_state, node_id, agent_info=None) -> str:
     """Friendly name for a spoke or relayed-agent id, else the id itself.
 
