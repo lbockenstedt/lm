@@ -859,26 +859,8 @@ async def fetch_user_groups_via_app(cfg: OidcConfig, oid: str,
 
 # ── user provisioning + re-sync ─────────────────────────────────────────────
 
-def provision_or_sync_entra_user(hub, oid: str, email: str, name: str,
-                                 member_of: list, allowed_group: str = "") -> dict:
-    """Auto-provision (first Entra login) or re-sync (every login) the LM user
-    record from Entra group membership.
-
-    * ``user_id`` is the Entra ``oid`` (stable; the email can change). Stored
-      on the record alongside ``email``/``name`` for display.
-    * ``groups``+``tenants`` are re-derived from the directory membership each
-      login via :func:`access.groups_and_tenants_for_membership` — the source
-      of truth for an Entra-provisioned user.
-    * When the derived set changed since last login, the record is updated +
-      persisted + the user's live sessions invalidated (so a dropped group /
-      tenant takes effect immediately, not at the 8h session TTL).
-    * ``allowed_group`` (if set) restricts who may log in: a user not a member
-      is refused (:class:`OidcError`) before any record is written.
-
-    Returns the (possibly updated) user record. Never touches the protected
-    admin (``ensure_admin_lockout`` keeps it tenantless/local; an Entra user
-    can't collide with it because the admin's id is a chosen username, not an
-    Entra ``oid``)."""
+def _entra_membership(hub, member_of, allowed_group):
+    """Validate the login gate and derive the current LM groups and tenants."""
     # allowed_group gate — refuse before provisioning. Distinguish the two real
     # failure modes so the operator can act: (a) the hub read 0 groups for the
     # user — the id_token carried no `groups` claim (Entra's default until Token
@@ -909,8 +891,33 @@ def provision_or_sync_entra_user(hub, oid: str, email: str, name: str,
             "entry must be the group's OBJECT ID (a UUID), not its display name."
         )
 
-    # Derive LM groups and tenants from the membership.
-    group_ids, tenant_ids = groups_and_tenants_for_membership(hub, member_of)
+    return groups_and_tenants_for_membership(hub, member_of)
+
+
+def entra_sync_targets(hub, oid, member_of, allowed_group):
+    """Identify a changed identity under the same lock used by token issuance."""
+    groups, tenants = _entra_membership(hub, member_of, allowed_group)
+    existing = (hub.state.system_state.get("users") or {}).get(oid)
+    changed = (existing is None or existing.get("auth_type") != "entra"
+               or existing.get("groups", []) != groups
+               or existing.get("tenants", []) != tenants)
+    return ([oid] if changed else []), []
+
+
+def provision_or_sync_entra_user(hub, oid: str, email: str, name: str,
+                                 member_of: list, allowed_group: str = "",
+                                 *, _token_guarded=False) -> dict:
+    """Provision or re-sync an Entra user from its verified group membership.
+
+    The stable Entra oid is the user ID. Directory groups determine the LM
+    groups and tenant grants; a change invalidates sessions. When durable API
+    tokens are enabled the caller must first revoke affected families under
+    the identity lock, and retain that lock through session issuance.
+    """
+    import api_tokens
+    if api_tokens._durable_enabled and not _token_guarded:
+        raise RuntimeError("Entra provisioning requires the API token identity guard")
+    group_ids, tenant_ids = _entra_membership(hub, member_of, allowed_group)
     # Look up the user's existing record.
     users = hub.state.system_state.setdefault("users", {})
     now = time.time()
@@ -935,7 +942,8 @@ def provision_or_sync_entra_user(hub, oid: str, email: str, name: str,
                     oid, group_ids, tenant_ids)
         return record
     # Re-sync: replace the directory-derived sets if they changed.
-    changed = (existing.get("groups", []) != group_ids
+    changed = (existing.get("auth_type") != "entra"
+               or existing.get("groups", []) != group_ids
                or existing.get("tenants", []) != tenant_ids)
     # Update the record with the latest directory data.
     existing["groups"] = group_ids
@@ -949,11 +957,8 @@ def provision_or_sync_entra_user(hub, oid: str, email: str, name: str,
         hub.state._mark_dirty()
         # Reuse the hub's session-invalidation helper so a dropped group/tenant
         # takes effect immediately (matches every other perm/tenant change).
-        try:
-            from api import _invalidate_user_sessions
-            _invalidate_user_sessions(hub, oid)
-        except Exception:  # noqa: BLE001 — tests without api import
-            pass
+        from api import _invalidate_user_sessions
+        _invalidate_user_sessions(hub, oid, _skip_api_tokens=_token_guarded)
         logger.info("Entra re-synced user %s (groups=%s tenants=%s)",
                     oid, group_ids, tenant_ids)
     return existing

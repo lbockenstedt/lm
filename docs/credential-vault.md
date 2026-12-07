@@ -13,6 +13,11 @@ configured, otherwise a Fernet-encrypted blob in hub state) and, critically, are
 and the hub resolves the plaintext unattended at use-time. Canonical code:
 `core/src/cred_vault.py` (engine) and `core/src/routes/cred_vault.py` (routes).
 
+LM-issued LLM API keys are different: the new key is shown once to its owner.
+Only its hash is stored, in the configured cloud vault or Fernet-encrypted on
+the hub when no cloud vault is enabled. No human vault passphrase is needed.
+See [LLM API keys](llm.md#openai-chat-adapter-for-copilot-cli) for recovery.
+
 ## Concepts
 
 ### Buckets — one per tenant + the Global-Admin slot

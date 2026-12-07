@@ -17,6 +17,8 @@ import asyncio
 import re
 import time
 
+import api_tokens
+
 # Shared Hub helpers: HTTP error type, request, session invalidation, tenant access, logger.
 from api import (
     HTTPException, Request, _invalidate_user_sessions, access,
@@ -235,6 +237,15 @@ def register(app, hub, ctx):
         """Resolve the request's tenant, guard and scope for this caller (see
         :func:`directory_resolve`)."""
         return directory_resolve(hub, _session_user(request), request, data, write)
+
+    def _reauthorize_identity_write(request, data, expected):
+        """Recheck the middleware tier and directory target after waiting for the lock."""
+        sess = _session_user(request)
+        if not access.can_edit_shared(sess):
+            raise HTTPException(status_code=403, detail="Tenant admin required")
+        current = directory_resolve(hub, sess, request, data, write=True)
+        if current[:2] != expected:
+            raise HTTPException(status_code=409, detail="Directory target changed; retry")
 
     async def _relay(cmd: str, payload: dict, spoke_id: str):
         """Relay an LDAP_* command to the directory spoke and unwrap its data.
@@ -514,10 +525,12 @@ def register(app, hub, ctx):
             uid = str(data.get("uid") or "").strip()
             if not uid:
                 raise HTTPException(status_code=400, detail="uid is required")
-            # Delete it on the directory spoke.
-            result = await _relay("LDAP_DELETE_USER", {"tenant_slug": slug, "uid": uid},
-                                  _directory_spoke(tid))
-            _invalidate_user_sessions(hub, uid)  # kill any live hub session for it
+            async with api_tokens.principal_change(
+                    hub, [uid],
+                    authorize=lambda: _reauthorize_identity_write(request, data, (tid, slug))):
+                result = await _relay("LDAP_DELETE_USER", {"tenant_slug": slug, "uid": uid},
+                                      _directory_spoke(tid))
+                _invalidate_user_sessions(hub, uid, _skip_api_tokens=api_tokens._durable_enabled)
             return result
         # Pass HTTP errors through; anything else is logged and a 500.
         except HTTPException:
@@ -539,13 +552,13 @@ def register(app, hub, ctx):
             password = data.get("password")
             if not uid or not password:
                 raise HTTPException(status_code=400, detail="uid and password are required")
-            # Set it on the directory spoke.
-            result = await _relay("LDAP_SET_PASSWORD",
-                                  {"tenant_slug": slug, "uid": uid, "password": password},
-                                  _directory_spoke(tid))
-            # The directory credential changed → revoke any live hub session
-            # minted for this user so the old password can't keep authorizing.
-            _invalidate_user_sessions(hub, uid)
+            async with api_tokens.principal_change(
+                    hub, [uid],
+                    authorize=lambda: _reauthorize_identity_write(request, data, (tid, slug))):
+                result = await _relay("LDAP_SET_PASSWORD",
+                                      {"tenant_slug": slug, "uid": uid, "password": password},
+                                      _directory_spoke(tid))
+                _invalidate_user_sessions(hub, uid, _skip_api_tokens=api_tokens._durable_enabled)
             return result
         # Pass HTTP errors through; anything else is logged and a 500.
         except HTTPException:

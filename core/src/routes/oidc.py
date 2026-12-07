@@ -22,6 +22,7 @@ from __future__ import annotations
 from fastapi.responses import RedirectResponse, HTMLResponse
 # HTML escaping, so error text can never inject markup into the error page.
 import html as _html
+import api_tokens
 
 
 def _friendly_title(detail: str) -> str:
@@ -117,7 +118,7 @@ from api import (
 from security.oidc import (
     OidcError, discover, exchange_code, extract_member_groups,
     fetch_jwks, fetch_member_groups_via_graph, get_oidc_config,
-    provision_or_sync_entra_user, sign_state_cookie, verify_id_token,
+    provision_or_sync_entra_user, entra_sync_targets, sign_state_cookie, verify_id_token,
     verify_state_cookie, authorize_url, build_user_data,
     generate_client_cert, cert_thumbprint_x5t, fetch_directory_groups,
     fetch_user_groups_via_app, default_oidc_dir, clear_app_token_cache,
@@ -268,12 +269,20 @@ def register(app, hub, ctx):
             # Pick the best available email and display name from the claims.
             email = claims.get("email") or claims.get("preferred_username") or ""
             name = claims.get("name") or ""
-            # Create or update the local user from Entra, refusing if not in the allowed group.
-            user_record = provision_or_sync_entra_user(
-                hub, oid, email, name, member_of, cfg.allowed_group)
-            # Build the session data and record a session bound to the client IP.
-            user_data = build_user_data(hub, user_record, oid)
-            token = _record_session(hub, user_data, bind_ip=_client_ip(request))
+            # Keep provisioning and session issuance together with durable revocation.
+            def reauthorize():
+                """Reject a login verified against settings that changed while waiting."""
+                if vars(get_oidc_config(hub)) != vars(cfg):
+                    raise OidcError("SSO configuration changed; retry sign-in")
+
+            async with api_tokens.principal_change(
+                    hub, authorize=reauthorize, targets=lambda: entra_sync_targets(
+                        hub, oid, member_of, cfg.allowed_group)):
+                user_record = provision_or_sync_entra_user(
+                    hub, oid, email, name, member_of, cfg.allowed_group,
+                    _token_guarded=api_tokens._durable_enabled)
+                user_data = build_user_data(hub, user_record, oid)
+                token = _record_session(hub, user_data, bind_ip=_client_ip(request))
             # Send the browser to the app with the new session cookie.
             resp = RedirectResponse("/", status_code=302)
             resp.set_cookie(

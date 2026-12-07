@@ -1060,7 +1060,7 @@ class StateManager:
                 changed = True
 
         # Log when anything was changed.
-        if changed:
+        if changed and not getattr(self, "_preview_admin_lockout", False):
             logger.warning(
                 f"Anti-lockout: ensured admin/protected/no-tenant on '{first_uid}' "
                 f"and reconciled admin flags across all admin users"
