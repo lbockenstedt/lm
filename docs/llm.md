@@ -171,8 +171,11 @@ Schema validation is not authorization: retain the CLI's tool permission
 checks and qualify each model. A synthetic CLI test covers the default tool set
 through the adapter and a simulated worker. A local GPU run also completed a
 default-tool CLI `view` round trip through the hub, an in-process worker and
-Ollama 0.40.16/Gemma; it simulated worker status and transport. Deployed
-CPU workers and hub–spoke transport still need qualification.
+Ollama 0.40.16/Gemma; it simulated worker status and transport. A CPU-mode
+local run also completed `view` with all 19 default tools through loopback
+mutual authentication and signed WebSocket RPC at a 32,768-token context; its
+hub state and inventory were synthetic. Deployed Linux workers and production
+TLS still need qualification.
 
 Both nonstreaming responses and SSE are supported, but SSE is **buffered**:
 the worker completes the entire inference before the hub emits the response.
