@@ -578,8 +578,18 @@ async def revoke_durable(hub, user_id, family_id, authorize=None):
     async with _identity_lock:
         if authorize:
             authorize()
-        return await _durable_mutate(
-            hub, lambda: revoke(hub, user_id, family_id, _persist=False))
+
+        def revoke_family():
+            """Do not report a missing key while its store is unavailable."""
+            found = revoke(hub, user_id, family_id, _persist=False)
+            if not found:
+                from api_token_store import backend
+                if (_durable_store is None or _durable_store.hub is not hub or not _durable_store.ready
+                        or backend(hub) != _durable_store.binding):
+                    raise RuntimeError("LLM key storage is unavailable")
+            return found
+
+        return await _durable_mutate(hub, revoke_family, require_store=False)
 
 
 async def reset_llm_keys(hub, authorize):

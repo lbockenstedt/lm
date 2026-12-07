@@ -367,6 +367,45 @@ async def test_durable_token_routes_issue_refresh_and_revoke(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_token_revoke_route_during_llm_vault_outage(tmp_path, monkeypatch):
+    """Regular token revocation works; an unavailable LLM key is not reported missing."""
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        access, _, _ = await api_tokens.issue_pair_durable(hub, lambda: ("alice", {"user_id": "alice"}))
+        await api_tokens.issue_llm_key_durable(hub, lambda _: ("alice", {"user_id": "alice"}), "lab-a")
+        tokens = api_tokens.list_tokens("alice")
+        normal_id = next(item["id"] for item in tokens if item.get("scope") != "llm")
+        llm_id = next(item["id"] for item in tokens if item.get("scope") == "llm")
+
+        def unavailable(_hub):
+            raise RuntimeError("vault unavailable")
+
+        monkeypatch.setattr(api_token_store, "backend", unavailable)
+        with pytest.raises(RuntimeError):
+            await api_tokens.start_durable(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            headers = {"Authorization": f"Bearer {access}"}
+            response = await http.post("/auth/token/revoke", json={"id": llm_id}, headers=headers)
+            assert response.status_code == 503
+            response = await http.post("/auth/token/revoke", json={"id": normal_id}, headers=headers)
+            assert response.status_code == 200 and response.json()["status"] == "ok"
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
 async def test_llm_key_route_binds_tenant_and_requires_edit_access(tmp_path, monkeypatch):
     """Only an interactive authorized user can mint a tenant-bound key."""
     import httpx

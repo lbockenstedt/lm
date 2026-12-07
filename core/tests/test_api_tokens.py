@@ -575,6 +575,13 @@ async def test_unavailable_llm_vault_keeps_regular_tokens_available(tmp_path, mo
     hub.state.system_state = {"global_config": {}}
     await api_tokens.start_durable(hub)
     access, refresh, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    llm = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
+    llm_family = next(item["id"] for item in api_tokens.list_tokens("alice")
+                      if item.get("scope") == "llm")
+    api_tokens._durable_store.ready = False
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await api_tokens.revoke_durable(hub, "alice", llm_family)
+    api_tokens._durable_store.ready = True
 
     def unavailable(_hub):
         raise RuntimeError("vault unavailable")
@@ -585,9 +592,19 @@ async def test_unavailable_llm_vault_keeps_regular_tokens_available(tmp_path, mo
     assert api_tokens.bearer_session(_req(access))
     replacement, _, _ = await api_tokens.refresh_durable(hub, refresh)
     assert api_tokens.bearer_session(_req(replacement))
+    family = next(item["id"] for item in api_tokens.list_tokens("alice")
+                  if item.get("scope") != "llm")
+    assert await api_tokens.revoke_durable(hub, "alice", family)
+    assert api_tokens.bearer_session(_req(replacement)) is None
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await api_tokens.revoke_durable(hub, "alice", llm_family)
     with pytest.raises(RuntimeError, match="unavailable"):
         async with api_tokens.principal_change(hub, ["alice"]):
             pytest.fail("identity changed while LLM revocation could not be checked")
+    monkeypatch.undo()
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_req(replacement)) is None
+    assert api_tokens.bearer_session(_llm_req(llm))
 
 
 @pytest.mark.asyncio

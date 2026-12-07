@@ -473,7 +473,11 @@ def register(app, hub, ctx):
                         or current.get("user_id") != user_id):
                     raise HTTPException(status_code=401, detail="Not authenticated")
 
-            ok = await api_tokens.revoke_durable(hub, user_id, tid, authorize=authorize)
+            try:
+                ok = await api_tokens.revoke_durable(hub, user_id, tid, authorize=authorize)
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.exception("Unable to persist API token revocation")
+                raise HTTPException(status_code=503, detail="API token storage is unavailable") from exc
         else:
             ok = api_tokens.revoke(hub, user_id, tid)
         return {"status": "ok" if ok else "not_found"}

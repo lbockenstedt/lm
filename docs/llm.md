@@ -120,6 +120,8 @@ automatically and accumulate; their removal requires explicit confirmation.
 If the vault is temporarily unavailable, restore it and restart the hub to
 retry loading the existing keys. An interrupted revocation is completed on
 restart; a reset revokes all LLM keys instead.
+Ordinary API tokens can still be revoked while the LLM store is unavailable;
+LLM-key revocation returns an error until its store can be checked.
 
 Set the CLI's OpenAI provider base URL to
 `https://<hub>/api/llm/openai/<tenant>/v1`, its bearer token to the LM access
