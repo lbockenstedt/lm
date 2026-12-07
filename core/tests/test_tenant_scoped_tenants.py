@@ -386,7 +386,7 @@ async def test_delete_tenant_durably_revokes_affected_keys(tmp_path, monkeypatch
         "member": {"tenants": ["acme"]},
         "twin_member": {"tenants": ["ACME"]},
     }
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -441,7 +441,7 @@ async def test_create_tenant_rechecks_admin_after_waiting(tmp_path, monkeypatch)
     client, hub, holder = _build(_acme_record())
     holder.current = _global_admin()
     hub.state.data_dir = str(tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -485,7 +485,7 @@ async def test_tenant_edit_rechecks_scope_after_waiting(tmp_path, monkeypatch):
     client, hub, holder = _build(_acme_record())
     holder.current = _tenant_admin()
     hub.state.data_dir = str(tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -724,7 +724,7 @@ async def test_tenant_group_prune_requires_durable_revocation(
         return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
 
     hub.request_response = request_response
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()

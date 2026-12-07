@@ -167,7 +167,7 @@ async def test_vault_admin_rotation_requires_durable_token_revocation(
 
     monkeypatch.setattr(key_vault, "set_secret", set_secret)
     monkeypatch.setattr(security.oidc, "get_oidc_config", lambda _hub: None)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -202,7 +202,7 @@ async def test_durable_token_routes_issue_refresh_and_revoke(tmp_path, monkeypat
     import api_tokens
 
     client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -244,7 +244,7 @@ async def test_llm_key_route_binds_tenant_and_requires_edit_access(tmp_path, mon
     client, hub = _build(users, tmp_path=tmp_path)
     hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}, "lab-b": {"name": "B"}}}
     hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -300,7 +300,7 @@ async def test_llm_key_route_rechecks_live_permissions_after_waiting(tmp_path, m
     client, hub = _build(users, tmp_path=tmp_path)
     hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
     hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -343,7 +343,7 @@ async def test_llm_key_route_does_not_return_key_when_persistence_fails(tmp_path
     client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
     hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
     hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -359,12 +359,101 @@ async def test_llm_key_route_does_not_return_key_when_persistence_fails(tmp_path
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
             response = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
                                        cookies={"lm_session": cookie})
-        assert response.status_code == 500
+        assert response.status_code == 503
         assert "access_token" not in response.text
         assert not api_tokens._durable_store.ready
     finally:
         api_tokens._access.clear()
         api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_app_startup_enables_llm_keys(tmp_path, monkeypatch):
+    """The registered startup hook makes key creation available to a real session."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        start = next(callback for callback in client.app.router.on_startup
+                     if callback.__name__ == "_start_token_storage")
+        await start()
+        cookie = _mint_session(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                       cookies={"lm_session": cookie})
+        assert response.status_code == 200
+        assert response.json().get("access_token")
+        assert response.headers["cache-control"] == "no-store"
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_reset_requires_confirmed_interactive_admin(tmp_path, monkeypatch):
+    """Only a confirmed admin reset may revoke all LLM keys."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        key = await api_tokens.issue_llm_key_durable(
+            hub, lambda _tenant: ("admin", {"user_id": "admin"}), "lab-a")
+        request = type("Request", (), {"headers": {"Authorization": f"Bearer {key}"},
+                                       "url": type("URL", (), {
+                                           "path": "/api/llm/openai/lab-a/v1/models"})()})()
+        cookie = _mint_session(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            missing = await http.post("/auth/token/llm/reset", json={},
+                                      cookies={"lm_session": cookie})
+            assert missing.status_code == 400
+            assert api_tokens.bearer_session(request)
+            bearer = await http.post("/auth/token/llm/reset",
+                                     json={"revoke_all_llm_keys": True},
+                                     headers={"Authorization": f"Bearer {key}"})
+            assert bearer.status_code in (401, 403)
+            response = await http.post("/auth/token/llm/reset",
+                                       json={"revoke_all_llm_keys": True},
+                                       cookies={"lm_session": cookie})
+        assert response.status_code == 200
+        assert api_tokens.bearer_session(request) is None
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_key_tenant_list_excludes_other_and_shared_tenants(tmp_path):
+    """A tenant editor sees only issuable tenants and no shared tenant names."""
+    import httpx
+
+    users = {"editor": {"auth_type": "local", "permissions": {"edit": True}, "tenants": ["lab-a"]}}
+    client, hub = _build(users, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {
+        "lab-a": {"name": "Allowed"}, "lab-b": {"name": "Private"},
+        "shared-x": {"name": "Shared infrastructure", "shared": True}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    cookie = _mint_tenant_session(hub, "editor", "lab-a", rights=("edit",))
+    transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        response = await http.get("/auth/token/llm/tenants", cookies={"lm_session": cookie})
+    assert response.status_code == 200
+    assert response.json() == {"tenants": [{"id": "lab-a", "name": "Allowed"}]}
 
 
 @pytest.mark.asyncio
@@ -374,7 +463,7 @@ async def test_durable_token_issue_rechecks_password_after_waiting(tmp_path, mon
     import api_tokens
 
     client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -416,7 +505,7 @@ async def test_first_run_revokes_old_families_before_reusing_username(
     import api_tokens
 
     client, hub = _build(tmp_path=tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -834,7 +923,7 @@ async def test_delete_user_durably_revokes_api_tokens(tmp_path, monkeypatch):
 
     users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
     c, hub = _build(users, tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -863,7 +952,7 @@ async def test_delete_user_does_not_change_identity_when_token_store_fails(tmp_p
 
     users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
     c, hub = _build(users, tmp_path)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -881,7 +970,8 @@ async def test_delete_user_does_not_change_identity_when_token_store_fails(tmp_p
             response = await client.delete("/setup/users/alice", cookies={"lm_session": admin_token})
         assert response.status_code == 500
         assert "alice" in hub.state.system_state["users"]
-        assert not api_tokens._durable_store.ready
+        assert not api_tokens._normal_store.ready
+        assert api_tokens._durable_store.ready
     finally:
         api_tokens._access.clear()
         api_tokens._refresh.clear()
@@ -903,7 +993,7 @@ async def test_user_change_waits_for_durable_revocation(tmp_path, monkeypatch, p
     users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
     c, hub = _build(users, tmp_path)
     monkeypatch.setattr(hub.state, "get_tenant", lambda _tenant: {"name": "lab"})
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -943,7 +1033,7 @@ async def test_group_change_waits_for_member_token_revocation(
     groups = {"operators": {"name": "operators", "permissions": {"admin": True}}}
     c, hub = _build(users, tmp_path, {"permission_groups": groups})
     before = copy.deepcopy(hub.state.system_state)
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()

@@ -173,14 +173,18 @@ class DurableTokenStore:
     recovery marker contain only storage and operation IDs, not token hashes.
     """
 
-    def __init__(self, hub):
+    def __init__(self, hub, *, llm_only=False, fixed_local=False):
         """Bind storage to one hub data directory and current vault configuration."""
         self.hub = hub
         self.root = hub.state.data_dir
-        self.pointer_path = os.path.join(self.root, "api_tokens_store.json")
-        self.marker_path = os.path.join(self.root, "api_tokens_recovery.json")
-        self.legacy_path = os.path.join(self.root, "api_tokens.json")
-        self.binding = backend(hub)
+        self.llm_only = llm_only
+        self.fixed_local = fixed_local
+        self.prefix = "llm_api_tokens" if llm_only else "api_tokens"
+        self.cloud_prefix = "lm-llm-api-tokens" if llm_only else "lm-api-tokens"
+        self.pointer_path = os.path.join(self.root, f"{self.prefix}_store.json")
+        self.marker_path = os.path.join(self.root, f"{self.prefix}_recovery.json")
+        self.legacy_path = None if llm_only else os.path.join(self.root, "api_tokens.json")
+        self.binding = ("local", "") if fixed_local else backend(hub)
         self.ready = False
         self.lock = asyncio.Lock()
         self.generation = None
@@ -201,18 +205,31 @@ class DurableTokenStore:
 
     def _local_path(self, generation):
         """Name a private encrypted generation without using any token material."""
-        return os.path.join(self.root, f"api_tokens_{generation}.enc")
+        return os.path.join(self.root, f"{self.prefix}_{generation}.enc")
 
     async def _read_generation(self, generation):
         """Read the exact generation selected by the durable pointer."""
         if self.binding[0] == "local":
             state = await asyncio.to_thread(read_local, self._local_path(generation))
         else:
-            state = await read_cloud(self.hub, self.binding, f"lm-api-tokens-{generation}")
-        return _validate_snapshot(state)
+            state = await read_cloud(self.hub, self.binding, f"{self.cloud_prefix}-{generation}")
+        return self._validate(state)
+
+    def _validate(self, state):
+        """Reject regular API tokens in the separate LLM key store."""
+        _validate_snapshot(state)
+        if self.llm_only and (state["refresh"] or any(
+                record.get("scope") != "llm" for record in state["access"].values())):
+            raise ValueError("non-LLM token in LLM key store")
+        if self.fixed_local and any(
+                record.get("scope") == "llm" for record in state["access"].values()):
+            raise ValueError("LLM key in regular token store")
+        return state
 
     def _read_legacy(self):
         """Read the old plaintext-hash file only while migrating an unmarked store."""
+        if self.legacy_path is None:
+            return {"access": {}, "refresh": {}}
         try:
             with open(self.legacy_path, encoding="utf-8") as handle:
                 return _validate_snapshot(json.load(handle))
@@ -221,19 +238,30 @@ class DurableTokenStore:
 
     def _remove_legacy(self):
         """Remove the legacy file only after the encrypted generation is durable."""
+        if self.legacy_path is None:
+            return
         try:
             os.unlink(self.legacy_path)
         except FileNotFoundError:
             return
         api_token_recovery._sync_directory(self.root)
 
+    def _remove_pointer(self):
+        """Forget the selected generation after the revocation marker is durable."""
+        try:
+            os.unlink(self.pointer_path)
+        except FileNotFoundError:
+            return
+        api_token_recovery._sync_directory(self.root)
+
     def _remove_old_local_generations(self):
         """Remove only obsolete encrypted generations after a committed pointer."""
-        active = (f"api_tokens_{self.generation}.enc"
+        active = (f"{self.prefix}_{self.generation}.enc"
                   if self.binding[0] == "local" else None)
         removed = False
         for entry in os.scandir(self.root):
-            if (entry.name != active and re.fullmatch(r"api_tokens_[0-9a-f]{32}\.enc", entry.name)
+            if (entry.name != active and re.fullmatch(
+                    rf"{self.prefix}_[0-9a-f]{{32}}\.enc", entry.name)
                     and entry.is_file(follow_symlinks=False)):
                 os.unlink(entry.path)
                 removed = True
@@ -271,7 +299,7 @@ class DurableTokenStore:
                 raise RuntimeError("API token state changed concurrently")
             self.ready = False
             try:
-                await asyncio.to_thread(_validate_snapshot, state)
+                await asyncio.to_thread(self._validate, state)
                 if self.binding[0] != "local":
                     blob = await asyncio.to_thread(_encode, state)
                     _check_snapshot_size(self.binding, blob)
@@ -282,17 +310,29 @@ class DurableTokenStore:
             await _finish_write(asyncio.to_thread(self._remove_old_local_generations))
             self.ready = True
 
+    async def reset_llm(self):
+        """Discard all LLM keys without reading or deleting any old cloud secret."""
+        if not self.llm_only:
+            raise RuntimeError("only the LLM key store may be reset")
+        async with self.lock:
+            self.ready = False
+            operation = secrets.token_hex(16)
+            await _finish_write(asyncio.to_thread(
+                api_token_recovery.write, self.marker_path, operation, ["*"]))
+            await _finish_write(asyncio.to_thread(self._remove_pointer))
+        return await self.start()
+
     async def _commit(self, state, families):
         """Journal the affected families, then publish and confirm a fresh generation."""
         operation = secrets.token_hex(16)
         await asyncio.to_thread(api_token_recovery.write, self.marker_path, operation, families)
-        _validate_snapshot(state)
-        if backend(self.hub) != self.binding:
+        self._validate(state)
+        if not self.fixed_local and backend(self.hub) != self.binding:
             raise RuntimeError("API token vault configuration changed")
         if self.binding[0] == "local":
             await asyncio.to_thread(write_local, self._local_path(operation), state)
         else:
-            await write_cloud(self.hub, self.binding, f"lm-api-tokens-{operation}", state)
+            await write_cloud(self.hub, self.binding, f"{self.cloud_prefix}-{operation}", state)
         pointer = json.dumps({"backend": list(self.binding), "generation": operation})
         await asyncio.to_thread(_write_atomic, self.pointer_path, pointer)
         self.generation = operation

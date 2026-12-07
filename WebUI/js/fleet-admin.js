@@ -2065,9 +2065,9 @@ async function loadApiTokens() {
         const fmt = (s) => s ? new Date(s * 1000).toLocaleString() : '—';
         body.innerHTML = toks.map(t => `
             <tr>
-                <td class="px-4 py-3 font-medium text-slate-700">${escapeHtml(t.name || '(unnamed)')}</td>
+                <td class="px-4 py-3 font-medium text-slate-700">${escapeHtml((t.name || '(unnamed)') + (t.scope === 'llm' ? ` (LLM key — ${t.tenant_name || 'Unavailable tenant'})` : ''))}</td>
                 <td class="px-4 py-3 text-slate-500">${fmt(t.created)}</td>
-                <td class="px-4 py-3 text-slate-500">${fmt(t.expires)}</td>
+                <td class="px-4 py-3 text-slate-500">${t.scope === 'llm' && t.expires == null ? 'Never' : fmt(t.expires)}</td>
                 <td class="px-4 py-3 text-right"><button onclick="revokeApiToken('${escJsAttr(String(t.id))}')" class="text-xs text-red-600 hover:text-red-700 font-medium" title="Immediately invalidate this API token">Revoke</button></td>
             </tr>`).join('');
     } catch (e) {

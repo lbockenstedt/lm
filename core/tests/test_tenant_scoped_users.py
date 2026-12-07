@@ -170,7 +170,7 @@ async def test_tenant_user_change_requires_durable_token_revocation(
     holder.current = _tenant_admin()
     hub.state.data_dir = str(tmp_path)
     original = copy.deepcopy(hub.state.system_state["users"])
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()

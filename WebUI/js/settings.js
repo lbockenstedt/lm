@@ -337,6 +337,7 @@ function _renderSettingsSection(subMenu) {
                     <button onclick="createApiToken()" id="apitok-create-btn" class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand px-4 py-2 rounded-full text-sm font-bold">Create token</button>
                 </div>
                 <div id="apitok-new" class="hidden"></div>
+                <div id="llm-key-controls"></div>
                 <div class="overflow-hidden rounded-md border border-slate-200">
                     <table class="w-full text-left text-sm">
                         <thead class="bg-slate-100 text-slate-600 text-xs">
@@ -349,6 +350,7 @@ function _renderSettingsSection(subMenu) {
                 </div>
             </div>`;
         loadApiTokens();
+        if (lmViews.llmKeys) lmViews.llmKeys('llm-key-controls');
     } else {
         content.innerHTML = `
             <div class="${card} p-6 space-y-4">

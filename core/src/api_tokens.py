@@ -59,6 +59,7 @@ _access: dict = {}
 # Live (and recently rotated) refresh tokens keyed by hash.
 _refresh: dict = {}
 _durable_store = None
+_normal_store = None
 _durable_lock = None
 _durable_enabled = False
 _identity_lock = None
@@ -91,6 +92,8 @@ def _require_legacy(persist):
     if persist and _durable_enabled:
         if _durable_store is not None:
             _durable_store.ready = False
+        if _normal_store is not None:
+            _normal_store.ready = False
         raise RuntimeError("legacy API token persistence is disabled")
 
 
@@ -175,19 +178,6 @@ def refresh(hub, refresh_token: str, *, _persist=True) -> Optional[Tuple[str, st
 def bearer_session(request):
     """Resolve an ``Authorization: Bearer <access>`` header to a session-shaped
     dict (same keys as api.py ``_sessions``) or None. Marked ``api_token``."""
-    if _durable_enabled and (_durable_store is None or not _durable_store.ready):
-        return None
-    if _durable_enabled:
-        from api_token_store import backend
-        try:
-            if backend(_durable_store.hub) != _durable_store.binding:
-                _durable_store.ready = False
-                logger.error("API token storage configuration changed; bearer access disabled")
-                return None
-        except RuntimeError as exc:
-            _durable_store.ready = False
-            logger.error("API token storage configuration invalid; bearer access disabled: %s", exc)
-            return None
     # Read the Authorization header (checking both capitalisations).
     auth = (request.headers.get("Authorization")
             or request.headers.get("authorization") or "")
@@ -203,6 +193,22 @@ def bearer_session(request):
     rec = _access.get(_hash(tok))
     if not rec:
         return None
+    if rec.get("scope") != "llm" and _durable_enabled:
+        if _normal_store is None or not _normal_store.ready:
+            return None
+    if rec.get("scope") == "llm":
+        if not _durable_enabled or _durable_store is None or not _durable_store.ready:
+            return None
+        from api_token_store import backend
+        try:
+            if backend(_durable_store.hub) != _durable_store.binding:
+                _durable_store.ready = False
+                logger.error("LLM key storage configuration changed; LLM access disabled")
+                return None
+        except RuntimeError as exc:
+            _durable_store.ready = False
+            logger.error("LLM key storage configuration invalid; LLM access disabled: %s", exc)
+            return None
     expiry = rec.get("expires", 0)
     if rec.get("scope") == "llm":
         path = getattr(getattr(request, "url", None), "path", "")
@@ -308,18 +314,18 @@ def invalidate_user(hub, user_id: str, *, _persist=True) -> int:
     return len(fams)
 
 
-def _enforce_cap(user_id) -> None:
+def _enforce_cap(user_id, *, llm=False) -> None:
     """Revoke the user's oldest token families so a new one fits under MAX_TOKENS_PER_USER."""
     # Current time for expiry checks.
     now = time.time()
     # Map of live family id -> creation time for this user.
     live = {}
     # A family is live while its current refresh token is unused and unexpired.
-    for r in _refresh.values():
+    for r in _refresh.values() if not llm else ():
         if (r.get("user_id") == user_id and not r.get("rotated")
                 and r.get("expires", 0) > now):
             live[r.get("family")] = r.get("created", 0)
-    for r in _access.values():
+    for r in _access.values() if llm else ():
         if (r.get("user_id") == user_id and r.get("scope") == "llm"
                 and (r.get("expires") is None or r["expires"] > now)):
             live[r.get("family")] = r.get("created", 0)
@@ -337,7 +343,8 @@ def _save(hub) -> None:
     try:
         # Only keep unexpired access tokens.
         now = time.time()
-        acc = {h: r for h, r in _access.items() if r.get("expires", 0) > now}
+        acc = {h: r for h, r in _access.items()
+               if r.get("scope") != "llm" and r.get("expires", 0) > now}
         # Keep unexpired refresh tokens, but drop rotated ones older than the reuse-detection
         # window.
         ref = {h: r for h, r in _refresh.items()
@@ -393,7 +400,7 @@ def load(hub) -> None:
 
 async def start_durable(hub):
     """Load encrypted token state before accepting any bearer authentication."""
-    global _durable_enabled, _durable_store, _durable_lock, _identity_lock
+    global _durable_enabled, _durable_store, _normal_store, _durable_lock, _identity_lock
     from api_token_store import DurableTokenStore
 
     if not _durable_enabled or _durable_lock is None:
@@ -403,25 +410,33 @@ async def start_durable(hub):
     async with _identity_lock:
         async with _durable_lock:
             _durable_store = None
-            store = DurableTokenStore(hub)
+            _normal_store = None
+            normal = DurableTokenStore(hub, fixed_local=True)
+            _normal_store = normal
+            normal_state = await normal.start()
+            _access.clear()
+            _access.update(normal_state["access"])
+            _refresh.clear()
+            _refresh.update(normal_state["refresh"])
+            store = DurableTokenStore(hub, llm_only=True)
             _durable_store = store
             state = await store.start()
-            _access.clear()
             _access.update(state["access"])
-            _refresh.clear()
-            _refresh.update(state["refresh"])
 
 
-async def _durable_mutate(hub, mutate):
+async def _durable_mutate(hub, mutate, *, require_store=True):
     """Serialize a token mutation and commit all affected families before returning."""
     if not _durable_enabled or _durable_lock is None:
         raise RuntimeError("API token storage has not started")
     async with _durable_lock:
         store = _durable_store
-        if store is None or store.hub is not hub or not store.ready:
+        normal = _normal_store
+        if normal is None or normal.hub is not hub or not normal.ready:
+            raise RuntimeError("API token storage is unavailable")
+        if require_store and (store is None or store.hub is not hub or not store.ready):
             raise RuntimeError("API token storage is unavailable")
         before = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
-        generation = store.generation
+        generation = store.generation if store is not None else None
         try:
             result = mutate()
         except Exception:
@@ -439,23 +454,59 @@ async def _durable_mutate(hub, mutate):
                     or (record.get("rotated") and now - record.get("rotated_at", 0) > _ROTATED_KEEP_S)):
                 del _refresh[token_hash]
         state = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
-        families = set()
+        llm_families = set()
+        normal_changed = False
         for kind in ("access", "refresh"):
             for token_hash in before[kind].keys() | state[kind].keys():
                 old, new = before[kind].get(token_hash), state[kind].get(token_hash)
                 if old != new:
                     for record in (old, new):
                         if record and record.get("family"):
-                            families.add(record["family"])
-        if families:
+                            if record.get("scope") == "llm":
+                                llm_families.add(record["family"])
+                            else:
+                                normal_changed = True
+        if normal_changed:
+            normal_state = {"access": {h: r for h, r in state["access"].items()
+                                       if r.get("scope") != "llm"},
+                            "refresh": state["refresh"]}
             try:
-                await store.commit(state, families, generation)
+                await normal.commit(normal_state, [
+                    record["family"] for kind in ("access", "refresh")
+                    for token_hash in before[kind].keys() | state[kind].keys()
+                    for record in (before[kind].get(token_hash), state[kind].get(token_hash))
+                    if record and record.get("scope") != "llm"
+                    and before[kind].get(token_hash) != state[kind].get(token_hash)
+                ], normal.generation)
             except (Exception, asyncio.CancelledError):
-                if store.ready:
-                    _access.clear()
-                    _access.update(before["access"])
+                for token_hash, record in list(_access.items()):
+                    if record.get("scope") == "llm" or normal.ready:
+                        del _access[token_hash]
+                _access.update({h: r for h, r in before["access"].items()
+                                if r.get("scope") == "llm" or normal.ready})
+                if normal.ready:
                     _refresh.clear()
                     _refresh.update(before["refresh"])
+                raise
+        if llm_families:
+            if store is None or store.hub is not hub or not store.ready:
+                for token_hash, record in list(_access.items()):
+                    if record.get("scope") == "llm":
+                        del _access[token_hash]
+                _access.update({h: r for h, r in before["access"].items()
+                                if r.get("scope") == "llm"})
+                raise RuntimeError("LLM key storage is unavailable")
+            llm_state = {"access": {h: r for h, r in state["access"].items()
+                                    if r.get("scope") == "llm"}, "refresh": {}}
+            try:
+                await store.commit(llm_state, llm_families, generation)
+            except (Exception, asyncio.CancelledError):
+                if store.ready:
+                    for token_hash, record in list(_access.items()):
+                        if record.get("scope") == "llm":
+                            del _access[token_hash]
+                    _access.update({h: r for h, r in before["access"].items()
+                                    if r.get("scope") == "llm"})
                 raise
         return result
 
@@ -467,7 +518,8 @@ async def issue_pair_durable(hub, authorize, name=""):
     async with _identity_lock:
         user_id, user = authorize()
         return await _durable_mutate(
-            hub, lambda: issue_pair(hub, user_id, user, name, _persist=False))
+            hub, lambda: issue_pair(hub, user_id, user, name, _persist=False),
+            require_store=False)
 
 
 class InvalidLLMTenant(ValueError):
@@ -481,7 +533,7 @@ async def issue_llm_key_durable(hub, authorize, tenant, name=""):
 
     def mint():
         """Create the key and its hash-only, tenant-scoped record."""
-        _enforce_cap(user_id)
+        _enforce_cap(user_id, llm=True)
         token = secrets.token_urlsafe(32)
         _access[_hash(token)] = {
             "user_id": user_id, "user": _snapshot(user), "created": time.time(),
@@ -509,7 +561,8 @@ async def refresh_durable(hub, refresh_token):
         raise RuntimeError("API token storage has not started")
     async with _identity_lock:
         return await _durable_mutate(
-            hub, lambda: refresh(hub, refresh_token, _persist=False))
+            hub, lambda: refresh(hub, refresh_token, _persist=False),
+            require_store=False)
 
 
 async def revoke_durable(hub, user_id, family_id, authorize=None):
@@ -521,6 +574,26 @@ async def revoke_durable(hub, user_id, family_id, authorize=None):
             authorize()
         return await _durable_mutate(
             hub, lambda: revoke(hub, user_id, family_id, _persist=False))
+
+
+async def reset_llm_keys(hub, authorize):
+    """Revoke all LLM keys after explicit reauthorization, leaving other tokens alone."""
+    global _durable_store
+    from api_token_store import DurableTokenStore
+
+    if not _durable_enabled or _identity_lock is None or _durable_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        authorize()
+        async with _durable_lock:
+            store = DurableTokenStore(hub, llm_only=True)
+            if _durable_store is not None:
+                _durable_store.ready = False
+            _durable_store = store
+            for token_hash, record in list(_access.items()):
+                if record.get("scope") == "llm":
+                    del _access[token_hash]
+            await store.reset_llm()
 
 
 async def invalidate_user_durable(hub, user_id):

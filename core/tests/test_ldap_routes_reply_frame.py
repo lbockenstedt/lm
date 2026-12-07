@@ -102,7 +102,7 @@ async def test_identity_write_requires_durable_revocation(
     app = FastAPI()
     admin = {"user": {"permissions": {"admin": True}}}
     ldap_routes.register(app, hub, SimpleNamespace(_session_user=lambda r: admin))
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()
@@ -153,7 +153,7 @@ async def test_identity_write_rechecks_admin_after_waiting(tmp_path, monkeypatch
     holder = {"session": {"user": {"permissions": {"admin": True}}}}
     app = FastAPI()
     ldap_routes.register(app, hub, SimpleNamespace(_session_user=lambda r: holder["session"]))
-    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
         monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
     api_tokens._access.clear()
     api_tokens._refresh.clear()

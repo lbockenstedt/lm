@@ -304,12 +304,46 @@ def register(app, hub, ctx):
         return JSONResponse({"token_type": "Bearer", "access_token": access,
                              "refresh_token": refresh, "expires_in": ttl})
 
+    def _llm_tenant_allowed(hub, user, tenant):
+        """Check the same live-identity tenant scope for listing and issuance."""
+        try:
+            resolved = hub.state.tenant_key(tenant)
+            effective = session_effective_tenant({"user": user}, resolved)
+            effective_key = hub.state.tenant_key(effective) if effective else None
+        except ValueError:
+            return False
+        record = hub.state.get_tenant(resolved) if resolved else None
+        return bool(record and not record.get("shared") and not tenant_is_shared(resolved)
+                    and effective_key == resolved
+                    and read_scope({"user": user}, resolved) == "full"
+                    and write_scope({"user": user}, resolved) == "full")
+
+    @app.get("/auth/token/llm/tenants")
+    async def llm_token_tenants(request: Request):
+        """List only tenants for which the interactive caller can issue an LLM key."""
+        hub = app.state.hub
+        sess = _session_user(request)
+        if not sess or sess.get("api_token"):
+            raise HTTPException(status_code=401, detail="An interactive session is required")
+        if sess.get("impersonator"):
+            raise HTTPException(status_code=403, detail="Not allowed while impersonating a user")
+        user_id = sess.get("user_id")
+        user = (hub.state.system_state.get("users") or {}).get(user_id)
+        if not user:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        snap = _user_snapshot(hub, user_id, user)
+        tenants = (hub.state.tenant_state.get("tenants") or {})
+        return {"tenants": [{"id": tid, "name": record.get("name") or "Unnamed tenant"}
+                            for tid, record in tenants.items()
+                            if isinstance(record, dict) and _llm_tenant_allowed(hub, snap, tid)]}
+
     @app.post("/auth/token/llm")
     async def issue_llm_token(request: Request):
         """Create a non-expiring LLM-only key for one permitted tenant."""
         import api_tokens
         hub = app.state.hub
-        if not api_tokens._durable_enabled:
+        if (not api_tokens._durable_enabled or api_tokens._durable_store is None
+                or not api_tokens._durable_store.ready):
             raise HTTPException(status_code=503, detail="Durable API token storage is unavailable")
         initial = _session_user(request)
         if not initial or initial.get("api_token"):
@@ -338,16 +372,7 @@ def register(app, hub, ctx):
             if not user:
                 raise HTTPException(status_code=401, detail="Not authenticated")
             snap = _user_snapshot(hub, user_id, user)
-            session = {"user": snap}
-            effective = session_effective_tenant(session, bound_tenant)
-            try:
-                effective_key = hub.state.tenant_key(effective) if effective else None
-            except ValueError:
-                effective_key = None
-            if (tenant_is_shared(bound_tenant) or not hub.state.get_tenant(bound_tenant)
-                    or effective_key != bound_tenant
-                    or read_scope(session, bound_tenant) != "full"
-                    or write_scope(session, bound_tenant) != "full"):
+            if not _llm_tenant_allowed(hub, snap, bound_tenant):
                 raise HTTPException(status_code=403, detail="Full access to the selected tenant is required")
             return user_id, snap
 
@@ -355,6 +380,9 @@ def register(app, hub, ctx):
             token = await api_tokens.issue_llm_key_durable(hub, authorize, tenant, name)
         except api_tokens.InvalidLLMTenant as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.exception("Unable to persist LLM API key")
+            raise HTTPException(status_code=503, detail="LLM key storage is unavailable") from exc
         logger.info("Issued LLM API key '%s' for user %s", name, user_id)
         return JSONResponse({"token_type": "Bearer", "access_token": token,
                              "tenant": hub.state.tenant_key(tenant), "expires_in": None},
@@ -370,7 +398,46 @@ def register(app, hub, ctx):
         if not sess:
             raise HTTPException(status_code=401, detail="Not authenticated")
         # Only the caller's own token families are listed.
-        return {"tokens": api_tokens.list_tokens(sess.get("user_id"))}
+        tokens = api_tokens.list_tokens(sess.get("user_id"))
+        for token in tokens:
+            if token.get("scope") == "llm":
+                tenant = hub.state.get_tenant(token.get("tenant")) or {}
+                token["tenant_name"] = tenant.get("name") or "Unavailable tenant"
+        return {"tokens": tokens}
+
+    @app.post("/auth/token/llm/reset")
+    async def reset_llm_tokens(request: Request):
+        """Explicitly revoke all LLM keys and rebind their store to the current vault."""
+        import api_tokens
+        hub = app.state.hub
+        sess = _session_user(request)
+        if not sess or sess.get("api_token"):
+            raise HTTPException(status_code=401, detail="An interactive session is required")
+        if sess.get("impersonator") or not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="Global Admin access required")
+        user_id = sess.get("user_id")
+        try:
+            data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="A JSON object is required") from exc
+        if not isinstance(data, dict) or data.get("revoke_all_llm_keys") is not True:
+            raise HTTPException(status_code=400, detail="Explicit confirmation is required")
+
+        def authorize():
+            """Recheck the interactive administrator after waiting for the lock."""
+            current = _session_user(request)
+            if (not current or current.get("api_token") or current.get("impersonator")
+                    or current.get("user_id") != user_id or not _is_admin(current)):
+                raise HTTPException(status_code=403, detail="Global Admin access required")
+
+        try:
+            logger.warning("User %s requested LLM key storage reset", user_id)
+            await api_tokens.reset_llm_keys(hub, authorize)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.exception("Unable to reset LLM key storage")
+            raise HTTPException(status_code=503, detail="LLM key storage is unavailable") from exc
+        logger.warning("User %s reset LLM key storage", user_id)
+        return {"status": "ok"}
 
     # Revoke one of the caller's API tokens.
     @app.post("/auth/token/revoke")

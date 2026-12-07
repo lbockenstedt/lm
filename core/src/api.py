@@ -1206,6 +1206,15 @@ def create_app(hub):
     api_tokens.load(hub)
     _load_login_attempts(hub)
 
+    async def _start_token_storage():
+        """Start the token stores without blocking interactive login on failure."""
+        try:
+            await api_tokens.start_durable(hub)
+        except Exception:
+            logger.exception("API token storage failed to start; affected bearer tokens are unavailable")
+
+    app.router.on_startup.append(_start_token_storage)
+
     # Anti-lockout migration: runs on every startup. Ensures the first user is
     # a fully-privileged, protected, tenant-free admin and reconciles the two
     # admin-flag forms (role + boolean) across all admin users so the WebUI

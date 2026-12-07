@@ -29,6 +29,7 @@ def _reset_token_globals():
     api_tokens._refresh.clear()
     api_tokens._durable_enabled = False
     api_tokens._durable_store = None
+    api_tokens._normal_store = None
     api_tokens._durable_lock = None
     api_tokens._identity_lock = None
 
@@ -53,6 +54,7 @@ def _fresh(tmp_path):
     api_tokens._refresh.clear()
     api_tokens._durable_enabled = False
     api_tokens._durable_store = None
+    api_tokens._normal_store = None
     api_tokens._durable_lock = None
     api_tokens._identity_lock = None
     return _Hub(str(tmp_path))
@@ -60,6 +62,11 @@ def _fresh(tmp_path):
 
 def _req(token):
     return types.SimpleNamespace(headers={"Authorization": f"Bearer {token}"})
+
+
+def _llm_req(token):
+    return types.SimpleNamespace(headers={"Authorization": f"Bearer {token}"},
+                                 url=types.SimpleNamespace(path="/api/llm/openai/lab-a/v1/models"))
 
 
 def _authorize(user_id):
@@ -271,20 +278,23 @@ async def test_oversized_mutation_preserves_existing_tokens(tmp_path, monkeypatc
     monkeypatch.setattr(api_token_store.cloud_vault, "get_secret", get)
     await api_tokens.start_durable(hub)
     access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     before = api_tokens.list_tokens("alice")
     writes = len(values)
     limit = api_token_store._VAULT_SECRET_LIMIT
     monkeypatch.setattr(api_token_store, "_VAULT_SECRET_LIMIT", 0)
     with pytest.raises(ValueError, match="size limit"):
-        await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+        await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     assert api_tokens._durable_store.ready
     assert api_tokens.list_tokens("alice") == before
     assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.bearer_session(_llm_req(key))
     assert len(values) == writes
-    assert not (tmp_path / "api_tokens_recovery.json").exists()
+    assert not (tmp_path / "llm_api_tokens_recovery.json").exists()
     monkeypatch.setattr(api_token_store, "_VAULT_SECRET_LIMIT", limit)
     await api_tokens.start_durable(hub)
     assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.bearer_session(_llm_req(key))
     assert api_tokens.list_tokens("alice") == before
 
 
@@ -294,6 +304,7 @@ async def test_cancelled_preflight_restores_existing_token_state(tmp_path, monke
     hub.state.system_state = {"global_config": {}}
     await api_tokens.start_durable(hub)
     access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     before = api_tokens.list_tokens("alice")
     started, release = threading.Event(), threading.Event()
     validate = api_token_store._validate_snapshot
@@ -305,10 +316,11 @@ async def test_cancelled_preflight_restores_existing_token_state(tmp_path, monke
         return validate(state)
 
     monkeypatch.setattr(api_token_store, "_validate_snapshot", blocked_validate)
-    task = asyncio.create_task(api_tokens.issue_pair_durable(hub, _authorize("alice")))
+    task = asyncio.create_task(api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
-        assert api_tokens.bearer_session(_req(access)) is None
+        assert api_tokens.bearer_session(_llm_req(key)) is None
+        assert api_tokens.bearer_session(_req(access))
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -316,8 +328,9 @@ async def test_cancelled_preflight_restores_existing_token_state(tmp_path, monke
         release.set()
     assert api_tokens._durable_store.ready
     assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.bearer_session(_llm_req(key))
     assert api_tokens.list_tokens("alice") == before
-    assert not (tmp_path / "api_tokens_recovery.json").exists()
+    assert not (tmp_path / "llm_api_tokens_recovery.json").exists()
 
 
 def test_token_vault_configuration_fails_closed(tmp_path):
@@ -445,6 +458,9 @@ async def test_durable_token_lifecycle_survives_restart_and_replay(tmp_path):
     await api_tokens.start_durable(hub)
     access, refresh, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
     assert api_tokens.bearer_session(_req(access))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    api_tokens.load(hub)
     await api_tokens.start_durable(hub)
     assert api_tokens.bearer_session(_req(access))
     new_access, _, _ = await api_tokens.refresh_durable(hub, refresh)
@@ -456,11 +472,127 @@ async def test_durable_token_lifecycle_survives_restart_and_replay(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_llm_and_regular_tokens_use_separate_durable_stores(tmp_path, monkeypatch):
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {
+        "key_vault": {"enabled": True, "vault_url": "https://vault.example"}}}
+    vault = {}
+
+    async def put(_hub, name, value, **_kwargs):
+        vault[name] = value
+
+    async def get(_hub, name):
+        return vault.get(name)
+
+    monkeypatch.setattr(api_token_store.cloud_vault, "set_secret", put)
+    monkeypatch.setattr(api_token_store.cloud_vault, "get_secret", get)
+    await api_tokens.start_durable(hub)
+    initial_writes = len(vault)
+    access, refresh, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    access, _, _ = await api_tokens.refresh_durable(hub, refresh)
+    assert len(vault) == initial_writes
+    key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
+    assert len(vault) == initial_writes + 1
+    pointer = json.loads((tmp_path / "llm_api_tokens_store.json").read_text())
+    cloud_state = api_token_store._decode(vault["lm-llm-api-tokens-" + pointer["generation"]])
+    assert set(cloud_state["access"]) == {api_tokens._hash(key)}
+    assert cloud_state["refresh"] == {}
+    normal_pointer = json.loads((tmp_path / "api_tokens_store.json").read_text())
+    local_state = api_token_store.read_local(
+        str(tmp_path / f"api_tokens_{normal_pointer['generation']}.enc"))
+    assert api_tokens._hash(access) in local_state["access"]
+    assert api_tokens._hash(key) not in local_state["access"]
+    assert not (tmp_path / "api_tokens.json").exists()
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.bearer_session(_llm_req(key))
+
+
+@pytest.mark.asyncio
+async def test_llm_reset_rebinds_vault_without_reviving_old_keys(tmp_path, monkeypatch):
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    vault = {}
+
+    async def put(_hub, name, value, **_kwargs):
+        vault[name] = value
+
+    async def get(_hub, name):
+        return vault.get(name)
+
+    monkeypatch.setattr(api_token_store.cloud_vault, "set_secret", put)
+    monkeypatch.setattr(api_token_store.cloud_vault, "get_secret", get)
+    await api_tokens.start_durable(hub)
+    access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    old_key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
+    hub.state.system_state["global_config"]["key_vault"] = {
+        "enabled": True, "vault_url": "https://vault.example"}
+    assert api_tokens.bearer_session(_llm_req(old_key)) is None
+    await api_tokens.reset_llm_keys(hub, lambda: None)
+    assert api_tokens.bearer_session(_req(access))
+    new_key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
+    assert api_tokens.bearer_session(_llm_req(new_key))
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_llm_req(new_key))
+    assert api_tokens.bearer_session(_llm_req(old_key)) is None
+    hub.state.system_state["global_config"]["key_vault"]["enabled"] = False
+    await api_tokens.reset_llm_keys(hub, lambda: None)
+    assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.bearer_session(_llm_req(new_key)) is None
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_llm_req(old_key)) is None
+    assert api_tokens.bearer_session(_llm_req(new_key)) is None
+
+
+@pytest.mark.asyncio
+async def test_interrupted_llm_reset_does_not_restore_old_key(tmp_path, monkeypatch):
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    await api_tokens.start_durable(hub)
+    old_key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
+    remove = api_token_store.DurableTokenStore._remove_pointer
+
+    def fail_remove(_store):
+        raise OSError("simulated reset interruption")
+
+    monkeypatch.setattr(api_token_store.DurableTokenStore, "_remove_pointer", fail_remove)
+    with pytest.raises(OSError, match="interruption"):
+        await api_tokens.reset_llm_keys(hub, lambda: None)
+    assert api_tokens.bearer_session(_llm_req(old_key)) is None
+    monkeypatch.setattr(api_token_store.DurableTokenStore, "_remove_pointer", remove)
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_llm_req(old_key)) is None
+
+
+@pytest.mark.asyncio
+async def test_unavailable_llm_vault_keeps_regular_tokens_available(tmp_path, monkeypatch):
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    await api_tokens.start_durable(hub)
+    access, refresh, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+
+    def unavailable(_hub):
+        raise RuntimeError("vault unavailable")
+
+    monkeypatch.setattr(api_token_store, "backend", unavailable)
+    with pytest.raises(RuntimeError, match="vault unavailable"):
+        await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_req(access))
+    replacement, _, _ = await api_tokens.refresh_durable(hub, refresh)
+    assert api_tokens.bearer_session(_req(replacement))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        async with api_tokens.principal_change(hub, ["alice"]):
+            pytest.fail("identity changed while LLM revocation could not be checked")
+
+
+@pytest.mark.asyncio
 async def test_durable_token_mutation_failure_denies_bearer(tmp_path, monkeypatch):
     hub = _fresh(tmp_path)
     hub.state.system_state = {"global_config": {}}
     await api_tokens.start_durable(hub)
-    access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    access = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     family = api_tokens.list_tokens("alice")[0]["id"]
 
     def fail_write(_path, _data):
@@ -469,10 +601,10 @@ async def test_durable_token_mutation_failure_denies_bearer(tmp_path, monkeypatc
     monkeypatch.setattr(api_token_store, "write_local", fail_write)
     with pytest.raises(OSError, match="disk failure"):
         await api_tokens.revoke_durable(hub, "alice", family)
-    assert api_tokens.bearer_session(_req(access)) is None
+    assert api_tokens.bearer_session(_llm_req(access)) is None
     monkeypatch.undo()
     await api_tokens.start_durable(hub)
-    assert api_tokens.bearer_session(_req(access)) is None
+    assert api_tokens.bearer_session(_llm_req(access)) is None
 
 
 @pytest.mark.asyncio
@@ -587,12 +719,13 @@ async def test_durable_user_batch_revocation_and_family_cap(tmp_path, monkeypatc
     access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
     llm_request = types.SimpleNamespace(headers={"Authorization": f"Bearer {key}"},
                                        url=types.SimpleNamespace(path="/api/llm/openai/lab-a/v1/models"))
-    assert api_tokens.bearer_session(llm_request) is None
+    assert api_tokens.bearer_session(llm_request)
     bob, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("bob"))
-    assert await api_tokens.invalidate_users_durable(hub, ["alice", "bob"]) == 2
+    assert await api_tokens.invalidate_users_durable(hub, ["alice", "bob"]) == 3
     await api_tokens.start_durable(hub)
     assert api_tokens.bearer_session(_req(access)) is None
     assert api_tokens.bearer_session(_req(bob)) is None
+    assert api_tokens.bearer_session(llm_request) is None
 
 
 @pytest.mark.asyncio
@@ -601,6 +734,7 @@ async def test_identity_change_blocks_concurrent_token_issuance(tmp_path):
     hub.state.system_state = {"global_config": {}}
     await api_tokens.start_durable(hub)
     access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     allowed = True
 
     def authorize():
@@ -609,6 +743,7 @@ async def test_identity_change_blocks_concurrent_token_issuance(tmp_path):
         return "alice", {"user_id": "alice"}
 
     async with api_tokens.principal_change(hub, ["alice"]):
+        assert api_tokens.bearer_session(_llm_req(key)) is None
         assert api_tokens.bearer_session(_req(access)) is None
         pending = asyncio.create_task(api_tokens.issue_pair_durable(hub, authorize))
         await asyncio.sleep(0)
@@ -651,8 +786,10 @@ async def test_backend_change_disables_bearer_without_local_fallback(tmp_path):
     hub.state.system_state = {"global_config": {}}
     await api_tokens.start_durable(hub)
     access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")
     assert api_tokens.bearer_session(_req(access))
     hub.state.system_state["global_config"]["key_vault"] = {
         "enabled": True, "vault_url": "https://vault.example"}
-    assert api_tokens.bearer_session(_req(access)) is None
+    assert api_tokens.bearer_session(_llm_req(key)) is None
+    assert api_tokens.bearer_session(_req(access))
     assert not api_tokens._durable_store.ready

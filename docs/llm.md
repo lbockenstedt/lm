@@ -99,13 +99,24 @@ Worker completion replies include optional validated metrics: `done_reason` (`st
 
 The hub exposes `GET /api/llm/openai/{tenant}/v1/models` and
 `POST /api/llm/openai/{tenant}/v1/chat/completions`. Both require an LM user
-API **Bearer access token**, not an AB certificate or a browser cookie. The
-tenant in the URL must be a concrete tenant the user can read; chat also
-requires edit access. Use HTTPS and the hub's verified certificate. Obtain a
-token through Settings → API Tokens or `POST /auth/token`; access tokens expire
-after four hours. Rotate them through `/auth/token/refresh` or issue a new one;
-protect both tokens as credentials. The caller must update its CLI credential
-when the access token changes.
+API **Bearer access token**, not an AB certificate or a browser cookie. Use
+HTTPS and the hub's verified certificate. Ordinary `/auth/token` access tokens
+expire after four hours and rotate through `/auth/token/refresh`.
+
+Under **Settings → API Tokens**, select **Create LLM key**, choose an
+authorized concrete non-Shared tenant and optionally name the key. An
+interactive, non-impersonating user with full access to the tenant can also
+call `POST /auth/token/llm` with `tenant` and `name`. The non-expiring key works
+only on that tenant's LLM models and chat routes. It is shown once; store it
+securely. Revoke it from the API Tokens list.
+
+The key's hash is stored in the enabled Azure or OCI vault, or
+Fernet-encrypted on the hub when no cloud vault is enabled. No human vault
+passphrase is needed. A vault change disables LLM keys until a Global Admin
+confirms **Reset LLM key storage**, which revokes all LLM keys and binds their
+store to the current vault. Recreate the keys afterward; ordinary API tokens
+are unaffected by this reset. Old encrypted vault snapshots are not deleted
+automatically and accumulate; their removal requires explicit confirmation.
 
 Set the CLI's OpenAI provider base URL to
 `https://<hub>/api/llm/openai/<tenant>/v1`, its bearer token to the LM access
