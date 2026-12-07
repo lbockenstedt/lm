@@ -113,7 +113,12 @@ role's live status.
   The dashboard displays at most one metadata row per resolved agent, preferring
   canonical identity metadata over a deterministic legacy alias. Persisted
   metadata is never deleted. Real direct spokes and ambiguous hostname identities
-  are not merged.
+  are not merged. A separately indexed raw-key live agent keeps its own contact
+  timestamp, even without config; it cannot exchange timestamps with a historical
+  name holder.
+- **Dashboard tenant groups.** Selected groups include direct spokes bound to
+  member tenants, including members of descendant groups. Global admins selecting
+  the same group see the same rows; existing shared/unassigned visibility is unchanged.
 - **Relayed host ownership.** An explicit `client_simulation.tenant_id` overrides
   stale legacy metadata. If unset, the newest relay/heartbeat parent evidence
   must identify one approved hypervisor or simulation spoke with a tenant binding;
