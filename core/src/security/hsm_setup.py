@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 import uuid
+import zlib
 
 from cryptography.fernet import InvalidToken, MultiFernet
 
@@ -22,6 +23,90 @@ from self_backup import _env_candidates
 _RAW = {"LM_FERNET_KEY", "LM_FERNET_KEY_PREVIOUS", "LM_FERNET_KEY_KV_SECRET"}
 _BOOT = {"LM_HSM_KEYRING", "LM_HSM_CONTEXT", "LM_HSM_KEYRING_SHA256"}
 _ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_MAX_SCAN_BYTES = 64 * 1024 * 1024
+_MAX_SCAN_NODES = 1_000_000
+
+
+def _scan_dependencies(roots, decryptor, legacy):
+    """Refuse nested legacy keys and unverified remote hub-key ciphertext."""
+    pending = [(value, 0) for value in roots]
+    nodes = 0
+    while pending:
+        value, depth = pending.pop()
+        nodes += 1
+        if depth > 64 or nodes > _MAX_SCAN_NODES:
+            raise HSMError("HSM dependency scan limit reached; activation cannot verify all stores")
+        if isinstance(value, dict):
+            # Missing store means cloud-backed for old hub-mode credentials.
+            if (value.get("kv_name") and value.get("mode") != "psk"
+                    and (value.get("store") == "kv"
+                         or value.get("mode") == "hub" and "store" not in value)):
+                raise HSMError("Unverified remote hub-key ciphertext blocks initial HSM activation")
+            if ("generation" in value and "backend" in value
+                    and value["backend"] != ["local", ""]):
+                raise HSMError("Unverified remote API token store blocks initial HSM activation")
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
+        elif isinstance(value, bytes):
+            # Token snapshots compress JSON before encrypting it.
+            if len(value) > _MAX_SCAN_BYTES:
+                raise HSMError("HSM dependency scan byte limit reached")
+            try:
+                decoder = zlib.decompressobj()
+                decoded = decoder.decompress(value, _MAX_SCAN_BYTES + 1)
+            except zlib.error:
+                decoded = value
+            else:
+                if len(decoded) > _MAX_SCAN_BYTES or decoder.unconsumed_tail or not decoder.eof:
+                    raise HSMError("HSM dependency scan cannot verify compressed state")
+            try:
+                pending.append((json.loads(decoded), depth + 1))
+            except (ValueError, UnicodeError):
+                if decoded.startswith(b"gAAAA"):
+                    pending.append((decoded.decode("ascii", errors="replace"), depth + 1))
+        elif isinstance(value, str) and re.fullmatch(r"gAAAA[A-Za-z0-9_-]+={0,2}", value):
+            try:
+                decoded = decryptor.decrypt(value.encode("ascii"))
+            except InvalidToken:
+                try:
+                    legacy.decrypt(value.encode("ascii"))
+                except InvalidToken:
+                    continue  # PSK ciphertext and unrelated strings are not hub-key dependencies.
+                raise HSMError("Migrate nested legacy ciphertext before initial HSM activation") from None
+            pending.append((decoded, depth + 1))
+
+
+def _initial_dependencies(hub, decryptor, documents):
+    """Inspect live state and active local stores, never backups or history trees."""
+    legacy = hub_encryption._legacy_fernet
+    if hub_encryption.hsm_keyring is not None or legacy is None:
+        return  # KEK rewrap removes no decrypt key.
+    roots = documents + [hub.state.system_state, getattr(hub.state, "tenant_state", {})]
+    # Config/identity stores are top-level. Tenant shards and cache/ are derived
+    # data, deliberately excluded along with backup/history subdirectories.
+    directories = {hub.state.data_dir, os.path.dirname(hub.key_manager.storage_path)}
+    mailbox = getattr(hub, "mailbox", None)
+    if mailbox is not None:
+        directories.add(os.path.dirname(mailbox._path))
+    for directory in directories:
+        for path in Path(directory).iterdir():
+            if not path.is_file() or path.suffix not in {".json", ".enc"}:
+                continue
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_SCAN_BYTES + 1)
+            if len(raw) > _MAX_SCAN_BYTES:
+                raise HSMError("HSM dependency scan byte limit reached")
+            try:
+                roots.append(raw.decode("ascii"))
+            except UnicodeError:
+                continue
+            # Plain pointers/config can contain references to remote ciphertext.
+            try:
+                roots.append(json.loads(raw))
+            except (ValueError, UnicodeError):
+                pass
+    _scan_dependencies(roots, decryptor, legacy)
 
 
 def _stage(directory: str, content: bytes) -> str:
@@ -46,13 +131,15 @@ def _preflight(hub):
     paths = [state.system_path, state.tenants_path, manager.storage_path,
              manager.hub_secret_path, manager.recovery_root_path]
     paths.append(os.path.join(state.data_dir, "simulations_store.json"))
+    documents = []
     for path in paths:
         if not os.path.isfile(path):
             continue
         try:
-            decryptor.decrypt(Path(path).read_bytes())
+            documents.append(decryptor.decrypt(Path(path).read_bytes()))
         except InvalidToken:
             raise HSMError("Migrate plaintext/legacy critical stores to current data keys before HSM activation") from None
+    _initial_dependencies(hub, decryptor, documents)
 
 
 def prepare(hub, provider: str, key_id: str) -> dict:
@@ -79,7 +166,7 @@ def prepare(hub, provider: str, key_id: str) -> dict:
         if not match or match[1] not in _RAW | _BOOT:
             lines.append(line)
     lines.extend(f"{key}={value}" for key, value in updates.items())
-    return {"document": document, "updates": updates, "env_path": env_path,
+    return {"hub": hub, "document": document, "updates": updates, "env_path": env_path,
             "before": hashlib.sha256(before).hexdigest(), "target": target,
             "ring_bytes": json.dumps(document, sort_keys=True).encode(),
             "env_bytes": ("\n".join(lines) + "\n").encode(), "staged": []}
@@ -98,6 +185,7 @@ def commit(plan: dict, authorize):
         # Preparation has no writes, so a cancelled provider request cannot leave
         # an orphaned env copy. Stage only inside this serialized commit.
         authorize()
+        _preflight(plan["hub"])
         directory = os.path.dirname(plan["target"])
         plan["staged"].append(_stage(directory, plan["ring_bytes"]))
         plan["staged"].append(_stage(directory, plan["env_bytes"]))

@@ -72,6 +72,20 @@ use these controls.
 Activation verifies that critical existing stores decrypt with the current or
 previous strong keys. A plaintext/legacy critical store blocks activation
 instead of silently stranding it; complete its existing migration first.
+The first activation also checks nested ciphertext in live state and top-level
+local stores, including compressed API-token snapshots and the mailbox. A
+legacy-key dependency or a scan limit blocks publication without changing data.
+Derived tenant shards/cache files and backup/history directories are excluded.
+
+Remote hub-key ciphertext cannot be verified in this initial phase. First
+activation is conservatively refused while cloud-backed hub-mode Credential
+Vault records, hub-generated secret records or API-token snapshots are present,
+even when those remote values already use a strong key. There is no override;
+retain existing custody until an approved migration makes those stores locally
+verifiable or a future remote-verification feature is available. PSK-mode
+credentials are unaffected. KEK rewrap on an already-HSM hub removes no decrypt
+key and does not impose this first-activation eligibility check.
+
 All current/previous DEKs must successfully wrap and unwrap before publication.
 Activation leaves the DEKs and ciphertext unchanged, preserving in-flight OIDC
 cookies, and does not restart the hub automatically.

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+import zlib
 
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
@@ -237,6 +238,108 @@ def test_plaintext_or_legacy_critical_store_blocks_activation_before_any_write(i
     before = install.env.read_bytes()
     with pytest.raises(hsm.HSMError, match="Migrate plaintext/legacy"):
         hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    assert install.env.read_bytes() == before
+    assert not list(install.env.parent.glob(".hsm-*"))
+
+
+@pytest.mark.parametrize("location", ["live", "system", "mailbox", "compressed", "wrapped", "raw-wrapped"])
+def test_nested_legacy_dependencies_block_activation_without_writes(install, location):
+    """Strong outer encryption cannot conceal an inner weak-key dependency."""
+    token = install.encryption._legacy_fernet.encrypt(b"old credential").decode()
+    nested = {"notifications": {"smtp_password_enc": token}}
+    if location == "wrapped":
+        nested = {"blob": install.encryption.encrypt(json.dumps(nested)).decode()}
+    elif location == "raw-wrapped":
+        nested = {"blob": install.encryption.encrypt(token).decode()}
+    if location == "live":
+        install.hub.state.system_state = nested
+    elif location == "system":
+        Path(install.hub.state.system_path).write_bytes(install.encryption.encrypt(json.dumps(nested)))
+    elif location in {"mailbox", "wrapped", "raw-wrapped"}:
+        (install.env.parent / "mailbox.json").write_bytes(install.encryption.encrypt(json.dumps(nested)))
+    else:
+        raw = zlib.compress(json.dumps(nested).encode())
+        (install.env.parent / ("llm_api_tokens_" + "b" * 32 + ".enc")).write_bytes(
+            install.encryption.fernet.encrypt(raw))
+    before = install.env.read_bytes()
+    with pytest.raises(hsm.HSMError, match="nested legacy"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    assert install.env.read_bytes() == before
+    assert not list(install.env.parent.glob(".hsm-*"))
+
+
+@pytest.mark.parametrize("record", [
+    {"store": "kv", "kv_name": "opaque-reference"},
+    {"mode": "hub", "kv_name": "opaque-reference"},
+    {"backend": ["azure", "https://example.vault.azure.net"], "generation": "b" * 32},
+])
+def test_unverified_remote_dependencies_block_only_initial_activation(install, record):
+    """No plaintext or migration override may hide uninspected remote tokens."""
+    install.hub.state.system_state = {"nested": [record]}
+    with pytest.raises(hsm.HSMError, match="Unverified remote"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    install.hub.state.system_state = {}
+    _activate(install)
+    install.hub.state.system_state = {"nested": [record]}
+    hsm_setup.prepare(install.hub, "azure-key-vault", NEXT_ID)
+
+
+def test_strong_previous_psk_and_unrelated_nested_values_remain_eligible(install):
+    """Only authenticated legacy dependencies or unknown remote custody block."""
+    psk = Fernet(Fernet.generate_key()).encrypt(b"human-only").decode()
+    install.hub.state.system_state = {
+        "current": install.encryption.encrypt('{"value": "current"}').decode(),
+        "previous": Fernet(install.previous.encode()).encrypt(b"previous secret").decode(),
+        "psk": {"mode": "psk", "store": "kv", "kv_name": "opaque-reference", "blob": psk},
+        "plain": "gAAAAinvalid",
+    }
+    _activate(install)
+
+
+def test_dependency_scan_depth_limit_is_not_a_clean_result(install):
+    """Uninspected deep values cannot count as a safe migration."""
+    nested = {}
+    for _ in range(70):
+        nested = {"child": nested}
+    install.hub.state.system_state = nested
+    with pytest.raises(hsm.HSMError, match="scan limit"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+
+
+def test_dependency_scan_node_and_compressed_byte_limits_fail_closed(install, monkeypatch):
+    """Bounds cannot turn uninspected encrypted data into activation approval."""
+    monkeypatch.setattr(hsm_setup, "_MAX_SCAN_NODES", 2)
+    with pytest.raises(hsm.HSMError, match="scan limit"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    monkeypatch.setattr(hsm_setup, "_MAX_SCAN_NODES", 1_000_000)
+    monkeypatch.setattr(hsm_setup, "_MAX_SCAN_BYTES", 1024)
+    token = install.encryption.fernet.encrypt(zlib.compress(b"x" * 2048))
+    (install.env.parent / "api_tokens_active.enc").write_bytes(token)
+    with pytest.raises(hsm.HSMError, match="compressed state"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+
+
+def test_remote_token_pointer_and_unknown_legacy_store_block_activation(install):
+    """Top-level durable state is inspected beyond the original critical files."""
+    path = install.env.parent / "llm_api_tokens_store.json"
+    path.write_text(json.dumps({"backend": ["oci", "region:vault"], "generation": "b" * 32}))
+    with pytest.raises(hsm.HSMError, match="remote API token store"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    path.unlink()
+    path = install.env.parent / "other_store.enc"
+    path.write_bytes(install.encryption._legacy_fernet.encrypt(b"persistent state"))
+    with pytest.raises(hsm.HSMError, match="nested legacy"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+
+
+def test_commit_rechecks_nested_dependencies_after_provider_work(install):
+    """A state change while wrapping cannot bypass the local eligibility check."""
+    plan = hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    install.hub.state.system_state = {
+        "blob": install.encryption._legacy_fernet.encrypt(b"newly restored old value").decode()}
+    before = install.env.read_bytes()
+    with pytest.raises(hsm.HSMError, match="nested legacy"):
+        hsm_setup.commit(plan, lambda: None)
     assert install.env.read_bytes() == before
     assert not list(install.env.parent.glob(".hsm-*"))
 
