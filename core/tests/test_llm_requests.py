@@ -212,6 +212,53 @@ def test_failed_terminal_write_keeps_unknown_not_replayable(tmp_path, monkeypatc
     asyncio.run(scenario())
 
 
+def test_journal_full_rejects_admission_and_reuses_cached_done(tmp_path):
+    """Fresh admission returns no_capacity; cached done is reused without another call."""
+    async def scenario():
+        """Exercise full-journal rejection and restored-cache reuse."""
+        journal = RequestJournal(lambda: str(tmp_path))
+        journal.pruned_at = time.time()
+        journal.receipts = 5000
+        calls = []
+
+        async def run():
+            """Count admissions without dispatching a real model."""
+            calls.append(True)
+            return {"status": "SUCCESS", "text": "done"}
+
+        payload = request()
+        result = await journal.request(payload, "shared", ["ab"], run)
+        assert result["code"] == "no_capacity"
+        assert result["reason"] == "request_journal_full"
+        assert "request_state" not in result
+        assert len(calls) == 0
+        assert list(tmp_path.iterdir()) == []
+
+        status = await journal.request({**payload, "operation": "status"}, "shared", ["ab"], run)
+        assert status["request_state"] == "unknown"
+        assert len(calls) == 0
+
+        journal.receipts = 4999
+        result = await journal.request(payload, "shared", ["ab"], run)
+        assert result["request_state"] == "done"
+        assert len(calls) == 1
+        json_files = list(tmp_path.glob("*.json"))
+        assert len(json_files) == 1
+
+        restored = RequestJournal(lambda: str(tmp_path))
+        restored.pruned_at = time.time()
+        restored.receipts = 5000
+        dup = await restored.request(payload, "shared", ["ab"], run)
+        assert dup["request_state"] == "done"
+        assert len(calls) == 1
+        dup_status = await restored.request(
+            {**payload, "operation": "status"}, "shared", ["ab"], run)
+        assert dup_status["request_state"] == "done"
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
 def test_allowlist_checked_before_receipt_disclosure(tmp_path):
     """The existing task and certificate policy also protects cached completions."""
     async def scenario():
