@@ -118,7 +118,7 @@ class RequestJournal:
                     self.receipts = await asyncio.to_thread(self._prune)
                     self.pruned_at = time.time()
                 if self.receipts >= 5000:
-                    return {"status": "ERROR", "code": "request_journal_full", "request_state": "unknown"}
+                    return {"status": "ERROR", "code": "no_capacity", "reason": "request_journal_full"}
                 row = {"tenant": tenant, "task": request["task"], "fingerprint": fingerprint, "state": "running"}
                 await asyncio.to_thread(self._write, key, row)
                 self.receipts += 1
