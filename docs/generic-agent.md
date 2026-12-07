@@ -102,6 +102,16 @@ role's live status.
   one physical box can show up as several entries: the base agent under **Setup →
   Agents**, plus one Spoke row per loaded role under that role's own module page (DNS,
   DHCP, NetBox, etc.) — they are the same box, split by connection.
+- **Independent role bindings.** Initial auto-approval inherits the base agent's
+  tenant, but later changes to the base binding do not overwrite already-approved
+  role bindings. A Shared Proxmox role on a tenant-assigned base can be intentional.
+- **Relayed host status.** Spokes & Agents shows the actual parent spoke name,
+  not `pxmx` as a substitute name. Dashboard status resolves unambiguous legacy
+  hostnames to persisted agent identities, including after a hub restart: green
+  under 120 seconds since contact, yellow from 120 to under 300, and red thereafter.
+  Active alert severity can still raise the displayed status.
+  The agent's current tenant binding takes precedence over stale legacy spoke
+  metadata; a genuine direct spoke keeps its own binding.
 - **`LOAD_ROLE` / `UNLOAD_ROLE`.** On `LOAD_ROLE {role: "dns"}` the agent (1) clones the
   sibling repo if the role isn't in-repo yet (`dns`/`dhcp`/`console` ship inside the `lm`
   clone; `network`, `netbox`, `opnsense`, `ldap`, `simulation`, `cppm`, `proxmox`, `le`,
