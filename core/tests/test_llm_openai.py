@@ -394,8 +394,9 @@ def test_concurrent_chat_preparations_only_start_one_job(monkeypatch):
     asyncio.run(run())
 
 
-def test_chat_over_signed_websocket_rpc(monkeypatch):
-    """Deliver a chat through the hub RPC and spoke handler over signed frames."""
+@pytest.mark.parametrize("invalid", [None, "spoke", "hub"])
+def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
+    """Only mutually authenticated spokes receive signed chat commands."""
     import secrets
     from dataclasses import asdict
 
@@ -403,7 +404,10 @@ def test_chat_over_signed_websocket_rpc(monkeypatch):
 
     monkeypatch.syspath_prepend(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
     from agent.src import llm_spoke
-    from security.signer import MessageSigner, encode_frame, split_frame
+    from hc_harness import Run, Script
+    from security.key_manager import KeyManager, ManagedKey
+    from security.signer import MessageSigner, encode_frame
+    from test_handle_connection import BASE
     from test_request_response_event_wake import _Hub
     from test_spoke_command_concurrency import _ConcSpoke
 
@@ -420,65 +424,118 @@ def test_chat_over_signed_websocket_rpc(monkeypatch):
 
     monkeypatch.setattr(llm_spoke, "ollama_request", runtime)
 
+    async def idle(*args):
+        """Replace unrelated telemetry loops in the connection fixture."""
+        await asyncio.Event().wait()
+
     async def run():
-        """Exchange real command and response frames on a loopback socket."""
+        """Exchange a chat after real mutual authentication on a loopback socket."""
         worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
         worker._service_started = True
         worker._runtime_version = llm_spoke.CHAT_RUNTIME_VERSION
+        session_secret, hub_secret = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         spoke = _ConcSpoke()
-        spoke.modules = {"llm": worker}
-        spoke.secret = secrets.token_urlsafe(32)
+        spoke.spoke_id = "spoke-1"
+        spoke.secret = secrets.token_urlsafe(32) if invalid == "spoke" else session_secret
         spoke.signer = MessageSigner(spoke.secret)
-        lock, sem = asyncio.Lock(), asyncio.Semaphore(8)
-        seen = []
+        spoke.hub_secrets = [secrets.token_urlsafe(32) if invalid == "hub" else hub_secret]
+        spoke.modules = {"llm": worker}
+        spoke.module_type = "llm"
+        spoke.onboarding_psk = spoke.tenant_id_hint = spoke.install_uuid = spoke.hostname = None
+        spoke._hub_secret_warned = False
+        spoke._apply_tcp_keepalive = lambda ws: None
+        spoke._touch_healthy_marker = lambda: None
+        spoke._persist_session_secret = lambda secret: None
+        spoke._extra_auth_fields = lambda: {}
+        spoke._heartbeat_thread_target = lambda *args: None
+        spoke._log_relay_task = spoke._health_heartbeat_task = idle
+        spoke._create_spoke_tasks = lambda ws: []
 
-        async def serve(websocket):
-            """Verify a hub command and dispatch it through the real spoke handler."""
-            message, valid = spoke._decode_frame(await websocket.recv())
-            assert valid
-            seen.append(message["payload"]["type"])
-            await spoke._handle_one_command(
-                websocket, message["payload"]["type"], message["payload"]["data"],
-                message["header"]["message_id"], lock, sem)
+        # Use the real hub phases and key checks with synthetic persistent state.
+        harness = Run(Script(overrides=BASE))
+        auth_hub = harness.hub
+        auth_hub.approved_modules[spoke.spoke_id] = True
+        keys = KeyManager.__new__(KeyManager)
+        keys.hub_secrets = [hub_secret]
+        keys._recovery_root = secrets.token_urlsafe(32)
+        keys.keys = {spoke.spoke_id: ManagedKey("k1", session_secret, time.time(), time.time() + 300)}
+        keys.history = {}
+        verifications = []
+        verify_signature = keys.verify_signature_source
 
-        pool, hub = make_pool(), _Hub()
-        pool.hub.request_response = hub.request_response
+        def verify(*args):
+            """Record real hub signature verification for the worker reply."""
+            result = verify_signature(*args)
+            verifications.append(result)
+            return result
+
+        keys.verify_signature_source = verify
+        auth_hub.key_manager = keys
+        rpc = _Hub()
+        auth_hub._route_spoke_reply = rpc._route_spoke_reply
+        pool = make_pool()
+        pool.hub.request_response = rpc.request_response
         pool.hub.state.system_state["global_config"]["llm_task_models"] = {"coding": [
             {"model": JOB["model"], "digest": DIGEST}]}
-        pool.report("a", pool.hub.active_connections["a"], {
-            "status": "SUCCESS", "models": {JOB["model"]: DIGEST},
-            "available": True, "supports_chat_v1": True})
+        hub_finished = asyncio.Event()
+
+        async def serve(websocket):
+            """Run the hub connection lifecycle and signal when cleanup finishes."""
+            try:
+                await auth_hub.handle_connection(websocket)
+            finally:
+                hub_finished.set()
 
         async with websockets.serve(serve, "127.0.0.1", 0) as server:
-            port = server.sockets[0].getsockname()[1]
-            async with websockets.connect(f"ws://127.0.0.1:{port}") as websocket:
+            spoke.hub_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            client = asyncio.create_task(spoke._connect_and_serve())
+            try:
+                if invalid:
+                    await asyncio.wait_for(client, 10)
+                    await asyncio.wait_for(hub_finished.wait(), 10)
+                    if invalid == "spoke":
+                        assert any(c[0] == "_record_spoke_auth_failure" and c[1][2] == "invalid_secret"
+                                   for c in harness.calls)
+                    else:
+                        assert any(c[0] == "_record_hub_identity_rejection" for c in harness.calls)
+                    assert not any(c[0] == "record_spoke_event" and c[1][1] == "mutual_auth_complete"
+                                   for c in harness.calls)
+                    assert not rpc.sent
+                    return
+
+                # Wait until the hub has authenticated the spoke and the spoke has verified the hub.
+                for _ in range(500):
+                    socket = auth_hub.active_connections.get(spoke.spoke_id)
+                    if socket and any(c[0] == "record_spoke_event" and c[1][1] == "mutual_auth_complete"
+                                      for c in harness.calls):
+                        break
+                    if client.done():
+                        await client
+                        raise AssertionError("spoke disconnected before authentication")
+                    await asyncio.sleep(.01)
+                else:
+                    raise AssertionError("mutual authentication timed out")
+                pool.hub.active_connections["a"] = socket
+                pool.report("a", socket, {"status": "SUCCESS", "models": {JOB["model"]: DIGEST},
+                                          "available": True, "supports_chat_v1": True})
+
                 async def send(message):
-                    """Send the hub envelope using the normal signed-frame format."""
-                    await websocket.send(encode_frame(spoke.signer, asdict(message)))
+                    """Send the hub command over the authenticated socket."""
+                    await socket.send(encode_frame(spoke.signer, asdict(message)))
 
-                async def receive():
-                    """Verify the reply and hand it to the real hub correlation router."""
-                    signature, body = split_frame(await websocket.recv())
-                    assert spoke.signer.verify_bytes(body.encode(), signature)
-                    message = json.loads(body)
-                    conn = SimpleNamespace(spoke_id="spoke-1", pk="spoke-1", peer_ip="127.0.0.1")
-                    await hub._route_spoke_reply(conn, message, message["payload"])
-
-                hub.on_send = send
-                receiver = asyncio.create_task(receive())
-                try:
-                    result = await asyncio.wait_for(pool.complete("tenant-a", {
-                        "task": "coding", "format": "chat", "chat": CHAT}), 10)
-                    await asyncio.wait_for(receiver, 10)
-                finally:
-                    receiver.cancel()
-                    await asyncio.gather(receiver, return_exceptions=True)
-                assert seen == ["LLM_CHAT"]
+                rpc.on_send = send
+                result = await asyncio.wait_for(pool.complete("tenant-a", {
+                    "task": "coding", "format": "chat", "chat": CHAT}), 10)
                 assert result["status"] == "SUCCESS"
                 call = result["message"]["tool_calls"][0]
                 assert call["function"]["name"] == "lookup"
                 assert json.loads(call["function"]["arguments"]) == {"key": "value"}
-                hub.assert_clean()
+                assert len(rpc.sent) == 1 and rpc.sent[0].payload.type == "LLM_CHAT"
+                assert "current" in verifications
+                rpc.assert_clean()
+            finally:
+                client.cancel()
+                await asyncio.gather(client, return_exceptions=True)
 
     asyncio.run(run())
 
