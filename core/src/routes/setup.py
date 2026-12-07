@@ -17,6 +17,8 @@ from access import (
 # Ids of spokes that connect directly to the hub (not relayed through another spoke).
 from spoke_alert_sync import direct_module_ids as _direct_module_ids
 from hub_spoke_registry import LEGACY_NAC_RECORD_ID
+# Agent name → GUID mapping (moved to display_names to share with dashboard).
+from display_names import agent_name_to_guid as _agent_name_to_guid
 
 # ── /setup/pending_spokes cache (stale-while-revalidate) ─────────────────────
 # The Spokes & Agents page polls /setup/pending_spokes on every load + every
@@ -238,39 +240,6 @@ def _agent_last_seen_for(relayed_last, *keys):
     vals = [v for v in vals if isinstance(v, (int, float)) and v > 0]
     # Return the newest one, or None.
     return max(vals) if vals else None
-
-
-def _agent_name_to_guid(agent_config, agent_info):
-    """``{raw agent name: guid}`` built from persisted ``agent_config``
-    (hostname / display_name) and in-memory ``agent_info`` (agent_id).
-    Only keys whose own id differs from the name (i.e. guid-migrated) count,
-    and a name claimed by two different guids is dropped as ambiguous rather
-    than guessed. Pure for unit tests."""
-    # Name -> guid map, plus names seen with more than one guid.
-    found = {}
-    ambiguous = set()
-
-    def _add(name, guid):
-        """Record ``name`` -> ``guid``, marking the name ambiguous if it maps to another guid."""
-        # Ignore empty values and ids that are not migrated (name equals guid).
-        if not name or not guid or name == guid:
-            return
-        # A second, different guid for the same name makes it ambiguous.
-        if found.get(name, guid) != guid:
-            ambiguous.add(name)
-        found[name] = guid
-
-    # Names from persisted agent config.
-    for guid, cfg in (agent_config or {}).items():
-        if isinstance(cfg, dict):
-            for field in ("agent_id", "hostname", "display_name"):
-                _add(cfg.get(field), guid)
-    # Names from live agent info.
-    for guid, info in (agent_info or {}).items():
-        if isinstance(info, dict):
-            _add(info.get("agent_id"), guid)
-    # Drop ambiguous names.
-    return {n: g for n, g in found.items() if n not in ambiguous}
 
 
 def _leaked_approved_agent_ids(approved, relay_ids, direct_ids):
