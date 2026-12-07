@@ -132,8 +132,10 @@ results. The request including messages and tools is limited to 192 KiB; the
 reply is limited to 256 KiB. The worker requests Ollama with context truncation
 and shifting disabled, so an oversized context should fail rather than drop
 conversation history; qualify this behavior with the target CPU model and
-runtime. Task-profile sampling and output limits apply; request-level sampling,
-token limits, `tool_choice`, images, audio and other unsupported fields return
+runtime. One default-tool CLI request used 17,750 tokens and exceeded an
+8,192-token context; size and qualify the task profile's `num_ctx` for the
+workload and worker memory. Task-profile sampling and output limits apply;
+request-level sampling, token limits, `tool_choice`, images, audio and other unsupported fields return
 an error. A model must itself support the requested tool calls. The adapter
 accepts a bounded, reference-free subset of JSON Schema: types, properties,
 required, items, descriptions, primitive enums, `anyOf`, and boolean

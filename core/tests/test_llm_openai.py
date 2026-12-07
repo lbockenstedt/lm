@@ -542,6 +542,7 @@ def test_chat_over_authenticated_websocket_rpc(monkeypatch, invalid):
 
 @pytest.mark.parametrize(("detail", "code"), [
     ("the prompt is longer than the context length currently available", "context_too_large"),
+    ('{"error":"request (17750 tokens) exceeds the available context size (8192 tokens), try increasing it"}', "context_too_large"),
     ("model does not support tools", "tools_unsupported"),
     ("synthetic private output", "inference_failed"),
 ])

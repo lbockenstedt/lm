@@ -534,7 +534,8 @@ class LlmSpoke(BaseSpoke):
         except ValueError as exc:
             # Only classify known fixed runtime phrases; never log or return the body.
             detail = str(exc).lower()
-            if "prompt is longer than the context length currently available" in detail:
+            if ("prompt is longer than the context length currently available" in detail
+                    or re.search(r"request \(\d+ tokens\) exceeds the available context size \(\d+ tokens\)", detail)):
                 return {"status": "ERROR", "code": "context_too_large"}
             if "does not support tools" in detail:
                 return {"status": "ERROR", "code": "tools_unsupported"}
