@@ -179,6 +179,9 @@ class StateManager:
             with open(path, "rb") as f:
                 content = f.read()
                 if not content:
+                    from security.hsm import HSMError, enabled
+                    if enabled():
+                        raise HSMError("Existing HSM state file is empty")
                     return None
                 try:
                     # Try decrypting (current key → previous rotation keys →
@@ -205,6 +208,9 @@ class StateManager:
                             f"Decryption failed for {path} and "
                             f"LM_ALLOW_PLAINTEXT_FALLBACK=0 — refusing plaintext "
                             f"fallback (re-run rotate_fernet_key to re-encrypt).")
+                        from security.hsm import HSMError, enabled
+                        if enabled():
+                            raise HSMError("Existing HSM state could not be decrypted")
                         return None
                     logger.warning(f"Decryption failed for {path}, trying plain text: {e}")
                     # Fallback to plain text for migration (re-read as text)
@@ -213,6 +219,9 @@ class StateManager:
         # Any other read error is logged and treated as no state.
         except Exception as e:
             logger.error(f"Critical error reading state file {path}: {e}")
+            from security.hsm import HSMError, enabled
+            if enabled():
+                raise HSMError("Cannot load existing encrypted hub state in HSM mode") from None
             return None
 
     def _save_file(self, path: str, data: Dict):

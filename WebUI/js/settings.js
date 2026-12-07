@@ -4428,6 +4428,11 @@ function _renderSettingsKeyVaultTile(content) {
             </div>
         </div>`;
     loadKeyVault();
+    // Keep HSM controls isolated from the classic page's legacy inline handlers.
+    const hsmRoot = document.createElement('div');
+    hsmRoot.id = 'hsm-key-controls';
+    content.appendChild(hsmRoot);
+    lmViews.hsmKeys?.(hsmRoot.id);
     // Auto-save on change (allowlist mapper — restore controls + backup-list
     // display are excluded).
     _attachAutoSave(content, _keyVaultSaveFnFor, 'keyVaultAutoSave');

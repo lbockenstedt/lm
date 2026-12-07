@@ -1,0 +1,4 @@
+# Optional initial-install dependencies for HSM envelope key custody.
+-c requirements.txt
+azure-identity>=1.16,<2.0
+azure-keyvault-keys>=4.9,<5.0
