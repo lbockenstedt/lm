@@ -109,9 +109,23 @@ role's live status.
   not `pxmx` as a substitute name. Dashboard status resolves unambiguous legacy
   hostnames to persisted agent identities, including after a hub restart: green
   under 120 seconds since contact, yellow from 120 to under 300, and red thereafter.
-  Active alert severity can still raise the displayed status.
-  The agent's current tenant binding takes precedence over stale legacy spoke
-  metadata; a genuine direct spoke keeps its own binding.
+  The dashboard displays at most one metadata row per resolved agent, preferring
+  canonical identity metadata over a deterministic legacy alias. Persisted
+  metadata is never deleted. Real direct spokes and ambiguous hostname identities
+  are not merged.
+- **Relayed host ownership.** An explicit `client_simulation.tenant_id` overrides
+  stale legacy metadata. If unset, the newest relay/heartbeat parent evidence
+  must identify one approved hypervisor or simulation spoke with a tenant binding;
+  that binding is inherited even if the parent is offline. Missing, conflicting,
+  unapproved, or wrong-type evidence never guesses another spoke or assumes a
+  shared parent. Unresolved ownership is visible only to global admins without a
+  selected tenant. No stored bindings change; genuine direct spokes retain their
+  own bindings.
+- **Relayed host alerts.** The canonical `agent:<guid>` alert tier takes precedence
+  whenever present, even when its severity is lower or `none` compared with a stale
+  hostname error. Only when the canonical alert is absent does the highest severity
+  among matching unambiguous legacy aliases apply. An alert can raise the displayed
+  severity, but a genuinely offline host remains red regardless of alert tier.
 - **`LOAD_ROLE` / `UNLOAD_ROLE`.** On `LOAD_ROLE {role: "dns"}` the agent (1) clones the
   sibling repo if the role isn't in-repo yet (`dns`/`dhcp`/`console` ship inside the `lm`
   clone; `network`, `netbox`, `opnsense`, `ldap`, `simulation`, `cppm`, `proxmox`, `le`,

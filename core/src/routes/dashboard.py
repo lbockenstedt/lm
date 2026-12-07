@@ -51,12 +51,18 @@ def relayed_agent_last_seen(hub) -> dict:
             out[apk] = max(out.get(apk, 0.0), float(ts))
     # Persisted identities bridge old hostname rows to GUID-keyed heartbeats.
     system_state = getattr(getattr(hub, "state", None), "system_state", {}) or {}
-    agent_names = agent_name_to_guid(
-        system_state.get("agent_config", {}), getattr(hub, "agent_info", {}) or {})
+    configs = system_state.get("agent_config", {}) or {}
+    agent_names = agent_name_to_guid(configs, getattr(hub, "agent_info", {}) or {})
     direct_ids = direct_module_ids(system_state)
     connected = set(getattr(hub, "active_connections", {}) or {})
     for alias, guid in agent_names.items():
-        if guid in out and alias not in direct_ids and alias not in connected:
+        primary = hub._primary_key(alias)
+        if (alias in direct_ids or alias in connected or alias in configs
+                or primary in direct_ids or primary in connected):
+            continue
+        if alias in out:
+            out[guid] = max(out.get(guid, 0.0), out[alias])
+        if guid in out:
             out[alias] = max(out.get(alias, 0.0), out[guid])
     return out
 
@@ -90,6 +96,66 @@ def infra_item_status(hub, sid, tier, connected, agent_last, now=None):
     if tier == "warning" or (agent_age is not None and agent_age >= _AGENT_GREEN_S):
         return online, "yellow"
     return online, "green"
+
+
+def _infra_agent_id(agent_id, configs, names):
+    """Prefer a canonical config key over an agent's unambiguous legacy aliases."""
+    return agent_id if agent_id in configs else names.get(agent_id, agent_id)
+
+
+def _infra_agent_tenants(hub, agent_names):
+    """Resolve agent ownership from explicit config or its latest verified parent."""
+    state = hub.state.system_state
+    configs = state.get("agent_config", {}) or {}
+    metadata = state.get("module_metadata", {}) or {}
+    direct_ids = direct_module_ids(state) | set(getattr(hub, "active_connections", {}) or {})
+    parents = {}
+
+    def _record(agent_id, parent, timestamp):
+        """Retain the newest relay evidence, including conflicting parent claims."""
+        if not parent or not isinstance(timestamp, (int, float)) or not timestamp > 0:
+            return
+        if agent_id not in configs and (
+                agent_id in direct_ids or hub._primary_key(agent_id) in direct_ids):
+            return
+        agent_id = _infra_agent_id(agent_id, configs, agent_names)
+        parent = hub._primary_key(parent)
+        previous, candidates = parents.get(agent_id, (0, set()))
+        if timestamp > previous:
+            parents[agent_id] = (timestamp, {parent})
+        elif timestamp == previous:
+            candidates.add(parent)
+
+    # Live relay records and durable heartbeat keys carry the same parent evidence.
+    for agent_id, info in (getattr(hub, "agent_info", {}) or {}).items():
+        if isinstance(info, dict):
+            _record(agent_id, info.get("spoke_id"), info.get("last_seen"))
+    heartbeat = getattr(getattr(hub, "heartbeat", None), "last_seen", {}) or {}
+    for key, timestamp in heartbeat.items():
+        if isinstance(key, str) and ":" in key:
+            parent, agent_id = key.split(":", 1)
+            _record(agent_id, parent, timestamp)
+
+    # An offline parent's persisted approval/type/binding remain authoritative.
+    owners = {}
+    approved = getattr(hub, "approved_modules", {}) or {}
+    types = getattr(hub, "spoke_module_types", {}) or {}
+    for agent_id, cfg in configs.items():
+        if not isinstance(cfg, dict):
+            continue
+        explicit = access.raw_tenant_id((cfg.get("client_simulation") or {}).get("tenant_id"))
+        owners[agent_id] = explicit
+        if explicit:
+            continue
+        _, candidates = parents.get(agent_id, (0, set()))
+        if len(candidates) != 1:
+            continue
+        parent = next(iter(candidates))
+        meta = metadata.get(parent) or {}
+        if (approved.get(parent) is True
+                and (types.get(parent) or meta.get("module_type")) in {"hypervisor", "simulation"}):
+            owners[agent_id] = access.raw_tenant_id(meta.get("tenant_id"))
+    return owners
 
 
 def _spoke_rosters(hub) -> dict:
@@ -494,33 +560,52 @@ def register(app, hub, ctx):
         agent_last = relayed_agent_last_seen(hub)
         agent_config = hub.state.system_state.get("agent_config", {}) or {}
         agent_names = agent_name_to_guid(agent_config, hub.agent_info)
+        agent_tenants = _infra_agent_tenants(hub, agent_names)
         direct_ids = direct_module_ids(hub.state.system_state) | connected
         now = time.time()
+        # Preserve legacy alerts across row deduplication, but canonical state always wins.
+        agent_alerts = {}
+        severity = {"none": 0, "warning": 1, "error": 2}
+        for alert_id, tier in alerts.items():
+            if (alert_id in direct_ids or hub._primary_key(alert_id) in direct_ids
+                    or (md.get(alert_id) or {}).get("module_type")):
+                continue
+            agent_id = _infra_agent_id(alert_id, agent_config, agent_names)
+            if agent_id in agent_config and severity.get(tier, 0) >= severity.get(
+                    agent_alerts.get(agent_id), 0):
+                agent_alerts[agent_id] = tier
 
-        # One row per spoke, skipping those bound to another tenant.
+        # Prefer canonical metadata, then a deterministic legacy alias; never erase state.
         items = []
-        for sid, meta in md.items():
+        seen_agents = set()
+        for sid, meta in sorted(md.items(), key=lambda row: (row[0] not in agent_config, row[0])):
             meta = meta or {}
             stid = meta.get("tenant_id")
-            agent_id = hub._agent_primary_key(sid)
-            agent_id = agent_names.get(agent_id, agent_id)
+            agent_id = _infra_agent_id(sid, agent_config, agent_names)
             cfg = agent_config.get(agent_id)
             is_agent = (
-                sid not in direct_ids and not meta.get("module_type")
+                sid not in direct_ids and hub._primary_key(sid) not in direct_ids
+                and not meta.get("module_type")
                 and isinstance(cfg, dict))
             if is_agent:
-                # The agent's explicit ownership wins over leaked legacy metadata.
-                stid = (cfg.get("client_simulation") or {}).get("tenant_id") or stid
-            if not want_all and tid and stid and not access.same_tenant(stid, tid):
+                if agent_id in seen_agents:
+                    continue
+                seen_agents.add(agent_id)
+                stid = agent_tenants.get(agent_id)
+                # Unknown ownership is admin-only, never inferred from leaked metadata.
+                if not want_all and (not stid or not access.in_tenant_scope(
+                        stid, access.tenant_scope_ids(tid or " "))):
+                    continue
+            elif not want_all and tid and stid and not access.same_tenant(stid, tid):
                 continue  # bound to another tenant (untagged = shared infra → shown)
             tier = alerts.get(sid, "none")
             if is_agent:
-                tier = alerts.get(f"agent:{agent_id}", tier)
-            online, status = infra_item_status(hub, sid, tier, connected,
+                tier = alerts.get(f"agent:{agent_id}", agent_alerts.get(agent_id, "none"))
+            online, status = infra_item_status(hub, agent_id if is_agent else sid, tier, connected,
                                                agent_last, now)
             items.append({
                 "id": sid,
-                "name": node_name(hub.state.system_state, sid),
+                "name": node_name(hub.state.system_state, sid, hub.agent_info),
                 "type": hub.spoke_module_types.get(hub._primary_key(sid)) or meta.get("module_type") or "",
                 "role": meta.get("role") or "",
                 "tenant": stid or "",
