@@ -394,6 +394,95 @@ def test_concurrent_chat_preparations_only_start_one_job(monkeypatch):
     asyncio.run(run())
 
 
+def test_chat_over_signed_websocket_rpc(monkeypatch):
+    """Deliver a chat through the hub RPC and spoke handler over signed frames."""
+    import secrets
+    from dataclasses import asdict
+
+    import websockets
+
+    monkeypatch.syspath_prepend(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+    from agent.src import llm_spoke
+    from security.signer import MessageSigner, encode_frame, split_frame
+    from test_request_response_event_wake import _Hub
+    from test_spoke_command_concurrency import _ConcSpoke
+
+    def runtime(path, body=None, timeout=None):
+        """Return synthetic inventory and a tool call from the local runtime."""
+        if path == "/api/version":
+            return {"version": llm_spoke.CHAT_RUNTIME_VERSION}
+        if path == "/api/tags":
+            return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
+        assert path == "/api/chat"
+        return {"done": True, "done_reason": "stop", "model": JOB["model"],
+                "message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "lookup", "arguments": {"key": "value"}}}]}}
+
+    monkeypatch.setattr(llm_spoke, "ollama_request", runtime)
+
+    async def run():
+        """Exchange real command and response frames on a loopback socket."""
+        worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
+        worker._service_started = True
+        worker._runtime_version = llm_spoke.CHAT_RUNTIME_VERSION
+        spoke = _ConcSpoke()
+        spoke.modules = {"llm": worker}
+        spoke.secret = secrets.token_urlsafe(32)
+        spoke.signer = MessageSigner(spoke.secret)
+        lock, sem = asyncio.Lock(), asyncio.Semaphore(8)
+        seen = []
+
+        async def serve(websocket):
+            """Verify a hub command and dispatch it through the real spoke handler."""
+            message, valid = spoke._decode_frame(await websocket.recv())
+            assert valid
+            seen.append(message["payload"]["type"])
+            await spoke._handle_one_command(
+                websocket, message["payload"]["type"], message["payload"]["data"],
+                message["header"]["message_id"], lock, sem)
+
+        pool, hub = make_pool(), _Hub()
+        pool.hub.request_response = hub.request_response
+        pool.hub.state.system_state["global_config"]["llm_task_models"] = {"coding": [
+            {"model": JOB["model"], "digest": DIGEST}]}
+        pool.report("a", pool.hub.active_connections["a"], {
+            "status": "SUCCESS", "models": {JOB["model"]: DIGEST},
+            "available": True, "supports_chat_v1": True})
+
+        async with websockets.serve(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{port}") as websocket:
+                async def send(message):
+                    """Send the hub envelope using the normal signed-frame format."""
+                    await websocket.send(encode_frame(spoke.signer, asdict(message)))
+
+                async def receive():
+                    """Verify the reply and hand it to the real hub correlation router."""
+                    signature, body = split_frame(await websocket.recv())
+                    assert spoke.signer.verify_bytes(body.encode(), signature)
+                    message = json.loads(body)
+                    conn = SimpleNamespace(spoke_id="spoke-1", pk="spoke-1", peer_ip="127.0.0.1")
+                    await hub._route_spoke_reply(conn, message, message["payload"])
+
+                hub.on_send = send
+                receiver = asyncio.create_task(receive())
+                try:
+                    result = await asyncio.wait_for(pool.complete("tenant-a", {
+                        "task": "coding", "format": "chat", "chat": CHAT}), 10)
+                    await asyncio.wait_for(receiver, 10)
+                finally:
+                    receiver.cancel()
+                    await asyncio.gather(receiver, return_exceptions=True)
+                assert seen == ["LLM_CHAT"]
+                assert result["status"] == "SUCCESS"
+                call = result["message"]["tool_calls"][0]
+                assert call["function"]["name"] == "lookup"
+                assert json.loads(call["function"]["arguments"]) == {"key": "value"}
+                hub.assert_clean()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("detail", "code"), [
     ("the prompt is longer than the context length currently available", "context_too_large"),
     ("model does not support tools", "tools_unsupported"),
