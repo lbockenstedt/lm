@@ -9,7 +9,9 @@ from api import (
     get_netbox_spoke, get_tenant_scoping, logger, os, secrets, time,
 )
 # Tenant access checks and RBAC (group + per-user) effective-permission resolution.
-from access import check_tenant_access, granted_tenants, resolve_effective_permissions
+from access import (check_tenant_access, granted_tenants, read_scope,
+                    resolve_effective_permissions, session_effective_tenant,
+                    tenant_is_shared, write_scope)
 # One-time RSA key exchange so the browser never sends the password in clear text.
 from security import login_crypto
 # Resolves a user's password hash, including hashes held in the credential store.
@@ -217,13 +219,24 @@ def register(app, hub, ctx):
         sess = _session_user(request)
         if sess and sess.get("impersonator"):
             raise HTTPException(status_code=403, detail="Not allowed while impersonating a user")
-        # A real cookie session mints a token for its own user, reusing its user record.
-        if sess and not sess.get("api_token"):   # a cookie session mints for itself
-            user_id = sess.get("user_id")
-            snap = sess.get("user") or {}
-            snap.setdefault("user_id", user_id)
-        # Otherwise authenticate with username + password, with the same throttling as login.
-        else:                                      # username + password (throttled, like login)
+        cookie_user = sess.get("user_id") if sess and not sess.get("api_token") else None
+
+        def authorize():
+            """Authenticate against current identity state while token issuance is locked."""
+            if cookie_user:
+                current = _session_user(request)
+                if (not current or current.get("api_token") or current.get("impersonator")
+                        or current.get("user_id") != cookie_user):
+                    raise HTTPException(status_code=401, detail="Not authenticated")
+                if api_tokens._durable_enabled:
+                    user = (hub.state.system_state.get("users") or {}).get(cookie_user)
+                    if not user:
+                        raise HTTPException(status_code=401, detail="Not authenticated")
+                    return cookie_user, _user_snapshot(hub, cookie_user, user)
+                snap = dict(current.get("user") or {})
+                snap.setdefault("user_id", cookie_user)
+                return cookie_user, snap
+
             user_id = str(data.get("username") or "").strip()
             password = str(data.get("password") or "")
             ip = _client_ip(request)
@@ -243,12 +256,24 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=401, detail="Invalid credentials")
             # Success: reset counters and build the user snapshot the token will carry.
             _login_success(hub, lkey, ip)
-            snap = _user_snapshot(hub, user_id, user)
-        # Defensive: a token must belong to a user.
-        if not user_id:
-            raise HTTPException(status_code=401, detail="Not authenticated")
+            return user_id, _user_snapshot(hub, user_id, user)
+
         # Issue the token pair, log it (name and user only, never the token) and return it.
-        access, refresh, ttl = api_tokens.issue_pair(hub, user_id, snap, name)
+        if api_tokens._durable_enabled:
+            identity = []
+
+            def authorize_and_remember():
+                """Remember the authenticated user for the audit log."""
+                user_id, snap = authorize()
+                identity.append(user_id)
+                return user_id, snap
+
+            access, refresh, ttl = await api_tokens.issue_pair_durable(
+                hub, authorize_and_remember, name)
+            user_id = identity[0]
+        else:
+            user_id, snap = authorize()
+            access, refresh, ttl = api_tokens.issue_pair(hub, user_id, snap, name)
         logger.info("Issued API token '%s' for user %s", name, user_id)
         return JSONResponse({"token_type": "Bearer", "access_token": access,
                              "refresh_token": refresh, "expires_in": ttl})
@@ -270,13 +295,70 @@ def register(app, hub, ctx):
         if not rt:
             raise HTTPException(status_code=400, detail="refresh_token required")
         # Rotate it; None means invalid, expired or already used.
-        pair = api_tokens.refresh(hub, rt)
+        pair = (await api_tokens.refresh_durable(hub, rt) if api_tokens._durable_enabled
+                else api_tokens.refresh(hub, rt))
         if not pair:
             raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
         # Return the new pair in the standard OAuth-style shape.
         access, refresh, ttl = pair
         return JSONResponse({"token_type": "Bearer", "access_token": access,
                              "refresh_token": refresh, "expires_in": ttl})
+
+    @app.post("/auth/token/llm")
+    async def issue_llm_token(request: Request):
+        """Create a non-expiring LLM-only key for one permitted tenant."""
+        import api_tokens
+        hub = app.state.hub
+        if not api_tokens._durable_enabled:
+            raise HTTPException(status_code=503, detail="Durable API token storage is unavailable")
+        initial = _session_user(request)
+        if not initial or initial.get("api_token"):
+            raise HTTPException(status_code=401, detail="An interactive session is required")
+        if initial.get("impersonator"):
+            raise HTTPException(status_code=403, detail="Not allowed while impersonating a user")
+        user_id = initial.get("user_id")
+        try:
+            data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="A JSON object is required") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="A JSON object is required")
+        tenant = data.get("tenant")
+        if not isinstance(tenant, str) or not tenant.strip():
+            raise HTTPException(status_code=400, detail="tenant is required")
+        name = str(data.get("name") or "LLM key")[:64]
+
+        def authorize(bound_tenant):
+            """Use current permissions and require full access to the bound tenant."""
+            current = _session_user(request)
+            if (not current or current.get("api_token") or current.get("impersonator")
+                    or current.get("user_id") != user_id):
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            user = (hub.state.system_state.get("users") or {}).get(user_id)
+            if not user:
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            snap = _user_snapshot(hub, user_id, user)
+            session = {"user": snap}
+            effective = session_effective_tenant(session, bound_tenant)
+            try:
+                effective_key = hub.state.tenant_key(effective) if effective else None
+            except ValueError:
+                effective_key = None
+            if (tenant_is_shared(bound_tenant) or not hub.state.get_tenant(bound_tenant)
+                    or effective_key != bound_tenant
+                    or read_scope(session, bound_tenant) != "full"
+                    or write_scope(session, bound_tenant) != "full"):
+                raise HTTPException(status_code=403, detail="Full access to the selected tenant is required")
+            return user_id, snap
+
+        try:
+            token = await api_tokens.issue_llm_key_durable(hub, authorize, tenant, name)
+        except api_tokens.InvalidLLMTenant as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.info("Issued LLM API key '%s' for user %s", name, user_id)
+        return JSONResponse({"token_type": "Bearer", "access_token": token,
+                             "tenant": hub.state.tenant_key(tenant), "expires_in": None},
+                            headers={"Cache-Control": "no-store"})
 
     # List the caller's own API tokens.
     @app.get("/auth/tokens")
@@ -312,7 +394,18 @@ def register(app, hub, ctx):
         if sess.get("impersonator"):
             raise HTTPException(status_code=403, detail="Not allowed while impersonating a user")
         # Revoke only within the caller's own tokens; report whether it was found.
-        ok = api_tokens.revoke(hub, sess.get("user_id"), tid)
+        user_id = sess.get("user_id")
+        if api_tokens._durable_enabled:
+            def authorize():
+                """Recheck the caller after waiting for identity changes."""
+                current = _session_user(request)
+                if (not current or current.get("impersonator")
+                        or current.get("user_id") != user_id):
+                    raise HTTPException(status_code=401, detail="Not authenticated")
+
+            ok = await api_tokens.revoke_durable(hub, user_id, tid, authorize=authorize)
+        else:
+            ok = api_tokens.revoke(hub, user_id, tid)
         return {"status": "ok" if ok else "not_found"}
 
     # Who am I? Used by the WebUI on every page load.
@@ -533,6 +626,7 @@ def register(app, hub, ctx):
         first user exists this route 403s regardless, so the token need not be
         rotated after setup. ``--no-setup-token`` in the installer leaves the env
         unset, restoring the old open-first-run behavior (dev/loopback only)."""
+        import api_tokens
         # Refuse once any user exists.
         hub = app.state.hub
         users = hub.state.system_state.get("users", {})
@@ -553,28 +647,35 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=400, detail="username and password required")
             if len(password) < 8:
                 raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-            # The first account is a protected local admin with no tenant.
-            entry = {
-                "auth_type": "local",
-                "password_hash": _hash_password(password),
-                "permissions": {"role": "admin", "admin": True},
-                "tenants": [],
-                "protected": True,  # anti-lockout: this account cannot be deleted or demoted
-                "updated_at": time.time(),
-            }
-            # Store the account and persist immediately.
-            hub.state.system_state.setdefault("users", {})[username] = entry
-            await hub.state.save_state_now()
-            # Sign the new admin in straight away: build the session record and token.
-            user_data = {
-                "user_id": username,
-                "auth_type": "local",
-                "permissions": {"role": "admin", "admin": True},
-                "tenants": [],
-                "tenant_id": None,
-                "protected": True,
-            }
-            token = _record_session(hub, user_data, bind_ip=_client_ip(request))
+            def reauthorize():
+                """Recheck first-run status and setup token after waiting for the lock."""
+                if hub.state.system_state.get("users"):
+                    raise HTTPException(status_code=403, detail="Setup already complete — log in with an existing account")
+                current = os.environ.get("LM_SETUP_TOKEN", "").strip()
+                supplied = (request.headers.get("X-Setup-Token") or "").strip()
+                if current and (not supplied or not secrets.compare_digest(supplied, current)):
+                    raise HTTPException(status_code=403, detail="Setup token required")
+
+            async with api_tokens.principal_change(hub, [username], authorize=reauthorize):
+                entry = {
+                    "auth_type": "local",
+                    "password_hash": _hash_password(password),
+                    "permissions": {"role": "admin", "admin": True},
+                    "tenants": [],
+                    "protected": True,
+                    "updated_at": time.time(),
+                }
+                hub.state.system_state.setdefault("users", {})[username] = entry
+                await hub.state.save_state_now()
+                user_data = {
+                    "user_id": username,
+                    "auth_type": "local",
+                    "permissions": {"role": "admin", "admin": True},
+                    "tenants": [],
+                    "tenant_id": None,
+                    "protected": True,
+                }
+                token = _record_session(hub, user_data, bind_ip=_client_ip(request))
             # Reply and set the session cookie, same settings as normal login.
             resp = JSONResponse({
                 "status": "ok",

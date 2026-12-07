@@ -598,7 +598,7 @@ def _end_impersonation(sess: dict) -> None:
     sess.pop("prefixes_at", None)
 
 
-def _invalidate_user_sessions(hub, user_id) -> int:
+def _invalidate_user_sessions(hub, user_id, *, _skip_api_tokens=False) -> int:
     """Drop every live session for ``user_id`` and persist the revocation.
 
     Called on privilege/password/tenant/group change and on user deletion so a
@@ -626,10 +626,11 @@ def _invalidate_user_sessions(hub, user_id) -> int:
         logger.info("Invalidated %d session(s) for user %s", len(drop), user_id)
     # Also drop the user's API tokens (bearer + refresh) so a demoted/deleted
     # user's tokens stop working too — mirrors the session invalidation.
-    try:
-        api_tokens.invalidate_user(hub, user_id)
-    except Exception:  # noqa: BLE001
-        pass
+    if not _skip_api_tokens:
+        try:
+            api_tokens.invalidate_user(hub, user_id)
+        except Exception:  # noqa: BLE001
+            pass
     return len(drop)
 
 

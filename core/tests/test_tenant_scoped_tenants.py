@@ -371,6 +371,154 @@ def test_delete_tenant_removes_record_and_detaches_users():
     assert hub.state.system_state["active_tenant"] == "default"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_delete_tenant_durably_revokes_affected_keys(tmp_path, monkeypatch, fail_write):
+    """Deletion revokes the tenant's keys, or leaves its state intact on failure."""
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub, holder = _build({"acme": {"name": "Acme"}, "ACME": {"name": "Twin"}})
+    holder.current = _global_admin()
+    hub.state.data_dir = str(tmp_path)
+    hub.state.system_state["users"] = {
+        "member": {"tenants": ["acme"]},
+        "twin_member": {"tenants": ["ACME"]},
+    }
+    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        member, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("member", {"user_id": "member"}))
+        twin_member, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("twin_member", {"user_id": "twin_member"}))
+        key = await api_tokens.issue_llm_key_durable(
+            hub, lambda _: ("root", {"user_id": "root"}), "acme")
+        twin_key = await api_tokens.issue_llm_key_durable(
+            hub, lambda _: ("root", {"user_id": "root"}), "ACME")
+        if fail_write:
+            def reject_write(_path, _data):
+                raise OSError("simulated disk failure")
+
+            monkeypatch.setattr(api_token_store, "write_local", reject_write)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.delete("/setup/tenants/acme")
+        if fail_write:
+            assert response.status_code == 500
+            assert "acme" in hub.state.tenant_state["tenants"]
+            assert hub.state.system_state["users"]["member"]["tenants"] == ["acme"]
+        else:
+            assert response.status_code == 200
+            assert "acme" not in hub.state.tenant_state["tenants"]
+            assert hub.state.system_state["users"]["member"]["tenants"] == []
+            assert hub.state.system_state["users"]["twin_member"]["tenants"] == ["ACME"]
+            assert api_tokens._hash(member) not in api_tokens._access
+            assert api_tokens._hash(key) not in api_tokens._access
+            assert api_tokens._hash(twin_member) in api_tokens._access
+            assert api_tokens._hash(twin_key) in api_tokens._access
+            await api_tokens.start_durable(hub)
+            assert api_tokens._hash(member) not in api_tokens._access
+            assert api_tokens._hash(key) not in api_tokens._access
+            assert api_tokens._hash(twin_key) in api_tokens._access
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_create_tenant_rechecks_admin_after_waiting(tmp_path, monkeypatch):
+    """A demoted caller cannot create a tenant after waiting for identity changes."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    import httpx
+    import api_tokens
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    hub.state.data_dir = str(tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    entered = asyncio.Event()
+    original_guard = api_tokens.principal_change
+
+    @asynccontextmanager
+    async def observed_guard(*args, **kwargs):
+        entered.set()
+        async with original_guard(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(api_tokens, "principal_change", observed_guard)
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens._identity_lock.acquire()
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            request = asyncio.create_task(http.post("/setup/tenants", json={"tenant_id": "new"}))
+            await asyncio.wait_for(entered.wait(), 2)
+            holder.current = _plain_cs_user()
+            api_tokens._identity_lock.release()
+            response = await request
+        assert response.status_code == 403
+        assert "new" not in hub.state.tenant_state["tenants"]
+    finally:
+        if api_tokens._identity_lock.locked():
+            api_tokens._identity_lock.release()
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_tenant_edit_rechecks_scope_after_waiting(tmp_path, monkeypatch):
+    """A tenant admin demoted while waiting cannot edit the tenant."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    import httpx
+    import api_tokens
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _tenant_admin()
+    hub.state.data_dir = str(tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    entered = asyncio.Event()
+    original_guard = api_tokens.principal_change
+
+    @asynccontextmanager
+    async def observed_guard(*args, **kwargs):
+        entered.set()
+        async with original_guard(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(api_tokens, "principal_change", observed_guard)
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens._identity_lock.acquire()
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            request = asyncio.create_task(http.post(
+                "/api/tenant/acme", json={"config": {"description": "changed"}}))
+            await asyncio.wait_for(entered.wait(), 2)
+            holder.current = _plain_cs_user()
+            api_tokens._identity_lock.release()
+            response = await request
+        assert response.status_code == 403
+        assert hub.state.tenant_state["tenants"]["acme"]["description"] == "original"
+    finally:
+        if api_tokens._identity_lock.locked():
+            api_tokens._identity_lock.release()
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
 def test_delete_default_tenant_rejected():
     c, hub, holder = _build({"default": {"name": "Default"}})
     holder.current = _global_admin()
@@ -555,6 +703,55 @@ def test_tenant_group_prune_ends_the_sessions_of_users_who_lose_it(monkeypatch, 
     asyncio.run(main.LabManagerHub._sync_tenant_groups(hub, "nb-1"))
     assert "group:emea" not in hub.state.tenant_state["tenants"]
     assert ended == ["u1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_tenant_group_prune_requires_durable_revocation(
+        tmp_path, monkeypatch, keep_tenant_cache, fail_write):
+    """Keep the group and grants if its users' and keys' revocation fails."""
+    import api_token_store
+    import api_tokens
+    import main
+    import routes.cppm as cppm
+
+    monkeypatch.setattr(cppm, "drop_nac_caches", lambda hub: None)
+    hub = _Hub({"group:emea": {"name": "EMEA", "is_tenant_group": True}})
+    hub.state.data_dir = str(tmp_path)
+    hub.state.system_state["users"] = {"u1": {"tenants": ["group:emea"]}}
+
+    async def request_response(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    hub.request_response = request_response
+    for attr in ("_durable_enabled", "_durable_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        token, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("u1", {"user_id": "u1"}))
+        key = await api_tokens.issue_llm_key_durable(
+            hub, lambda _: ("admin", {"user_id": "admin"}), "group:emea")
+        if fail_write:
+            def reject_write(_path, _data):
+                raise OSError("simulated disk failure")
+
+            monkeypatch.setattr(api_token_store, "write_local", reject_write)
+            with pytest.raises(OSError):
+                await main.LabManagerHub._sync_tenant_groups(hub, "nb-1")
+            assert "group:emea" in hub.state.tenant_state["tenants"]
+            assert hub.state.system_state["users"]["u1"]["tenants"] == ["group:emea"]
+        else:
+            await main.LabManagerHub._sync_tenant_groups(hub, "nb-1")
+            assert "group:emea" not in hub.state.tenant_state["tenants"]
+            await api_tokens.start_durable(hub)
+            assert api_tokens._hash(token) not in api_tokens._access
+            assert api_tokens._hash(key) not in api_tokens._access
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
 
 
 # ── tenant ids are unique ignoring case ─────────────────────────────────────
