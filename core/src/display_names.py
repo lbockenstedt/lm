@@ -7,9 +7,10 @@ one-liner leaked UUIDs to the UI. Route name lookups through here instead.
 """
 
 
-def agent_name_to_guid(agent_config, agent_info):
+def agent_name_to_guid(agent_config, agent_info, agent_aliases=None):
     """``{raw agent name: guid}`` built from persisted ``agent_config``
-    (hostname / display_name) and in-memory ``agent_info`` (agent_id).
+    (hostname / display_name), in-memory ``agent_info`` (agent_id), and an
+    optional identity-registry alias map (including names retained after rename).
     Only keys whose own id differs from the name (i.e. guid-migrated) count,
     and a name claimed by two different guids is dropped as ambiguous rather
     than guessed. Pure for unit tests."""
@@ -36,6 +37,9 @@ def agent_name_to_guid(agent_config, agent_info):
     for guid, info in (agent_info or {}).items():
         if isinstance(info, dict):
             _add(info.get("agent_id"), guid)
+    # Registry-only historical names count, but never override conflicting claims.
+    for name, guid in (agent_aliases or {}).items():
+        _add(name, guid)
     # Drop ambiguous names.
     return {n: g for n, g in found.items() if n not in ambiguous}
 
