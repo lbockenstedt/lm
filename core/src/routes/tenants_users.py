@@ -1,4 +1,7 @@
 """Setup: updates, modules, tenants, users routes."""
+import copy
+
+import api_tokens
 # secrets makes the random tickets that fence a Global Admin's tenant switch.
 import secrets
 # node_name gives the human-readable name of a spoke/node.
@@ -64,6 +67,18 @@ def register(app, hub, ctx):
     except Exception:
         pass
     """Register tenants_users routes on the Hub app."""
+
+    def _reauthorize_admin(request):
+        """Recheck a global admin after waiting for the identity lock."""
+        if not ctx._is_admin(ctx._session_user(request)):
+            raise HTTPException(status_code=403, detail="Admin only")
+
+    def _end_sessions(hub, user_id):
+        """Invalidate cookies, avoiding a second token write after the durable guard."""
+        if api_tokens._durable_enabled:
+            _invalidate_user_sessions(hub, user_id, _skip_api_tokens=True)
+        else:
+            _invalidate_user_sessions(hub, user_id)
 
     @app.post("/setup/update")
     async def trigger_update(request: Request):
@@ -347,7 +362,7 @@ def register(app, hub, ctx):
         return {"tenants": tenant_list, "shared_tenant_id": shared_id}
 
     @app.post("/setup/sync-tenants")
-    async def sync_tenants_from_netbox():
+    async def sync_tenants_from_netbox(request: Request):
         """Pull tenants from NetBox and upsert them into hub tenant state."""
         # NetBox (the ipam spoke) must be connected.
         hub = app.state.hub
@@ -366,30 +381,26 @@ def register(app, hub, ctx):
 
             # Upsert each NetBox tenant, keeping any extra hub-only fields it
             # already had, with one tenant-cache refresh for the whole loop.
-            with hub.state.batch_tenant_writes():
-                for t in nb_tenants:
-                    slug = t["slug"]
-                    try:
-                        # Stored already in any case, or the built-in default
-                        # (update_tenant merges into it)?
-                        exists = hub.state.tenant_key(slug) is not None
-                        cfg = hub.state.get_tenant(slug) or {}
-                        hub.state.update_tenant(slug, {
-                            "name": t["name"],
-                            "netbox_tenant_slug": slug,
-                            "netbox_id": t["id"],
-                            "description": t.get("description", ""),
-                            **{k: v for k, v in cfg.items() if k not in ("name", "netbox_tenant_slug", "netbox_id", "description")},
-                        })
-                    except ValueError as e:
-                        # This slug names several stored tenants that differ only
-                        # by case or surrounding spaces (StateManager.tenant_key):
-                        # skip it, sync the rest.
-                        logger.warning("sync_tenants_from_netbox: skipped %s: %s", slug, e)
-                        skipped.append(slug)
-                        continue
-                    # Record whether this was an update or an add.
-                    (updated if exists else added).append(slug)
+            async with api_tokens.principal_change(
+                    hub, authorize=lambda: _reauthorize_admin(request)):
+                with hub.state.batch_tenant_writes():
+                    for t in nb_tenants:
+                        slug = t["slug"]
+                        try:
+                            exists = hub.state.tenant_key(slug) is not None
+                            cfg = hub.state.get_tenant(slug) or {}
+                            hub.state.update_tenant(slug, {
+                                "name": t["name"],
+                                "netbox_tenant_slug": slug,
+                                "netbox_id": t["id"],
+                                "description": t.get("description", ""),
+                                **{k: v for k, v in cfg.items() if k not in ("name", "netbox_tenant_slug", "netbox_id", "description")},
+                            })
+                        except ValueError as e:
+                            logger.warning("sync_tenants_from_netbox: skipped %s: %s", slug, e)
+                            skipped.append(slug)
+                            continue
+                        (updated if exists else added).append(slug)
 
             # Mark state for saving.
             hub.state._mark_dirty()
@@ -477,20 +488,20 @@ def register(app, hub, ctx):
             # in case or surrounding spaces, or of several (ValueError). Compared
             # stripped, " ACME " passed, merged nothing into "ACME" and replied
             # "created".
-            try:
-                key = hub.state.tenant_key(tenant_id)
-            except ValueError as e:
-                # Several stored tenants, or one and a deleted twin: name them,
-                # rather than claim the id itself "already exists".
-                raise HTTPException(status_code=409, detail=str(e))
-            if key is not None and str(key) != str(tenant_id):
-                raise HTTPException(status_code=409, detail=(
-                    f"Tenant '{key}' already exists (tenant ids are not case-sensitive)"))
+            async with api_tokens.principal_change(
+                    hub, authorize=lambda: _reauthorize_admin(request)):
+                try:
+                    key = hub.state.tenant_key(tenant_id)
+                except ValueError as e:
+                    # Several stored tenants, or one and a deleted twin.
+                    raise HTTPException(status_code=409, detail=str(e))
+                if key is not None and str(key) != str(tenant_id):
+                    raise HTTPException(status_code=409, detail=(
+                        f"Tenant '{key}' already exists (tenant ids are not case-sensitive)"))
 
-            # Create the tenant with an empty config and mark state for saving.
-            hub.state.update_tenant(tenant_id, {})
-            hub.state._mark_dirty()
-            refresh_shared_tenant(hub)
+                hub.state.update_tenant(tenant_id, {})
+                hub.state._mark_dirty()
+                refresh_shared_tenant(hub)
             # TENANT == OU (1:1): stand up the tenant's directory OU
             # (ou=<slug>,<base_dn>) on the LDAP mirror. Best-effort — the OU is
             # idempotent (case-insensitive) and re-provisionable via the backfill
@@ -509,7 +520,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.delete("/setup/tenants/{tenant_id}")
-    async def delete_tenant(tenant_id: str):
+    async def delete_tenant(tenant_id: str, request: Request):
         """Remove a tenant's registry record + detach it from every user.
 
         Global-Admin-only (the whole ``/setup`` prefix is admin-gated by the
@@ -565,20 +576,40 @@ def register(app, hub, ctx):
                 ),
             )
 
-        # Remove the tenant, end the sessions and API tokens of the users who
-        # lost it (each holds a snapshot of their tenants), save immediately,
-        # refresh the shared-tenant cache and drop the NAC caches if who reads
-        # the shared ClearPass changed.
-        before = _sharing(hub)
-        detached = hub.state.delete_tenant(clean)
-        if detached is None:
-            raise HTTPException(status_code=404, detail=f"Tenant {clean} not found")
-        for user_id in detached:
-            _invalidate_user_sessions(hub, user_id)
-        if hasattr(hub, "warm_drop"):
-            hub.warm_drop("nw_topology", (clean,), exact=False)
-        await hub.state.save_state_now()
-        _after_tenant_write(hub, before)
+        def reauthorize():
+            """Recheck the caller, tenant and spoke bindings under the lock."""
+            _reauthorize_admin(request)
+            current = set(map(str, hub.state.tenant_state.get("tenants", {}) or {}))
+            if clean not in current or hub.state.get_tenant(clean) is None:
+                raise HTTPException(status_code=409, detail="Tenant changed; retry")
+            remaining_now = (current - {clean}) | {"default"}
+            current_meta = hub.state.system_state.get("module_metadata", {}) or {}
+            if any(isinstance(m, dict) and str(m.get("tenant_id") or "").strip()
+                   and goes_with_deleted_tenant(m.get("tenant_id"), clean, remaining_now)
+                   for m in current_meta.values()):
+                raise HTTPException(status_code=409, detail="Tenant has bound spokes; retry")
+
+        def targets():
+            """Find detached users and tenant-bound keys before removing the tenant."""
+            remaining_now = (set(map(str, hub.state.tenant_state.get("tenants", {}) or {}))
+                             - {clean}) | {"default"}
+            users = hub.state.system_state.get("users", {}) or {}
+            detached = [uid for uid, user in users.items()
+                        if any(goes_with_deleted_tenant(t, clean, remaining_now)
+                               for t in (user.get("tenants") or []))]
+            return detached, [clean]
+
+        async with api_tokens.principal_change(hub, authorize=reauthorize, targets=targets):
+            before = _sharing(hub)
+            detached = hub.state.delete_tenant(clean)
+            if detached is None:
+                raise HTTPException(status_code=404, detail=f"Tenant {clean} not found")
+            for user_id in detached:
+                _end_sessions(hub, user_id)
+            if hasattr(hub, "warm_drop"):
+                hub.warm_drop("nw_topology", (clean,), exact=False)
+            await hub.state.save_state_now()
+            _after_tenant_write(hub, before)
         return {"status": "ok", "message": f"Tenant {clean} deleted."}
 
     @app.post("/setup/ldap/provision-ous")
@@ -648,46 +679,30 @@ def register(app, hub, ctx):
         hub = app.state.hub
         try:
             data = await request.json()
-            # A ticketed switch is applied only under the latest ticket;
-            # otherwise a newer switch was asked for after it, and it changes
-            # nothing (409). The ticket is used up here, before the checks
-            # below, so a switch they refuse (400) still voids it. There is no
-            # await from here to set_active_tenant, so the check and the
-            # switch are one step. The ticket is not a credential (whoever may
-            # switch may issue one); it only orders switches. A body without
-            # "switch_ticket" works as before for API callers (fleet rule 3.3).
-            if "switch_ticket" in data:
-                if not data["switch_ticket"] or data["switch_ticket"] != _switch["ticket"]:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="This tenant switch was not applied: a newer tenant switch was "
-                               "requested after it. Pick the tenant again.")
-                _switch["ticket"] = None
-            tenant_id = data.get("tenant_id", "default")
-            # A blank id names no tenant (as a scope it would read as no
-            # selection), so it is refused like a missing one.
-            if tenant_id is None or not str(tenant_id).strip():
-                raise HTTPException(status_code=400, detail="Missing tenant_id")
-            config = data.get("config", {})
-            _check_shared_access(config)
-            # Use the stored spelling of an existing tenant (ids are not
-            # case-sensitive), so the shared and active writes below name it.
-            tenant_id = hub.state.tenant_key(tenant_id) or tenant_id
-            before = _sharing(hub)
-
-            # Keep exactly one shared tenant, then save the config changes.
-            _clear_other_shared(hub, tenant_id, config)
-            hub.state.update_tenant(tenant_id, config)
-
-            # Optionally make this the active tenant.
-            if config.get("active"):
-                hub.state.set_active_tenant(tenant_id)
-
-            # Mark state for saving.
-            hub.state._mark_dirty()
-            # Refresh the cached shared-tenant id so the visibility gate is
-            # correct on the very next request (and drop stale NAC caches).
-            _after_tenant_write(hub, before)
+            async with api_tokens.principal_change(
+                    hub, authorize=lambda: _reauthorize_admin(request)):
+                # Check the switch ticket only after waiting; no await follows
+                # before setting the active tenant.
+                if "switch_ticket" in data:
+                    if not data["switch_ticket"] or data["switch_ticket"] != _switch["ticket"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="This tenant switch was not applied: a newer tenant switch was "
+                                   "requested after it. Pick the tenant again.")
+                    _switch["ticket"] = None
+                tenant_id = data.get("tenant_id", "default")
+                if tenant_id is None or not str(tenant_id).strip():
+                    raise HTTPException(status_code=400, detail="Missing tenant_id")
+                config = data.get("config", {})
+                _check_shared_access(config)
+                tenant_id = hub.state.tenant_key(tenant_id) or tenant_id
+                before = _sharing(hub)
+                _clear_other_shared(hub, tenant_id, config)
+                hub.state.update_tenant(tenant_id, config)
+                if config.get("active"):
+                    hub.state.set_active_tenant(tenant_id)
+                hub.state._mark_dirty()
+                _after_tenant_write(hub, before)
 
             return {"status": "ok", "message": f"Tenant {tenant_id} updated."}
         # An HTTP error raised above (the 409 and the 400s) keeps its own
@@ -742,9 +757,17 @@ def register(app, hub, ctx):
             if users.get(user_id, {}).get("protected"):
                 raise HTTPException(status_code=403, detail="The protected admin account cannot be assigned to a tenant")
 
-            # Assign the user, then end their sessions so new access applies at next login.
-            hub.state.assign_user_to_tenant(user_id, tenant_id)
-            _invalidate_user_sessions(hub, user_id)
+            def reauthorize():
+                """Recheck the caller and target after waiting for the lock."""
+                _reauthorize_admin(request)
+                if not hub.state.get_tenant(tenant_id):
+                    raise HTTPException(status_code=404, detail=f"Tenant {tenant_id} not found")
+                if hub.state.system_state.get("users", {}).get(user_id, {}).get("protected"):
+                    raise HTTPException(status_code=403, detail="The protected admin account cannot be assigned to a tenant")
+
+            async with api_tokens.principal_change(hub, [user_id], authorize=reauthorize):
+                hub.state.assign_user_to_tenant(user_id, tenant_id)
+                _end_sessions(hub, user_id)
             return {"status": "ok", "message": f"User {user_id} assigned to tenant {tenant_id}"}
         except HTTPException:
             raise  # 400/404/403 must propagate as-is, not be re-wrapped as 500
@@ -765,9 +788,10 @@ def register(app, hub, ctx):
             if not user_id or not tenant_id:
                 raise HTTPException(status_code=400, detail="Missing user_id or tenant_id")
 
-            # Remove the membership, then end the user's sessions.
-            hub.state.remove_user_from_tenant(user_id, tenant_id)
-            _invalidate_user_sessions(hub, user_id)
+            async with api_tokens.principal_change(
+                    hub, [user_id], authorize=lambda: _reauthorize_admin(request)):
+                hub.state.remove_user_from_tenant(user_id, tenant_id)
+                _end_sessions(hub, user_id)
             return {"status": "ok", "message": f"User {user_id} removed from tenant {tenant_id}"}
         except HTTPException:
             raise  # 400 must propagate as-is, not be re-wrapped as 500
@@ -798,28 +822,36 @@ def register(app, hub, ctx):
             if users.get(user_id, {}).get("protected") and add:
                 raise HTTPException(status_code=403,
                     detail="The protected admin account cannot be assigned to a tenant")
-            # Track what was done and any problems.
-            assigned, removed, errors = [], [], []
-            # Remove each listed tenant first: a removal drops every spelling of
-            # the grant, and the WebUI diffs spellings exactly, so a legacy
-            # "ACME" grant re-picked as the stored "acme" arrives as remove
-            # "ACME" plus add "acme". Adding first would lose the tenant.
-            for tid in remove:
-                hub.state.remove_user_from_tenant(user_id, tid)
-                removed.append(tid)
-            # Add each existing tenant; blank and unknown tenants are reported as errors.
-            for tid in add:
-                if tid is None or not str(tid).strip():
-                    errors.append("blank tenant id")
-                    continue
-                if not hub.state.get_tenant(tid):
-                    errors.append(f"tenant {tid} not found")
-                    continue
-                hub.state.assign_user_to_tenant(user_id, tid)
-                assigned.append(tid)
-            # End the user's sessions once, only if something changed.
-            if assigned or removed:
-                _invalidate_user_sessions(hub, user_id)
+            def reauthorize():
+                """Recheck the caller and protected account after waiting."""
+                _reauthorize_admin(request)
+                if hub.state.system_state.get("users", {}).get(user_id, {}).get("protected") and add:
+                    raise HTTPException(status_code=403,
+                                        detail="The protected admin account cannot be assigned to a tenant")
+
+            def targets():
+                """Avoid invalidating a user when the request cannot change membership."""
+                changes = remove or any(tid is not None and str(tid).strip()
+                                        and hub.state.get_tenant(tid) for tid in add)
+                return ([user_id] if changes else [], [])
+
+            async with api_tokens.principal_change(hub, authorize=reauthorize, targets=targets):
+                assigned, removed, errors = [], [], []
+                # Remove before adding: case-variant grants may name the same tenant.
+                for tid in remove:
+                    hub.state.remove_user_from_tenant(user_id, tid)
+                    removed.append(tid)
+                for tid in add:
+                    if tid is None or not str(tid).strip():
+                        errors.append("blank tenant id")
+                        continue
+                    if not hub.state.get_tenant(tid):
+                        errors.append(f"tenant {tid} not found")
+                        continue
+                    hub.state.assign_user_to_tenant(user_id, tid)
+                    assigned.append(tid)
+                if assigned or removed:
+                    _end_sessions(hub, user_id)
             return {"status": "ok", "assigned": assigned, "removed": removed, "errors": errors}
         except HTTPException:
             raise
@@ -868,7 +900,8 @@ def register(app, hub, ctx):
 
             # Get (or create) the users table and this user's current record.
             users = hub.state.system_state.setdefault("users", {})
-            existing = users.get(user_id, {})
+            was_present = user_id in users
+            existing = copy.deepcopy(users.get(user_id, {}))
 
             # Create vs edit: the WebUI "Add New User" flow sends create=true.
             # Reject an already-existing user_id on create so the modal can't
@@ -905,7 +938,7 @@ def register(app, hub, ctx):
 
             # Merge the changes into the existing record and stamp the update time.
             entry = {
-                **existing,
+                **copy.deepcopy(existing),
                 "permissions": permissions,
                 "auth_type": auth_type,
                 "updated_at": time.time(),
@@ -955,15 +988,16 @@ def register(app, hub, ctx):
                     status_code=400,
                     detail="Tenant Admin requires at least one assigned tenant",
                 )
-            # Store the record and save immediately.
-            users[user_id] = entry
-            await hub.state.save_state_now()
-            # Drop this user's existing sessions so the change (password, perms,
-            # tenant, group membership) takes effect immediately rather than being
-            # honored from a stale cookie until the 8h TTL / idle timeout. An
-            # admin-initiated edit is infrequent; forcing one re-login is the
-            # correct security posture (esp. a demotion).
-            _invalidate_user_sessions(hub, user_id)
+            def reauthorize():
+                """Reject a stale caller or target after waiting for the lock."""
+                _reauthorize_admin(request)
+                if (user_id in users) != was_present or users.get(user_id, {}) != existing:
+                    raise HTTPException(status_code=409, detail="User changed; retry")
+
+            async with api_tokens.principal_change(hub, [user_id], authorize=reauthorize):
+                users[user_id] = entry
+                await hub.state.save_state_now()
+                _end_sessions(hub, user_id)
 
             return {"status": "ok", "message": f"User {user_id} updated."}
         # Let HTTP errors through unchanged; wrap anything else as a 500.
@@ -987,12 +1021,18 @@ def register(app, hub, ctx):
             users = hub.state.system_state.get("users", {})
             if user_id not in users:
                 raise HTTPException(status_code=404, detail="User not found")
-            # Store the new hash and save immediately.
-            users[user_id]["password_hash"] = _hash_password(password)
-            await hub.state.save_state_now()
-            # Force re-login: the old credential is no longer valid, so any
-            # session minted under it must not remain usable.
-            _invalidate_user_sessions(hub, user_id)
+            existing = copy.deepcopy(users[user_id])
+
+            def reauthorize():
+                """Reject a stale caller or target after waiting for the lock."""
+                _reauthorize_admin(request)
+                if users.get(user_id) != existing:
+                    raise HTTPException(status_code=409, detail="User changed; retry")
+
+            async with api_tokens.principal_change(hub, [user_id], authorize=reauthorize):
+                users[user_id]["password_hash"] = _hash_password(password)
+                await hub.state.save_state_now()
+                _end_sessions(hub, user_id)
             return {"status": "ok"}
         except HTTPException:
             raise
@@ -1065,6 +1105,15 @@ def register(app, hub, ctx):
     def _admin_tenants(sess) -> set:
         """Return the set of tenant ids assigned to the session's user."""
         return set((sess or {}).get("user", {}).get("tenants") or [])
+
+    def _reauthorize_tenant_user(request, tenant, caller_user, user_id, original):
+        """Recheck the tenant-admin session and target under the identity lock."""
+        current, current_tenant = _ta_gate(request, tenant)
+        if current_tenant != tenant or current.get("user") != caller_user:
+            raise HTTPException(status_code=403, detail="Admin session changed; retry")
+        users = app.state.hub.state.system_state.get("users", {})
+        if users.get(user_id) != original:
+            raise HTTPException(status_code=409, detail="User changed; retry")
 
     def _is_target_admin_tier(target_user: dict) -> bool:
         """Return True if the user is a Global Admin or a Tenant Admin."""
@@ -1156,10 +1205,13 @@ def register(app, hub, ctx):
             # Store a password hash only when a password was given.
             if password:
                 entry["password_hash"] = _hash_password(password)
-            # Store the user, save immediately and end any sessions under that id.
-            users[user_id] = entry
-            await hub.state.save_state_now()
-            _invalidate_user_sessions(hub, user_id)
+            caller = copy.deepcopy(sess.get("user"))
+            async with api_tokens.principal_change(
+                    hub, [user_id],
+                    authorize=lambda: _reauthorize_tenant_user(request, tenant, caller, user_id, None)):
+                users[user_id] = entry
+                await hub.state.save_state_now()
+                _end_sessions(hub, user_id)
             # Audit log of who created whom.
             logger.info("tenant admin %s created user %s in tenant %s",
                         (sess.get("user") or {}).get("user_id", "?"), user_id, tenant)
@@ -1192,7 +1244,7 @@ def register(app, hub, ctx):
 
             # The target user must exist and must not be the protected account.
             users = hub.state.system_state.get("users", {})
-            existing = users.get(user_id)
+            existing = copy.deepcopy(users.get(user_id))
             if not existing:
                 raise HTTPException(status_code=404, detail="User not found")
             if existing.get("protected"):
@@ -1230,7 +1282,7 @@ def register(app, hub, ctx):
                 permissions = _normalize_tenant_admin_perms(_p)
 
             # Merge the changes into the existing record and stamp the update time.
-            entry = {**existing, "permissions": permissions, "updated_at": time.time()}
+            entry = {**copy.deepcopy(existing), "permissions": permissions, "updated_at": time.time()}
             # Optional auth type and password changes.
             if auth_type:
                 entry["auth_type"] = auth_type
@@ -1259,10 +1311,13 @@ def register(app, hub, ctx):
             if entry.get("permissions", {}).get("role") == "tenant_admin" and not entry.get("tenants"):
                 raise HTTPException(status_code=400,
                                     detail="Tenant Admin requires at least one assigned tenant")
-            # Store, save immediately and end the user's sessions.
-            users[user_id] = entry
-            await hub.state.save_state_now()
-            _invalidate_user_sessions(hub, user_id)
+            caller = copy.deepcopy(sess.get("user"))
+            async with api_tokens.principal_change(
+                    hub, [user_id],
+                    authorize=lambda: _reauthorize_tenant_user(request, tenant, caller, user_id, existing)):
+                users[user_id] = entry
+                await hub.state.save_state_now()
+                _end_sessions(hub, user_id)
             return {"status": "ok", "message": f"User {user_id} updated."}
         # Let HTTP errors through unchanged; wrap anything else as a 500.
         except HTTPException:
@@ -1300,11 +1355,15 @@ def register(app, hub, ctx):
             if not ctx._is_admin(sess) and _is_target_admin_tier(existing):
                 raise HTTPException(status_code=403,
                                     detail="Tenant admin cannot reset an admin-tier user's password")
-            # Store the new hash, save immediately and end the user's sessions.
-            existing["password_hash"] = _hash_password(password)
-            existing["updated_at"] = time.time()
-            await hub.state.save_state_now()
-            _invalidate_user_sessions(hub, user_id)
+            original = copy.deepcopy(existing)
+            caller = copy.deepcopy(sess.get("user"))
+            async with api_tokens.principal_change(
+                    hub, [user_id],
+                    authorize=lambda: _reauthorize_tenant_user(request, tenant, caller, user_id, original)):
+                users[user_id]["password_hash"] = _hash_password(password)
+                users[user_id]["updated_at"] = time.time()
+                await hub.state.save_state_now()
+                _end_sessions(hub, user_id)
             return {"status": "ok"}
         # Let HTTP errors through unchanged; wrap anything else as a 500.
         except HTTPException:
@@ -1336,9 +1395,13 @@ def register(app, hub, ctx):
             if not ctx._is_admin(sess) and _is_target_admin_tier(existing):
                 raise HTTPException(status_code=403,
                                     detail="Tenant admin cannot remove an admin-tier user from a tenant")
-            # Remove only this tenant's membership and end the user's sessions.
-            hub.state.remove_user_from_tenant(user_id, tenant)
-            _invalidate_user_sessions(hub, user_id)
+            original = copy.deepcopy(existing)
+            caller = copy.deepcopy(sess.get("user"))
+            async with api_tokens.principal_change(
+                    hub, [user_id],
+                    authorize=lambda: _reauthorize_tenant_user(request, tenant, caller, user_id, original)):
+                hub.state.remove_user_from_tenant(user_id, tenant)
+                _end_sessions(hub, user_id)
             return {"status": "ok",
                     "message": f"User {user_id} removed from tenant {tenant}",
                     "remaining_tenants": list((users.get(user_id) or {}).get("tenants") or [])}
@@ -1406,31 +1469,26 @@ def register(app, hub, ctx):
             # Read the requested config changes.
             data = await request.json()
             config = data.get("config", {}) or {}
-            # This is the EDIT path: the tenant must already exist. Creating a
-            # tenant stays Global-Admin-only via /setup/tenants; do NOT silently
-            # create here (update_tenant would otherwise upsert). 404 either way.
-            if hub.state.get_tenant(tenant) is None:
-                raise HTTPException(status_code=404,
-                                    detail=f"Tenant {tenant} not found")
-            if ctx._is_admin(sess):
-                merged = dict(config)  # Global — full merge (mirrors /setup/tenant)
-                _check_shared_access(merged)
-            else:
-                # tenant_admin — allowlist only; scoping/active silently dropped.
-                merged = {k: v for k, v in config.items() if k in _TA_TENANT_EDITABLE}
-            # Refuse an edit with nothing allowed in it.
-            if not merged:
-                raise HTTPException(
-                    status_code=400,
-                    detail="No editable fields supplied (a tenant admin may only set name, description, quotas)")
-            # Apply the changes and mark state for saving. A Global Admin may
-            # change sharing here too, so keep one shared tenant, then refresh
-            # and drop as /setup/tenant does.
-            before = _sharing(hub)
-            _clear_other_shared(hub, tenant, merged)
-            hub.state.update_tenant(tenant, merged)
-            hub.state._mark_dirty()
-            _after_tenant_write(hub, before)
+            async with api_tokens.principal_change(hub):
+                if api_tokens._durable_enabled:
+                    sess, tenant = _ta_gate(request, tenant)
+                if hub.state.get_tenant(tenant) is None:
+                    raise HTTPException(status_code=404,
+                                        detail=f"Tenant {tenant} not found")
+                if ctx._is_admin(sess):
+                    merged = dict(config)
+                    _check_shared_access(merged)
+                else:
+                    merged = {k: v for k, v in config.items() if k in _TA_TENANT_EDITABLE}
+                if not merged:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No editable fields supplied (a tenant admin may only set name, description, quotas)")
+                before = _sharing(hub)
+                _clear_other_shared(hub, tenant, merged)
+                hub.state.update_tenant(tenant, merged)
+                hub.state._mark_dirty()
+                _after_tenant_write(hub, before)
             return {"status": "ok", "message": f"Tenant {tenant} updated.",
                     "updated": merged}
         # Let HTTP errors through unchanged; an id that names several stored
@@ -1502,7 +1560,8 @@ def register(app, hub, ctx):
                         n += 1
                     group_id = f"{group_id}-{n}"
             # Current record for an edit (empty for a new group).
-            existing = groups.get(group_id, {})
+            was_present = group_id in groups
+            existing = copy.deepcopy(groups.get(group_id, {}))
             # Only persist recognised right-keys (+ admin/tenant_admin tiers) so
             # a group can't smuggle an arbitrary/unknown flag into a user's
             # effective permissions. A group may grant the Global Admin tier
@@ -1543,9 +1602,8 @@ def register(app, hub, ctx):
                         t = None
                     if t and t not in group_tenants:
                         group_tenants.append(t)
-            # Store the merged group record.
-            groups[group_id] = {
-                **existing,
+            entry = {
+                **copy.deepcopy(existing),
                 "name": name or existing.get("name", group_id),
                 "description": data.get("description", existing.get("description", "")),
                 "permissions": perms,
@@ -1553,16 +1611,23 @@ def register(app, hub, ctx):
                 "tenants": group_tenants,
                 "updated_at": time.time(),
             }
-            # Mark state for saving.
-            hub.state._mark_dirty()
-            # A group's permissions feed every member's effective permission set
-            # (union of group bundles + per-user rights). Invalidate members'
-            # sessions so a permission/demotion change takes effect immediately
-            # instead of being evadable up to the 8h session TTL (a demoted
-            # group shouldn't keep admin access by simply avoiding /auth/me).
-            for uid, u in hub.state.system_state.get("users", {}).items():
-                if group_id in (u.get("groups", []) or []):
-                    _invalidate_user_sessions(hub, uid)
+            def reauthorize():
+                """Reject a stale caller or group after waiting for the lock."""
+                _reauthorize_admin(request)
+                current = hub.state.system_state.get("permission_groups", {})
+                if current is not groups or (group_id in current) != was_present or current.get(group_id, {}) != existing:
+                    raise HTTPException(status_code=409, detail="Group changed; retry")
+
+            def targets():
+                """Select group members after acquiring the identity lock."""
+                return ([uid for uid, user in hub.state.system_state.get("users", {}).items()
+                         if group_id in (user.get("groups", []) or [])], [])
+
+            async with api_tokens.principal_change(hub, authorize=reauthorize, targets=targets):
+                groups[group_id] = entry
+                hub.state._mark_dirty()
+                for uid in targets()[0]:
+                    _end_sessions(hub, uid)
             return {"status": "ok", "group_id": group_id}
         # Let HTTP errors through unchanged; wrap anything else as a 500.
         except HTTPException:
@@ -1572,7 +1637,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.delete("/setup/groups/{group_id}")
-    async def delete_group(group_id: str):
+    async def delete_group(group_id: str, request: Request):
         """Delete a permission group, detaching it from all members (404/403 for missing/protected).
         """
         # Get the groups table.
@@ -1584,21 +1649,29 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=404, detail="Group not found")
             if groups[group_id].get("protected"):
                 raise HTTPException(status_code=403, detail="Group is protected")
-            # Detach the group from every member so no user keeps a dangling id.
-            users = hub.state.system_state.get("users", {})
-            member_ids = []
-            for uid, u in users.items():
-                if group_id in (u.get("groups", []) or []):
-                    u["groups"] = [g for g in u["groups"] if g != group_id]
-                    member_ids.append(uid)
-            # Remove the group and mark state for saving.
-            del groups[group_id]
-            hub.state._mark_dirty()
-            # Detaching the group changes each member's effective permissions —
-            # invalidate their sessions so the loss takes effect immediately
-            # (was evadable up to the 8h session TTL).
-            for uid in member_ids:
-                _invalidate_user_sessions(hub, uid)
+            original = copy.deepcopy(groups[group_id])
+
+            def reauthorize():
+                """Recheck the caller and group after waiting for the lock."""
+                _reauthorize_admin(request)
+                current = hub.state.system_state.get("permission_groups", {})
+                if current is not groups or current.get(group_id) != original:
+                    raise HTTPException(status_code=409, detail="Group changed; retry")
+
+            def targets():
+                """Select group members after acquiring the identity lock."""
+                return ([uid for uid, user in hub.state.system_state.get("users", {}).items()
+                         if group_id in (user.get("groups", []) or [])], [])
+
+            async with api_tokens.principal_change(hub, authorize=reauthorize, targets=targets):
+                users = hub.state.system_state.get("users", {})
+                member_ids = targets()[0]
+                for uid in member_ids:
+                    users[uid]["groups"] = [g for g in users[uid]["groups"] if g != group_id]
+                del groups[group_id]
+                hub.state._mark_dirty()
+                for uid in member_ids:
+                    _end_sessions(hub, uid)
             return {"status": "ok"}
         # Let HTTP errors through unchanged; wrap anything else as a 500.
         except HTTPException:

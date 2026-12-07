@@ -1,14 +1,20 @@
 """Scoped API for the local inference pool."""
 
 import ast
+import asyncio
 import json
 import re
+import time
+import uuid
 
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from access import (read_scope, request_effective_tenant, safe_external_url, same_tenant,
                     tenant_is_shared, write_scope)
+import api_tokens
 import instance_vault
+from llm_chat import MAX_CHAT_BYTES, SchemaValidatorUnavailable, native_request
 from llm_cloud import TOKEN_LIMIT_FIELDS, valid_endpoint
 from llm_candidates import CANDIDATES
 from llm_pool import HARDWARE_LIMITS, QUEUE_WAIT_MAX, queue_wait, SAMPLING_LIMITS, diagnostic, model_minimums, model_sampling, valid_model
@@ -239,14 +245,15 @@ def register(app, hub, ctx):
             raise HTTPException(409, "Candidate or LLM worker is unavailable")
         return {"status": "accepted"}
 
-    def scoped_tenant(request, tenant, run=False):
+    def scoped_tenant(request, tenant, run=False, session=None):
         """Require a session in a concrete tenant; running a job also needs write access.
 
         Inference holds a CPU slot that other users, possibly in other tenants on
         Shared workers, are waiting for, so it is an action: a view-only member may
         list models but not run them.
         """
-        session = ctx._session_user(request)
+        if session is None:
+            session = ctx._session_user(request)
         if not session:
             raise HTTPException(401, "Authentication required")
         effective = request_effective_tenant(session, request, tenant)
@@ -272,6 +279,105 @@ def register(app, hub, ctx):
         """Run a bounded completion in the caller's selected tenant."""
         response.headers["Cache-Control"] = "no-store"
         return await hub.llm_pool.complete(scoped_tenant(request, tenant, run=True), data)
+
+    def openai_auth(request, tenant, run=False):
+        """Require a user bearer token and authorize the explicit tenant, never a header."""
+        session = api_tokens.bearer_session(request)
+        if session is None:
+            raise HTTPException(401, "A valid user API bearer token is required")
+        return scoped_tenant(request, tenant, run=run, session=session)
+
+    def openai_error(message, status=400, code="invalid_request"):
+        """Return a content-free OpenAI-style failure without echoing input."""
+        return JSONResponse({"error": {"message": message, "type": "invalid_request_error",
+                                       "code": code}}, status_code=status,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/llm/openai/{tenant}/v1/models")
+    async def openai_models(request: Request, tenant: str):
+        """List the configured task aliases available to the authenticated tenant."""
+        openai_auth(request, tenant)
+        config = hub.state.get_global_config().get("llm_task_models")
+        tasks = {"summary", "docs", "pr_summary", "coding", "scout", "reasoning", "review", "review_deep"}
+        if isinstance(config, dict):
+            tasks.update(key for key in config if isinstance(key, str) and re.fullmatch(TASK_KEY, key))
+        return JSONResponse({"object": "list", "data": [
+            {"id": "task:" + task, "object": "model", "created": 0, "owned_by": "lm"}
+            for task in sorted(tasks) if hub.llm_pool._job_models({"task": task})
+        ]}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/llm/openai/{tenant}/v1/chat/completions")
+    async def openai_chat(request: Request, tenant: str):
+        """Run an authenticated, tenant-scoped local chat; never replay ambiguous dispatches."""
+        effective = openai_auth(request, tenant, run=True)
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > MAX_CHAT_BYTES:
+                return openai_error("Request exceeds the local chat size limit", 413)
+            raw.extend(part)
+        try:
+            data = json.loads(raw)
+            if (not isinstance(data, dict)
+                    or data.keys() - {"model", "messages", "tools", "stream", "stream_options"}
+                    or not isinstance(data.get("model"), str)
+                    or type(data.get("stream", False)) is not bool):
+                raise ValueError("unsupported request")
+            options = data.get("stream_options", {})
+            if (not isinstance(options, dict) or options.keys() - {"include_usage"}
+                    or ("include_usage" in options and type(options["include_usage"]) is not bool)
+                    or (options and not data.get("stream", False))):
+                raise ValueError("unsupported stream options")
+            model = data["model"]
+            if not model.startswith("task:") or not re.fullmatch(TASK_KEY, model[5:]):
+                raise ValueError("invalid task")
+            chat = {"messages": data.get("messages"), "tools": data.get("tools", [])}
+            await asyncio.to_thread(native_request, chat)
+        except SchemaValidatorUnavailable:
+            return openai_error("Tool schema validation is unavailable", 503, "schema_validator_unavailable")
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            return openai_error(
+                "Unsupported chat request: use text messages, ordered function results, "
+                "and supported tool schemas; see the LLM documentation")
+
+        # The pool's task resolver supplies pinned models and operator sampling.
+        result = await hub.llm_pool.complete(effective, {"task": model[5:], "format": "chat", "chat": chat})
+        if result.get("status") != "SUCCESS":
+            code = result.get("code", "inference_failed")
+            status = 503 if code in ("no_capacity", "schema_validator_unavailable") else 400
+            return openai_error("Local inference failed: " + str(code), status, str(code))
+        metrics = result.get("metrics", {})
+        if "prompt_eval_count" in metrics and "eval_count" in metrics:
+            usage = {"prompt_tokens": metrics["prompt_eval_count"], "completion_tokens": metrics["eval_count"],
+                     "total_tokens": metrics["prompt_eval_count"] + metrics["eval_count"]}
+        else:
+            usage = None
+        if options.get("include_usage") and usage is None:
+            return openai_error("Worker did not report token usage", 400, "invalid_response")
+        ident, created, message = "chatcmpl-" + uuid.uuid4().hex, int(time.time()), result["message"]
+        finish = "tool_calls" if message.get("tool_calls") else "stop"
+        common = {"id": ident, "created": created, "model": model}
+        if not data.get("stream", False):
+            return JSONResponse({**common, "object": "chat.completion",
+                                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                                 "usage": usage}, headers={"Cache-Control": "no-store"})
+
+        async def chunks():
+            """Emit the already-completed reply as SSE, without claiming token streaming."""
+            delta = dict(message)
+            if "tool_calls" in delta:
+                delta["tool_calls"] = [{**call, "index": index}
+                                       for index, call in enumerate(delta["tool_calls"])]
+            for choice in ({"index": 0, "delta": delta, "finish_reason": None},
+                           {"index": 0, "delta": {}, "finish_reason": finish}):
+                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
+                                              "choices": [choice], "usage": None}) + "\n\n"
+            if options.get("include_usage"):
+                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
+                                              "choices": [], "usage": usage}) + "\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(chunks(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store"})
 
     @app.post("/api/llm/check")
     async def check(request: Request, response: Response, data: dict, tenant: str = None):

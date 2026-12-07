@@ -34,6 +34,7 @@ psutil>=6.0,<8.0             # installed 7.2.2 in hub venv; cap <8 next major
 cryptography>=42,<50         # HMAC signing + spoke PSK onboarding; cap <50
 pyjwt>=2.8,<3                # Entra OIDC: RS256 client_assertion sign + id_token verify (uses cryptography)
 zeroconf>=0.131,<1.0         # mDNS hub broadcast (main.py) + spoke auto-discovery; optional — missing dep degrades to DNS-only
+jsonschema>=4.23,<5           # validate untrusted LLM tool arguments against the caller's schema
 
 # ── OPTIONAL: Azure Key Vault credential store (Entra OIDC break-glass) ─────
 # NOT installed by default. security/credential_store.py lazy-imports these and

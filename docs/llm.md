@@ -95,6 +95,125 @@ written to the pool's metadata or offline mailbox.
 
 Worker completion replies include optional validated metrics: `done_reason` (`stop` or `length`), effective `num_predict`, `eval_count`, `prompt_eval_count`, and `response_chars`, including on inference-output errors. Older workers omit them; missing values are unknown, not zero. The hub forwards only allowlisted metrics and no generated text on errors.
 
+## OpenAI chat adapter for Copilot CLI
+
+The hub exposes `GET /api/llm/openai/{tenant}/v1/models` and
+`POST /api/llm/openai/{tenant}/v1/chat/completions`. Both require an LM user
+API **Bearer access token**, not an AB certificate or a browser cookie. Use
+HTTPS and the hub's verified certificate. Ordinary `/auth/token` access tokens
+expire after four hours and rotate through `/auth/token/refresh`.
+
+Under **Settings → API Tokens**, select **Create LLM key**, choose an
+authorized concrete non-Shared tenant and optionally name the key. An
+interactive, non-impersonating user with full access to the tenant can also
+call `POST /auth/token/llm` with `tenant` and `name`. The non-expiring key works
+only on that tenant's LLM models and chat routes. It is shown once; store it
+securely. Revoke it from the API Tokens list.
+
+The key's hash is stored in the enabled Azure or OCI vault, or
+Fernet-encrypted on the hub when no cloud vault is enabled. No human vault
+passphrase is needed. A vault change disables LLM keys until a Global Admin
+confirms **Reset LLM key storage**, which revokes all LLM keys and binds their
+store to the current vault. Recreate the keys afterward; ordinary API tokens
+are unaffected by this reset. Old encrypted vault snapshots are not deleted
+automatically and accumulate; their removal requires explicit confirmation.
+If the vault is temporarily unavailable, restore it and restart the hub to
+retry loading the existing keys. An interrupted revocation is completed on
+restart; a reset revokes all LLM keys instead.
+Ordinary API tokens can still be revoked while the LLM store is unavailable;
+LLM-key revocation returns an error until its store can be checked.
+
+Set the CLI's OpenAI provider base URL to
+`https://<hub>/api/llm/openai/<tenant>/v1`, its bearer token to the LM access
+token, and its model to `task:pr_summary` (or another task listed by the models
+route). For example, with `COPILOT_PROVIDER_BASE_URL` and `LM_API_KEY` already
+exported securely, have the CLI read the key from `LM_API_KEY` for each request:
+
+```sh
+env -u COPILOT_PROVIDER_BEARER_TOKEN -u COPILOT_PROVIDER_API_KEY \
+  COPILOT_PROVIDER_TYPE=openai COPILOT_PROVIDER_API_KEY_COMMAND='printenv LM_API_KEY' COPILOT_MODEL=task:pr_summary \
+  copilot --available-tools view
+```
+
+The alias uses exactly the local `llm_task_models` profile and pinned artifacts
+used by the pool, including the built-in `pr_summary` profile when not
+overridden. It never uses AB's certificate authority or public-cloud overflow.
+Own workers still exclude Shared workers; unavailable or old workers without
+the advertised chat capability are not sent chat jobs. Queueing, one-slot
+capacity, no replay after an ambiguous dispatch, the two-hour worker timeout,
+and prompt-free job metadata are the same as for `/api/llm/complete`.
+
+This is a **subset**, not full OpenAI parity. It supports text system, user and
+assistant messages, function tools, assistant tool calls and ordered tool
+results. The request including messages and tools is limited to 192 KiB; the
+reply is limited to 256 KiB. The worker requests Ollama with context truncation
+and shifting disabled, so an oversized context should fail rather than drop
+conversation history; qualify this behavior with the target CPU model and
+runtime. One default-tool CLI request used 17,750 tokens and exceeded an
+8,192-token context; size and qualify the task profile's `num_ctx` for the
+workload and worker memory. Task-profile sampling and output limits apply;
+request-level sampling, token limits, `tool_choice`, images, audio and other unsupported fields return
+an error. A model must itself support the requested tool calls. The adapter
+accepts a bounded, reference-free subset of JSON Schema: types, properties,
+required, items, descriptions, primitive enums, `anyOf`, and boolean
+`additionalProperties`. Other keywords, including `$ref` and `$defs`, are
+rejected. Schemas are limited to 128 nodes, depth 8, and a branching product of
+8; tool arguments are limited to 2,048 nodes and depth 16.
+If the JSON Schema validator is unavailable, tool chat fails with
+`schema_validator_unavailable` rather than preventing hub startup.
+
+In a synthetic offline capture, CLI 1.0.121 advertised 19 default tools;
+`fetch_copilot_cli_documentation` included root `additionalProperties: false`,
+and `run_dynamic_workflow` included a root schema description encoding a
+`oneOf`. Against Ollama 0.40.16 and `gemma4-12b-64k`, debug rendering of the
+former tool retained function and property description markers but omitted
+both `additionalProperties` and a root-description marker. A second synthetic
+render omitted a root `$defs` marker, rendered a union type as a single string,
+and omitted an `anyOf` combining a string and a typed array. Gemma's renderer
+also skips properties named `type`, `description`, `properties`, `required` or
+`nullable`, and only renders string-valued enums on string properties. Its
+[tool parameter types](https://github.com/ollama/ollama/blob/v0.40.16/api/types.go)
+do not include `additionalProperties` or root descriptions; the
+[Gemma renderer](https://github.com/ollama/ollama/blob/v0.40.16/model/renderers/gemma4.go)
+also drops information that the decoder accepts. The same runtime and model selected `view` from
+the captured default tool set (with synthetic description markers) in a
+synthetic inference, but that does not make the lost constraints safe. The
+adapter projects a renderer-compatible shape and includes the original schema
+in the function description. Before returning a tool call, the hub validates
+its arguments against that request's original schema using Draft 2020-12.
+The `jsonschema` dependency avoids reimplementing these validation semantics.
+An invalid call fails rather than executing. Projection can make the model
+less reliable at choosing a valid call; it does not guarantee a correct call.
+Schema validation is not authorization: retain the CLI's tool permission
+checks and qualify each model. A synthetic CLI test covers the default tool set
+through the adapter and a simulated worker. A local GPU run also completed a
+default-tool CLI `view` round trip through the hub, an in-process worker and
+Ollama 0.40.16/Gemma; it simulated worker status and transport. A CPU-mode
+local run also completed `view` with all 19 default tools through loopback
+mutual authentication and signed WebSocket RPC at a 32,768-token context; its
+hub state and inventory were synthetic. A separate loopback test also uses
+verified TLS and synthetic certificates. Deployed Linux workers and production
+TLS still need qualification.
+
+Both nonstreaming responses and SSE are supported, but SSE is **buffered**:
+the worker completes the entire inference before the hub emits the response.
+It is not token-by-token inference streaming. A requested usage record is sent
+only when the worker reports token counts. Update both hub and worker before
+use; existing prompt-only calls remain compatible with older workers.
+
+On the hub–worker wire, `LLM_WORKER_STATUS` advertises `supports_chat_v1`.
+Only a worker that reports it receives `LLM_CHAT` with `model`, `digest`,
+profile `options`, and the bounded `chat` messages and tools. It returns a
+`SUCCESS` message and optional token counters, or an `ERROR` code without
+runtime output. An eligible old worker is reported as `unsupported_chat`;
+an unsupported command from a purportedly capable worker also requests an
+update. `LLM_CHAT` uses the live request/reply path and full payload
+redaction, not the durable mailbox.
+Chat capability is currently limited to the pinned Ollama 0.40.16 release;
+an operator-pinned replacement continues to serve prompt completions but cannot
+serve chat until its no-truncation and tool behavior is qualified and the
+capability pin is updated.
+
 ## AppBuilder and cloud routing
 
 Opt advisory PR summaries in by listing exact `owner/repo` names in AB's

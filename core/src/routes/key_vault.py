@@ -278,9 +278,14 @@ def register(app, hub, ctx):
     async def rotate_admin(request: Request):
         """Rotate the local admin password, push it to the vault, and invalidate
         that admin's sessions. BREAK-GLASS: afterwards it lives ONLY in the vault."""
+        def reauthorize():
+            """Recheck the caller after waiting for identity changes."""
+            if not ctx._is_admin(ctx._session_user(request)):
+                raise HTTPException(status_code=403, detail="Admin only")
+
         # Rotate it; a vault error is a 502.
         try:
-            res = await _kv.do_rotate_admin(hub)
+            res = await _kv.do_rotate_admin(hub, authorize=reauthorize)
         except _kv.KeyVaultError as e:
             raise HTTPException(status_code=502, detail=str(e))
         return {"status": "ok", **res}

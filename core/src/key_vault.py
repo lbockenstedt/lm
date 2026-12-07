@@ -367,11 +367,12 @@ def build_min_backup(hub) -> bytes:
     return _json.dumps(bundle).encode()
 
 
-async def do_rotate_admin(hub) -> Dict[str, Any]:
+async def do_rotate_admin(hub, *, authorize=None) -> Dict[str, Any]:
     """Rotate the local admin password → push to the vault FIRST → then set the
     local hash + invalidate sessions. Break-glass: after this the password lives
     only in the vault. Raises KeyVaultError on vault failure (no local change)."""
     # Imported lazily to avoid a circular import with api.
+    import api_tokens
     from api import _hash_password, _invalidate_user_sessions
     from security.oidc import get_oidc_config
     # Need a configured vault URL and a local admin account.
@@ -381,20 +382,25 @@ async def do_rotate_admin(hub) -> Dict[str, Any]:
     uid = admin_uid(hub)
     if not uid:
         raise KeyVaultError("no local admin account found")
-    # Generate the new password and store it in the vault first (no local change on failure).
-    pw = gen_password()
-    await set_secret(get_oidc_config(hub), cfg["vault_url"], cfg["admin_secret"], pw)
-    # Then update the local password hash and timestamps.
-    hub.state.system_state["users"][uid]["password_hash"] = _hash_password(pw)
-    hub.state.system_state["users"][uid]["updated_at"] = _time.time()
-    # Record when rotation happened so the scheduler knows when to rotate next.
-    cfg["last_rotate"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    save_config(hub, cfg)
-    # Log out existing sessions for the admin; failure is only logged.
-    try:
-        _invalidate_user_sessions(hub, uid)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Key Vault: session invalidation for '%s' failed: %s", uid, e)
+    def reauthorize():
+        """Check the caller and rotation target after waiting for identity changes."""
+        if authorize:
+            authorize()
+        if admin_uid(hub) != uid or get_config(hub) != cfg:
+            raise KeyVaultError("admin or Key Vault configuration changed; retry")
+
+    async with api_tokens.principal_change(hub, [uid], authorize=reauthorize):
+        # Vault first, then the local hash; token revocation has already succeeded.
+        pw = gen_password()
+        await set_secret(get_oidc_config(hub), cfg["vault_url"], cfg["admin_secret"], pw)
+        hub.state.system_state["users"][uid]["password_hash"] = _hash_password(pw)
+        hub.state.system_state["users"][uid]["updated_at"] = _time.time()
+        cfg["last_rotate"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        save_config(hub, cfg)
+        try:
+            _invalidate_user_sessions(hub, uid, _skip_api_tokens=api_tokens._durable_enabled)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Key Vault: session invalidation for '%s' failed: %s", uid, e)
     logger.info("Key Vault: rotated admin '%s' password → secret '%s'", uid, cfg["admin_secret"])
     return {"admin_user": uid, "secret": cfg["admin_secret"]}
 
