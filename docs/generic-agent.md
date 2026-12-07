@@ -107,7 +107,8 @@ role's live status.
   role bindings. A Shared Proxmox role on a tenant-assigned base can be intentional.
 - **Relayed host status.** Spokes & Agents shows the actual parent spoke name,
   not `pxmx` as a substitute name. Dashboard status resolves unambiguous legacy
-  hostnames to persisted agent identities, including after a hub restart: green
+  hostnames and registered historical aliases to persisted agent identities,
+  including after a hub restart: green
   under 120 seconds since contact, yellow from 120 to under 300, and red thereafter.
   The dashboard displays at most one metadata row per resolved agent, preferring
   canonical identity metadata over a deterministic legacy alias. Persisted

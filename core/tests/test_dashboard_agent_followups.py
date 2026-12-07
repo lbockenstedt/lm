@@ -82,12 +82,36 @@ def test_ambiguous_alias_does_not_merge_two_canonical_agents(dashboard_client):
     state["agent_config"]["guid-two"] = {
         "hostname": "host-one", "client_simulation": {"tenant_id": "group:tenant-two"}}
     state["module_metadata"].update({"guid-one": {}, "guid-two": {}})
+    hub.agent_id_alias = {"host-one": "guid-one"}
     hub._agent_primary_key = lambda value: "guid-one" if value == "host-one" else value
     hub.heartbeat.last_seen["bridge:guid-two"] = 100.0
     assert set(_items(client, "group:tenant-one")) == {"guid-one"}
     rows = _items(client, "group:tenant-two")
     assert set(rows) == {"guid-two"}
     assert (rows["guid-two"]["online"], rows["guid-two"]["status"]) == (False, "red")
+
+
+def test_registry_only_legacy_alias_preserves_current_agent_ownership(dashboard_client):
+    """A renamed host's durable alias must not fall back to stale spoke ownership."""
+    client, hub = dashboard_client
+    hub.state.system_state["agent_config"]["guid-one"]["hostname"] = "new-host"
+    hub.agent_id_alias = {"host-one": "guid-one"}
+    hub._agent_primary_key = lambda value: hub.agent_id_alias.get(value, value)
+    row = _items(client, "group:tenant-one")["host-one"]
+    assert (row["tenant"], row["online"]) == ("group:tenant-one", True)
+    assert "host-one" not in _items(client, "default")
+
+
+def test_registry_alias_conflicting_with_current_name_fails_closed(dashboard_client):
+    """A stale alias registry cannot override another agent's current name claim."""
+    client, hub = dashboard_client
+    state = hub.state.system_state
+    state["agent_config"]["guid-two"] = {
+        "hostname": "other-host", "client_simulation": {"tenant_id": "group:tenant-two"}}
+    hub.agent_id_alias = {"host-one": "guid-two"}
+    hub._agent_primary_key = lambda value: hub.agent_id_alias.get(value, value)
+    assert "host-one" not in _items(client, "group:tenant-one")
+    assert "host-one" not in _items(client, "group:tenant-two")
 
 
 def test_agent_config_key_is_not_reinterpreted_as_another_agents_alias(dashboard_client):

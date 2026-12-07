@@ -52,7 +52,8 @@ def relayed_agent_last_seen(hub) -> dict:
     # Persisted identities bridge old hostname rows to GUID-keyed heartbeats.
     system_state = getattr(getattr(hub, "state", None), "system_state", {}) or {}
     configs = system_state.get("agent_config", {}) or {}
-    agent_names = agent_name_to_guid(configs, getattr(hub, "agent_info", {}) or {})
+    agent_names = agent_name_to_guid(
+        configs, getattr(hub, "agent_info", {}) or {}, getattr(hub, "agent_id_alias", {}) or {})
     direct_ids = direct_module_ids(system_state)
     connected = set(getattr(hub, "active_connections", {}) or {})
     for alias, guid in agent_names.items():
@@ -559,7 +560,8 @@ def register(app, hub, ctx):
         # live agent stops reading "offline" here. See relayed_agent_last_seen.
         agent_last = relayed_agent_last_seen(hub)
         agent_config = hub.state.system_state.get("agent_config", {}) or {}
-        agent_names = agent_name_to_guid(agent_config, hub.agent_info)
+        agent_names = agent_name_to_guid(
+            agent_config, hub.agent_info, getattr(hub, "agent_id_alias", {}) or {})
         agent_tenants = _infra_agent_tenants(hub, agent_names)
         direct_ids = direct_module_ids(hub.state.system_state) | connected
         now = time.time()
