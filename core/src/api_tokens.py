@@ -409,6 +409,7 @@ async def start_durable(hub):
     _durable_enabled = True
     async with _identity_lock:
         async with _durable_lock:
+            # Normal tokens remain independently available if the LLM vault fails.
             _durable_store = None
             _normal_store = None
             normal = DurableTokenStore(hub, fixed_local=True)
@@ -437,6 +438,7 @@ async def _durable_mutate(hub, mutate, *, require_store=True):
             raise RuntimeError("API token storage is unavailable")
         before = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
         generation = store.generation if store is not None else None
+        # Prepare a mutation without publishing a partially changed in-memory state.
         try:
             result = mutate()
         except Exception:
@@ -454,6 +456,7 @@ async def _durable_mutate(hub, mutate, *, require_store=True):
                     or (record.get("rotated") and now - record.get("rotated_at", 0) > _ROTATED_KEEP_S)):
                 del _refresh[token_hash]
         state = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
+        # Separate changed families so ordinary rotations never write to the vault.
         llm_families = set()
         normal_changed = False
         for kind in ("access", "refresh"):
@@ -467,6 +470,7 @@ async def _durable_mutate(hub, mutate, *, require_store=True):
                             else:
                                 normal_changed = True
         if normal_changed:
+            # Commit normal revocations before attempting the independent LLM store.
             normal_state = {"access": {h: r for h, r in state["access"].items()
                                        if r.get("scope") != "llm"},
                             "refresh": state["refresh"]}
@@ -489,6 +493,7 @@ async def _durable_mutate(hub, mutate, *, require_store=True):
                     _refresh.update(before["refresh"])
                 raise
         if llm_families:
+            # Failure after journaling leaves the affected store closed for recovery.
             if store is None or store.hub is not hub or not store.ready:
                 for token_hash, record in list(_access.items()):
                     if record.get("scope") == "llm":
@@ -545,6 +550,7 @@ async def issue_llm_key_durable(hub, authorize, tenant, name=""):
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
     async with _identity_lock:
+        # Resolve and authorize under the lock so tenant changes cannot race issuance.
         try:
             tenant = hub.state.tenant_key(tenant)
         except ValueError as exc:
@@ -638,6 +644,7 @@ async def principal_change(hub, user_ids=(), tenant_ids=(), *, authorize=None, t
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
     async with _identity_lock:
+        # Recheck the actor and affected identities after acquiring the lock.
         if authorize:
             authorize()
         ids, tenants = targets() if targets else (user_ids, tenant_ids)

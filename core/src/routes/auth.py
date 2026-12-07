@@ -346,6 +346,7 @@ def register(app, hub, ctx):
                 or not api_tokens._durable_store.ready):
             raise HTTPException(status_code=503, detail="Durable API token storage is unavailable")
         initial = _session_user(request)
+        # Only an interactive session can issue a key.
         if not initial or initial.get("api_token"):
             raise HTTPException(status_code=401, detail="An interactive session is required")
         if initial.get("impersonator"):
@@ -377,6 +378,7 @@ def register(app, hub, ctx):
             return user_id, snap
 
         try:
+            # The durable path reauthorizes before publishing the token hash.
             token = await api_tokens.issue_llm_key_durable(hub, authorize, tenant, name)
         except api_tokens.InvalidLLMTenant as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -411,6 +413,7 @@ def register(app, hub, ctx):
         import api_tokens
         hub = app.state.hub
         sess = _session_user(request)
+        # Reset is destructive to all LLM keys, not ordinary API tokens.
         if not sess or sess.get("api_token"):
             raise HTTPException(status_code=401, detail="An interactive session is required")
         if sess.get("impersonator") or not _is_admin(sess):

@@ -413,6 +413,8 @@ async def test_llm_reset_requires_confirmed_interactive_admin(tmp_path, monkeypa
         await api_tokens.start_durable(hub)
         key = await api_tokens.issue_llm_key_durable(
             hub, lambda _tenant: ("admin", {"user_id": "admin"}), "lab-a")
+        admin_token, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("admin", {"user_id": "admin", "permissions": {"admin": True}}))
         request = type("Request", (), {"headers": {"Authorization": f"Bearer {key}"},
                                        "url": type("URL", (), {
                                            "path": "/api/llm/openai/lab-a/v1/models"})()})()
@@ -425,7 +427,7 @@ async def test_llm_reset_requires_confirmed_interactive_admin(tmp_path, monkeypa
             assert api_tokens.bearer_session(request)
             bearer = await http.post("/auth/token/llm/reset",
                                      json={"revoke_all_llm_keys": True},
-                                     headers={"Authorization": f"Bearer {key}"})
+                                     headers={"Authorization": f"Bearer {admin_token}"})
             assert bearer.status_code in (401, 403)
             response = await http.post("/auth/token/llm/reset",
                                        json={"revoke_all_llm_keys": True},

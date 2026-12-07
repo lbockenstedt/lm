@@ -530,6 +530,9 @@ async def test_llm_reset_rebinds_vault_without_reviving_old_keys(tmp_path, monke
     hub.state.system_state["global_config"]["key_vault"] = {
         "enabled": True, "vault_url": "https://vault.example"}
     assert api_tokens.bearer_session(_llm_req(old_key)) is None
+    with pytest.raises(RuntimeError, match="backend changed"):
+        await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_req(access))
     await api_tokens.reset_llm_keys(hub, lambda: None)
     assert api_tokens.bearer_session(_req(access))
     new_key = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "lab-a")

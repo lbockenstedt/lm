@@ -20,6 +20,7 @@ _VAULT_SECRET_LIMIT = 25 * 1024
 
 def backend(hub):
     """Identify the configured vault, failing closed on incomplete configuration."""
+    # Bind persisted generations to the selected provider and its identity.
     config = hub.state.system_state.get("global_config", {}) or {}
     azure = config.get("key_vault", {}) or {}
     oci = config.get("oci_vault", {}) or {}
@@ -66,6 +67,7 @@ def _decode(blob):
 
 def _write_atomic(path, blob):
     """Atomically publish private data and sync the directory entry."""
+    # Flush file contents before publishing the replacement.
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(prefix=".api-token-store-", dir=directory)
@@ -75,6 +77,7 @@ def _write_atomic(path, blob):
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, path)
+        # Persist the directory entry before reporting success.
         dir_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dir_fd)
@@ -98,11 +101,13 @@ def read_local(path):
 
 async def write_cloud(hub, expected_backend, name, data, *, attempts=8, delay=2.0):
     """Write and confirm the exact encrypted snapshot, never a merely readable old value."""
+    # Reject backend changes and oversized snapshots before making a cloud write.
     if backend(hub) != expected_backend or expected_backend[0] == "local":
         raise RuntimeError("API token vault configuration changed")
     blob = _encode(data)
     _check_snapshot_size(expected_backend, blob)
     await cloud_vault.set_secret(hub, name, blob, confirm=False)
+    # Eventual consistency may briefly return an older or missing value.
     for attempt in range(attempts):
         if backend(hub) != expected_backend:
             raise RuntimeError("API token vault configuration changed")
@@ -128,6 +133,7 @@ async def read_cloud(hub, expected_backend, name):
 
 def _validate_snapshot(data):
     """Reject malformed snapshots; never interpret corruption as an empty store."""
+    # Validate both the key format and the family needed by recovery.
     if not isinstance(data, dict) or set(data) != {"access", "refresh"}:
         raise ValueError("invalid API token snapshot")
     for kind, records in data.items():
@@ -272,6 +278,7 @@ class DurableTokenStore:
         """Load or migrate state and complete any interrupted revocation first."""
         async with self.lock:
             self.ready = False
+            # A recovery marker revokes families before any bearer can be accepted.
             pointer = await asyncio.to_thread(self._pointer)
             marker = await asyncio.to_thread(api_token_recovery.read, self.marker_path)
             state = (await self._read_generation(pointer["generation"]) if pointer
@@ -285,6 +292,7 @@ class DurableTokenStore:
                             del records[token_hash]
             if marker or not pointer:
                 await _finish_write(self._commit(state, marker["families"] if marker else []))
+            # Retire plaintext and stale local generations only after publication.
             await _finish_write(asyncio.to_thread(self._remove_legacy))
             await _finish_write(asyncio.to_thread(self._remove_old_local_generations))
             self.ready = True
@@ -298,6 +306,7 @@ class DurableTokenStore:
             if expected_generation != self.generation:
                 raise RuntimeError("API token state changed concurrently")
             self.ready = False
+            # A preflight failure leaves the existing generation usable.
             try:
                 await asyncio.to_thread(self._validate, state)
                 if self.binding[0] != "local":
@@ -306,6 +315,7 @@ class DurableTokenStore:
             except (Exception, asyncio.CancelledError):
                 self.ready = True
                 raise
+            # Once journaling begins, failure leaves the store closed for recovery.
             await _finish_write(self._commit(state, families))
             await _finish_write(asyncio.to_thread(self._remove_old_local_generations))
             self.ready = True
