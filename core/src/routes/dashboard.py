@@ -3,7 +3,8 @@
 import json
 import time
 # Friendly spoke names for the roster.
-from display_names import node_name  # sibling leaf
+from display_names import agent_name_to_guid, node_name  # sibling leaf
+from spoke_alert_sync import direct_module_ids
 
 # Shared Hub helpers: errors, request, spoke-reply unwrap, access checks, prefix filter, logger.
 from api import (
@@ -32,8 +33,8 @@ def relayed_agent_last_seen(hub) -> dict:
     * the composite ``{spoke_pk}:{agent_pk}`` heartbeat key — persisted via
       ``spoke_last_seen`` and re-seeded on boot, so it survives both.
 
-    Never raises: a malformed hub degrades to an empty index, which just means
-    the caller falls back to the spoke-only test (previous behaviour).
+    Includes unambiguous persisted hostname/display-name aliases for legacy
+    metadata rows. A real direct spoke never borrows another agent's timestamp.
     """
     # Take each agent's last relayed frame time.
     out: dict = {}
@@ -48,6 +49,15 @@ def relayed_agent_last_seen(hub) -> dict:
         if ":" in k and isinstance(ts, (int, float)):
             apk = k.split(":", 1)[1]
             out[apk] = max(out.get(apk, 0.0), float(ts))
+    # Persisted identities bridge old hostname rows to GUID-keyed heartbeats.
+    system_state = getattr(getattr(hub, "state", None), "system_state", {}) or {}
+    agent_names = agent_name_to_guid(
+        system_state.get("agent_config", {}), getattr(hub, "agent_info", {}) or {})
+    direct_ids = direct_module_ids(system_state)
+    connected = set(getattr(hub, "active_connections", {}) or {})
+    for alias, guid in agent_names.items():
+        if guid in out and alias not in direct_ids and alias not in connected:
+            out[alias] = max(out.get(alias, 0.0), out[guid])
     return out
 
 
@@ -460,8 +470,9 @@ def register(app, hub, ctx):
     async def infra_status(request: Request, tenant: str = None):
         """Hub + spoke/agent up-down summary (green/yellow/red) for the Overview.
         Tenant-scoped: a Global Admin sees ALL (or a chosen tenant); a tenant user
-        sees only spokes bound to its tenant (module_metadata.tenant_id) plus
-        untagged shared infra. green = connected + healthy; yellow = out-of-contact
+        sees only spokes/agents bound to its tenant plus untagged shared infra.
+        Legacy agent rows use current agent ownership, not stale spoke metadata.
+        green = connected + healthy; yellow = out-of-contact
         WARNING tier; red = offline or ERROR tier. Hub is always green (it served
         this request)."""
         hub = app.state.hub
@@ -481,6 +492,9 @@ def register(app, hub, ctx):
         # parent spoke); infra_item_status falls back to their heartbeat so a
         # live agent stops reading "offline" here. See relayed_agent_last_seen.
         agent_last = relayed_agent_last_seen(hub)
+        agent_config = hub.state.system_state.get("agent_config", {}) or {}
+        agent_names = agent_name_to_guid(agent_config, hub.agent_info)
+        direct_ids = direct_module_ids(hub.state.system_state) | connected
         now = time.time()
 
         # One row per spoke, skipping those bound to another tenant.
@@ -488,9 +502,20 @@ def register(app, hub, ctx):
         for sid, meta in md.items():
             meta = meta or {}
             stid = meta.get("tenant_id")
+            agent_id = hub._agent_primary_key(sid)
+            agent_id = agent_names.get(agent_id, agent_id)
+            cfg = agent_config.get(agent_id)
+            is_agent = (
+                sid not in direct_ids and not meta.get("module_type")
+                and isinstance(cfg, dict))
+            if is_agent:
+                # The agent's explicit ownership wins over leaked legacy metadata.
+                stid = (cfg.get("client_simulation") or {}).get("tenant_id") or stid
             if not want_all and tid and stid and not access.same_tenant(stid, tid):
                 continue  # bound to another tenant (untagged = shared infra → shown)
             tier = alerts.get(sid, "none")
+            if is_agent:
+                tier = alerts.get(f"agent:{agent_id}", tier)
             online, status = infra_item_status(hub, sid, tier, connected,
                                                agent_last, now)
             items.append({
