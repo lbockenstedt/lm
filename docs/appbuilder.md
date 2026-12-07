@@ -56,6 +56,10 @@ FastAPI dashboard on **8000** (HTTP). No WS listener — it is a WS **client** t
 
 ## Notable behaviors & gotchas
 
+- **Human review override:** Settings → PR Review & Verification can enable this
+  opt-in action. It shows the recorded review (which may be truncated), asks
+  for confirmation and a reason, and records the request on the PR and the
+  reviewed identity locally. Merge remains separate and GitHub checks apply.
 - **Hub agent, not spoke** — registered in `active_connections` as `module_type="agent"`; does not register a spoke module or handle `CS_*`/`PXMX_*`/`LE_*` commands.
 - **Reimplements lm-core signing** — `hub_agent.py::MessageSigner` mirrors `lm/core/src/security/signer.py` (HMAC-SHA256 canonical JSON) so it can talk to the hub without depending on lm-core.
 - **Watchdog rollback** — polls `/api/health` every 5s; rolls back via `update_state.json`/`update_pending` in `/etc/ab/` only on a failed auto-update.
