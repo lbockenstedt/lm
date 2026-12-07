@@ -6,7 +6,7 @@ import { createView, delegate } from '../core/view.js';
 function controls(s) {
     return safeHtml`<section class="mt-4 rounded-md border border-slate-200 bg-white p-4 space-y-3">
         <h3 class="font-bold text-sm">HSM key custody</h3>
-        <p class="text-xs text-slate-500">${s.active ? 'HSM custody active' : 'HSM custody is not enabled'}.
+        <p class="text-xs text-slate-500">${s.active === null ? 'HSM custody status unknown' : s.active ? 'HSM custody active' : 'HSM custody is not enabled'}.
             Protects wrapping-key custody, not root compromise inside the running hub.
             A restart requires access to the key service. Retain recovery material and all required key versions.
             Previously exported keys remain usable until separately retired; cloud secrets and historical backups are not erased.</p>
@@ -26,7 +26,7 @@ function controls(s) {
             <button type="button" data-action="recovery" ${s.busy || !s.active ? 'disabled' : ''}
                 title="Download wrapped recovery material to keep separately from encrypted backups; no plaintext data key is included"
                 class="text-xs rounded-full border border-slate-200 px-3 py-2 disabled:opacity-50">Download recovery keyring</button>
-            <button type="button" data-action="activate" ${s.busy || !s.key ? 'disabled' : ''}
+            <button type="button" data-action="activate" ${s.busy || s.active === null || !s.key ? 'disabled' : ''}
                 title="Wrap existing data keys, verify recovery, and save HSM boot configuration; no data-key rotation or automatic restart"
                 class="text-xs rounded-full bg-[#01A982]/10 border border-[#01A982] px-3 py-2 disabled:opacity-50">${s.active ? 'Rewrap with this key' : 'Activate HSM custody'}</button>
         </div>
@@ -38,13 +38,13 @@ function controls(s) {
 async function renderHsmKeys(id) {
     const root = document.getElementById(id);
     if (!root) return;
-    const state = { active: false, key: '', busy: false, message: '' };
+    const state = { active: null, key: '', keyEdited: false, busy: false, message: 'Loading HSM custody status…' };
     const view = createView({ el: root, state, render: controls });
     const current = () => root.isConnected && document.getElementById(id) === root;
     const refresh = () => { if (current()) view.refresh(); };
     // Use the existing JSON client so HTTP failures become explicit error toasts.
     const request = async action => {
-        if (state.busy || !state.key) return;
+        if (state.busy || !state.key || (action === 'activate' && state.active === null)) return;
         if (action === 'activate' && !await showConfirmToast(
             'Require HSM access on future restarts and remove raw-key boot sources? Keep recovery material off-box; existing backups are not erased.')) return;
         if (!current()) return;
@@ -67,7 +67,7 @@ async function renderHsmKeys(id) {
     };
     delegate(root, {
         // Preserve the unsaved reference and update button preconditions.
-        key: el => { state.key = el.value.trim(); },
+        key: el => { state.key = el.value.trim(); state.keyEdited = true; },
         // Run a non-persistent provider check.
         test: () => request('test'),
         // Activate or rewrap only after confirmation; no service restart.
@@ -87,13 +87,18 @@ async function renderHsmKeys(id) {
     // Input does not trigger a rerender (which would discard keyboard focus).
     root.addEventListener('input', () => {
         for (const button of root.querySelectorAll('[data-action="test"], [data-action="activate"]')) {
-            button.disabled = state.busy || !state.key;
+            button.disabled = state.busy || !state.key || (button.dataset.action === 'activate' && state.active === null);
         }
     });
     refresh();
     try {
         const data = await apiJson('/setup/key-vault/hsm', { credentials: 'same-origin' });
-        if (current()) { state.active = data.active; state.key = data.key_id || ''; refresh(); }
+        if (current()) {
+            state.active = data.active;
+            if (!state.keyEdited) state.key = data.key_id || '';
+            state.message = '';
+            refresh();
+        }
     } catch (e) {
         if (current()) { state.message = e.message; refresh(); }
     }
