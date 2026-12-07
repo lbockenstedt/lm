@@ -172,7 +172,7 @@ def register(app, hub, ctx):
 
     # Delete a local user account.
     @app.delete("/setup/users/{user_id}")
-    async def delete_user(user_id: str):
+    async def delete_user(user_id: str, request: Request):
         """Delete user ``user_id`` unless it is protected, and revoke their sessions."""
         # Look up the stored user table.
         hub = app.state.hub
@@ -183,12 +183,25 @@ def register(app, hub, ctx):
         # Protected accounts (e.g. the built-in admin) can never be deleted.
         if users[user_id].get("protected"):
             raise HTTPException(status_code=403, detail="This account is protected and cannot be deleted")
-        # Remove the user and save immediately so the deletion survives a restart.
-        del users[user_id]
-        await hub.state.save_state_now()
-        # Revoke any sessions the deleted user still holds so a saved cookie
-        # can't keep hitting the API as a now-nonexistent account.
-        _invalidate_user_sessions(hub, user_id)
+        import api_tokens
+
+        def reauthorize():
+            """Recheck the caller and target after waiting for the identity lock."""
+            if not _is_admin(_session_user(request)):
+                raise HTTPException(status_code=403, detail="Admin only")
+            current = hub.state.system_state.get("users", {}).get(user_id)
+            if current is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            if current.get("protected"):
+                raise HTTPException(status_code=403, detail="This account is protected and cannot be deleted")
+
+        async with api_tokens.principal_change(hub, [user_id], authorize=reauthorize):
+            del hub.state.system_state["users"][user_id]
+            await hub.state.save_state_now()
+            if api_tokens._durable_enabled:
+                _invalidate_user_sessions(hub, user_id, _skip_api_tokens=True)
+            else:
+                _invalidate_user_sessions(hub, user_id)
         return {"status": "ok", "message": f"User {user_id} deleted."}
 
     # List the owner's public GitHub repositories.

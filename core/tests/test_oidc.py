@@ -386,6 +386,53 @@ def test_provision_resync_no_change_keeps_sessions():
     assert any(s.get("user_id") == "user-oid-1" for s in api_mod._sessions.values())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,fail_write", [(False, False), (True, False), (True, True)])
+async def test_entra_resync_guard_revokes_only_changed_identity(
+        tmp_path, monkeypatch, change, fail_write):
+    """Revoke changed grants before updating them; preserve unchanged tokens."""
+    import api_token_store
+    import api_tokens
+
+    hub = _FakeHub({"permission_groups": _groups_state(), "users": {
+        "user-oid-1": {"auth_type": "entra", "groups": ["noc"],
+                       "tenants": ["t-tenant-a"], "permissions": {}}}})
+    hub.state.data_dir = str(tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    member_of = ["g-noc", "g-certs"] if change else ["g-noc"]
+    try:
+        await api_tokens.start_durable(hub)
+        token, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("user-oid-1", {"user_id": "user-oid-1"}))
+        if fail_write:
+            def reject_write(_path, _data):
+                raise OSError("simulated disk failure")
+
+            monkeypatch.setattr(api_token_store, "write_local", reject_write)
+
+        async def sync():
+            async with api_tokens.principal_change(
+                    hub, targets=lambda: oidc.entra_sync_targets(
+                        hub, "user-oid-1", member_of, "")):
+                oidc.provision_or_sync_entra_user(
+                    hub, "user-oid-1", "a@x", "A", member_of, "", _token_guarded=True)
+
+        if fail_write:
+            with pytest.raises(OSError):
+                await sync()
+            assert hub.state.system_state["users"]["user-oid-1"]["groups"] == ["noc"]
+        else:
+            await sync()
+            await api_tokens.start_durable(hub)
+            assert (api_tokens._hash(token) in api_tokens._access) is not change
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
 def test_build_user_data_drops_blank_tenant_grants():
     # A blank grant stored before the routes refused one names no tenant.
     hub = _FakeHub({"permission_groups": _groups_state(), "users": {

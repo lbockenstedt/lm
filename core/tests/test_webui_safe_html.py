@@ -47,3 +47,42 @@ def test_values_are_escaped_and_nesting_is_not_reescaped():
     assert out["empty"] == "[0]"
     assert out["raw"] == "<hr>"
     assert out["inString"] == "x<b>&lt;</b>y"
+
+
+def test_llm_key_controls_issue_and_confirm_reset():
+    module = (WEBUI / "js" / "views" / "llm-keys.js").as_uri()
+    out = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        globalThis.document = {{getElementById: id => id === 'llm-key-controls' ? root : null}};
+        globalThis.isAdmin = () => true;
+        globalThis.loadApiTokens = () => {{}};
+        globalThis.showToast = () => {{}};
+        let confirm = false;
+        globalThis.showConfirmToast = async () => confirm;
+        const calls = [];
+        globalThis.apiJson = async (url, opts = {{}}) => {{
+            calls.push([url, opts.body || null]);
+            if (url.endsWith('/tenants')) return {{tenants: [{{id: 'lab-a', name: '<Lab A>'}}]}};
+            if (url === '/auth/token/llm') return {{access_token: 'synthetic-key'}};
+            return {{status: 'ok'}};
+        }};
+        await import({json.dumps(module)});
+        await lmViews.llmKeys('llm-key-controls');
+        const escaped = root.innerHTML.includes('&lt;Lab A&gt;');
+        root._lmActions.name({{value: 'CLI'}});
+        root._lmActions.pick({{value: 'lab-a'}});
+        const selected = root.innerHTML.includes('value="lab-a" selected');
+        await root._lmActions.create();
+        const shown = root.innerHTML.includes('synthetic-key');
+        await root._lmActions.reset();
+        const refused = calls.filter(c => c[0].endsWith('/reset')).length === 0;
+        confirm = true;
+        await root._lmActions.reset();
+        console.log(JSON.stringify({{escaped, selected, shown, refused,
+            cleared: !root.innerHTML.includes('synthetic-key'), calls}}));
+    """)
+    assert out["escaped"] and out["selected"] and out["shown"] and out["refused"] and out["cleared"]
+    assert out["calls"][1] == ["/auth/token/llm", '{"tenant":"lab-a","name":"CLI"}']
+    assert out["calls"][2] == ["/auth/token/llm/reset", '{"revoke_all_llm_keys":true}']

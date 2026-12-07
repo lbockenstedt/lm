@@ -20,12 +20,16 @@ tokens, mirroring ``_invalidate_user_sessions``.
 """
 # hashlib hashes tokens so only their sha256 digests are stored.
 import hashlib
+import asyncio
+import copy
+from contextlib import asynccontextmanager
 # json reads/writes the persisted token file.
 import json
 # Standard-library logging for persistence and reuse-detection messages.
 import logging
 # os builds file paths and sets owner-only permissions on the token file.
 import os
+import re
 # secrets generates cryptographically strong random tokens and family ids.
 import secrets
 # time.time() supplies creation/expiry timestamps.
@@ -34,7 +38,7 @@ import time
 from typing import Optional, Tuple
 
 # Drops blank tenant grants from a stored user snapshot.
-from access import drop_blank_grants
+from access import drop_blank_grants, same_tenant
 
 # One named logger so API-token messages can be filtered together.
 logger = logging.getLogger("APITokens")
@@ -54,6 +58,11 @@ _ROTATED_KEEP_S = 24 * 3600       # keep a rotated refresh this long for reuse d
 _access: dict = {}
 # Live (and recently rotated) refresh tokens keyed by hash.
 _refresh: dict = {}
+_durable_store = None
+_normal_store = None
+_durable_lock = None
+_durable_enabled = False
+_identity_lock = None
 
 # Field names that look like secrets and must never be copied into a token record.
 _SECRET_KEYS = ("password", "password_hash", "hash", "pw", "secret")
@@ -78,6 +87,16 @@ def _snapshot(user: dict) -> dict:
     return {k: v for k, v in (user or {}).items() if k.lower() not in _SECRET_KEYS}
 
 
+def _require_legacy(persist):
+    """Prevent any old synchronous path from writing plaintext after migration."""
+    if persist and _durable_enabled:
+        if _durable_store is not None:
+            _durable_store.ready = False
+        if _normal_store is not None:
+            _normal_store.ready = False
+        raise RuntimeError("legacy API token persistence is disabled")
+
+
 def _issue(hub, user_id, user_snapshot, family, name) -> Tuple[str, str, int]:
     """Create one access+refresh token pair in ``family`` and record both; returns (access,
     refresh, ttl).
@@ -99,22 +118,25 @@ def _issue(hub, user_id, user_snapshot, family, name) -> Tuple[str, str, int]:
     return access, refresh_tok, ACCESS_TTL_S
 
 
-def issue_pair(hub, user_id: str, user: dict, name: str = "") -> Tuple[str, str, int]:
+def issue_pair(hub, user_id: str, user: dict, name: str = "", *, _persist=True) -> Tuple[str, str, int]:
     """Mint a new access+refresh pair for ``user_id``. Returns
     (access_token, refresh_token, access_expires_in_seconds)."""
+    _require_legacy(_persist)
     # Make room first if the user already has the maximum number of token families.
     _enforce_cap(user_id)
     # Issue the pair under a brand-new random family id with a default display name.
     access, refresh_tok, ttl = _issue(hub, user_id, _snapshot(user),
                                       secrets.token_hex(8), name or "api token")
     # Persist so the new tokens survive a hub restart.
-    _save(hub)
+    if _persist:
+        _save(hub)
     return access, refresh_tok, ttl
 
 
-def refresh(hub, refresh_token: str) -> Optional[Tuple[str, str, int]]:
+def refresh(hub, refresh_token: str, *, _persist=True) -> Optional[Tuple[str, str, int]]:
     """Rotate a refresh token into a NEW access+refresh pair (same family).
     Returns the new pair, or None (invalid / expired / reuse-detected)."""
+    _require_legacy(_persist)
     # Look the presented token up by its hash.
     h = _hash(refresh_token)
     rec = _refresh.get(h)
@@ -123,14 +145,18 @@ def refresh(hub, refresh_token: str) -> Optional[Tuple[str, str, int]]:
     # Unknown or expired token: reject (and drop an expired record from the store).
     if not rec or rec.get("expires", 0) < now:
         if rec:
-            _refresh.pop(h, None); _save(hub)
+            _refresh.pop(h, None)
+            if _persist:
+                _save(hub)
         return None
     # Already-used refresh token presented again.
     if rec.get("rotated"):
         # A rotated refresh presented again → likely stolen → revoke the family.
         logger.warning("API refresh-token REUSE (user %s) — revoking token family",
                        rec.get("user_id"))
-        _revoke_families({rec.get("family")}); _save(hub)
+        _revoke_families({rec.get("family")})
+        if _persist:
+            _save(hub)
         return None
     # Mark this refresh token as used, remembering when, so a replay can be caught later.
     rec["rotated"] = True                    # keep briefly for reuse detection
@@ -144,7 +170,8 @@ def refresh(hub, refresh_token: str) -> Optional[Tuple[str, str, int]]:
     access, new_refresh, ttl = _issue(hub, rec["user_id"], rec.get("user", {}), fam,
                                       rec.get("name", "api token"))
     # Persist the rotation.
-    _save(hub)
+    if _persist:
+        _save(hub)
     return access, new_refresh, ttl
 
 
@@ -164,14 +191,54 @@ def bearer_session(request):
         return None
     # Look the token up by hash; reject unknown or expired tokens.
     rec = _access.get(_hash(tok))
-    if not rec or rec.get("expires", 0) < time.time():
+    if not rec:
+        return None
+    if rec.get("scope") != "llm" and _durable_enabled:
+        if _normal_store is None or not _normal_store.ready:
+            return None
+    if rec.get("scope") == "llm":
+        if not _durable_enabled or _durable_store is None or not _durable_store.ready:
+            return None
+        from api_token_store import backend
+        try:
+            if backend(_durable_store.hub) != _durable_store.binding:
+                _durable_store.ready = False
+                logger.error("LLM key storage configuration changed; LLM access disabled")
+                return None
+        except RuntimeError as exc:
+            _durable_store.ready = False
+            logger.error("LLM key storage configuration invalid; LLM access disabled: %s", exc)
+            return None
+    expiry = rec.get("expires", 0)
+    if rec.get("scope") == "llm":
+        path = getattr(getattr(request, "url", None), "path", "")
+        match = re.fullmatch(r"/api/llm/openai/([^/]+)/v1/(?:models|chat/completions)", path)
+        tenant = rec.get("llm_tenant")
+        if (not match or not isinstance(tenant, str) or not tenant.strip()
+                or not same_tenant(match.group(1), tenant)):
+            return None
+        if _durable_store is None:
+            return None
+        try:
+            bound = _durable_store.hub.state.tenant_key(tenant)
+            requested = _durable_store.hub.state.tenant_key(match.group(1))
+        except ValueError:
+            return None
+        if bound is None or requested != bound:
+            return None
+        if expiry is not None and (type(expiry) not in (int, float) or expiry < time.time()):
+            return None
+    elif rec.get("scope") or type(expiry) not in (int, float) or expiry < time.time():
         return None
     # Build a dict shaped like a WebUI session so existing permission checks
     # work unchanged. A snapshot minted before the routes refused blank grants
     # has them dropped.
-    return {"user_id": rec.get("user_id"), "user": drop_blank_grants(rec.get("user", {})),
-            "expires": rec.get("expires"), "created": rec.get("created"),
-            "last_seen": time.time(), "sid": rec.get("family"), "api_token": True}
+    session = {"user_id": rec.get("user_id"), "user": drop_blank_grants(rec.get("user", {})),
+               "expires": rec.get("expires"), "created": rec.get("created"),
+               "last_seen": time.time(), "sid": rec.get("family"), "api_token": True}
+    if rec.get("scope") == "llm":
+        session["llm_tenant"] = rec["llm_tenant"]
+    return session
 
 
 def list_tokens(user_id: str) -> list:
@@ -186,12 +253,19 @@ def list_tokens(user_id: str) -> list:
                 and r.get("expires", 0) > now):
             fam[r.get("family")] = {"id": r.get("family"), "name": r.get("name", ""),
                                     "created": r.get("created"), "expires": r.get("expires")}
+    for r in _access.values():
+        if (r.get("user_id") == user_id and r.get("scope") == "llm"
+                and (r.get("expires") is None or r["expires"] > now)):
+            fam[r.get("family")] = {"id": r.get("family"), "name": r.get("name", ""),
+                                    "created": r.get("created"), "expires": r.get("expires"),
+                                    "scope": "llm", "tenant": r.get("llm_tenant")}
     # Oldest first.
     return sorted(fam.values(), key=lambda x: x.get("created") or 0)
 
 
-def revoke(hub, user_id: str, family_id: str) -> bool:
+def revoke(hub, user_id: str, family_id: str, *, _persist=True) -> bool:
     """Revoke one token family owned by ``user_id``."""
+    _require_legacy(_persist)
     # Families matching this id that belong to this user (refresh side)...
     owned = {r.get("family") for r in _refresh.values()
              if r.get("user_id") == user_id and r.get("family") == family_id}
@@ -202,7 +276,9 @@ def revoke(hub, user_id: str, family_id: str) -> bool:
     if not owned:
         return False
     # Revoke and persist.
-    _revoke_families(owned); _save(hub)
+    _revoke_families(owned)
+    if _persist:
+        _save(hub)
     return True
 
 
@@ -221,9 +297,10 @@ def _revoke_families(families: set) -> None:
         _refresh.pop(h, None)
 
 
-def invalidate_user(hub, user_id: str) -> int:
+def invalidate_user(hub, user_id: str, *, _persist=True) -> int:
     """Drop ALL of a user's tokens — called on password / permission / role
     change (mirrors _invalidate_user_sessions). Returns families dropped."""
+    _require_legacy(_persist)
     # Every family this user owns, from both stores.
     fams = {r.get("family") for r in _refresh.values() if r.get("user_id") == user_id}
     fams |= {r.get("family") for r in _access.values() if r.get("user_id") == user_id}
@@ -231,20 +308,26 @@ def invalidate_user(hub, user_id: str) -> int:
     fams = {f for f in fams if f}
     # Revoke them all and persist, if there were any.
     if fams:
-        _revoke_families(fams); _save(hub)
+        _revoke_families(fams)
+        if _persist:
+            _save(hub)
     return len(fams)
 
 
-def _enforce_cap(user_id) -> None:
+def _enforce_cap(user_id, *, llm=False) -> None:
     """Revoke the user's oldest token families so a new one fits under MAX_TOKENS_PER_USER."""
     # Current time for expiry checks.
     now = time.time()
     # Map of live family id -> creation time for this user.
     live = {}
     # A family is live while its current refresh token is unused and unexpired.
-    for r in _refresh.values():
+    for r in _refresh.values() if not llm else ():
         if (r.get("user_id") == user_id and not r.get("rotated")
                 and r.get("expires", 0) > now):
+            live[r.get("family")] = r.get("created", 0)
+    for r in _access.values() if llm else ():
+        if (r.get("user_id") == user_id and r.get("scope") == "llm"
+                and (r.get("expires") is None or r["expires"] > now)):
             live[r.get("family")] = r.get("created", 0)
     # At (or over) the cap: revoke enough of the oldest families to leave room for one more.
     if len(live) >= MAX_TOKENS_PER_USER:
@@ -255,11 +338,13 @@ def _enforce_cap(user_id) -> None:
 def _save(hub) -> None:
     """Atomically persist (hashes + metadata only), pruning expired + stale
     rotated. Best-effort; never raises."""
+    _require_legacy(True)
     # Persistence is best-effort; a disk problem is logged, never raised.
     try:
         # Only keep unexpired access tokens.
         now = time.time()
-        acc = {h: r for h, r in _access.items() if r.get("expires", 0) > now}
+        acc = {h: r for h, r in _access.items()
+               if r.get("scope") != "llm" and r.get("expires", 0) > now}
         # Keep unexpired refresh tokens, but drop rotated ones older than the reuse-detection
         # window.
         ref = {h: r for h, r in _refresh.items()
@@ -311,3 +396,279 @@ def load(hub) -> None:
     # Corrupt/unreadable file: warn and continue.
     except Exception as exc:  # noqa: BLE001
         logger.warning("api-token load failed: %s", exc)
+
+
+async def start_durable(hub):
+    """Load encrypted token state before accepting any bearer authentication."""
+    global _durable_enabled, _durable_store, _normal_store, _durable_lock, _identity_lock
+    from api_token_store import DurableTokenStore
+
+    if not _durable_enabled or _durable_lock is None:
+        _durable_lock = asyncio.Lock()
+        _identity_lock = asyncio.Lock()
+    _durable_enabled = True
+    async with _identity_lock:
+        async with _durable_lock:
+            # Normal tokens remain independently available if the LLM vault fails.
+            _durable_store = None
+            _normal_store = None
+            normal = DurableTokenStore(hub, fixed_local=True)
+            _normal_store = normal
+            normal_state = await normal.start()
+            _access.clear()
+            _access.update(normal_state["access"])
+            _refresh.clear()
+            _refresh.update(normal_state["refresh"])
+            store = DurableTokenStore(hub, llm_only=True)
+            _durable_store = store
+            state = await store.start()
+            _access.update(state["access"])
+
+
+async def _durable_mutate(hub, mutate, *, require_store=True):
+    """Serialize a token mutation and commit all affected families before returning."""
+    if not _durable_enabled or _durable_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _durable_lock:
+        store = _durable_store
+        normal = _normal_store
+        if normal is None or normal.hub is not hub or not normal.ready:
+            raise RuntimeError("API token storage is unavailable")
+        if require_store and (store is None or store.hub is not hub or not store.ready):
+            raise RuntimeError("API token storage is unavailable")
+        before = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
+        generation = store.generation if store is not None else None
+        # Prepare a mutation without publishing a partially changed in-memory state.
+        try:
+            result = mutate()
+        except Exception:
+            _access.clear()
+            _access.update(before["access"])
+            _refresh.clear()
+            _refresh.update(before["refresh"])
+            raise
+        now = time.time()
+        for token_hash, record in list(_access.items()):
+            if record.get("expires", 0) is not None and record.get("expires", 0) <= now:
+                del _access[token_hash]
+        for token_hash, record in list(_refresh.items()):
+            if (record.get("expires", 0) <= now
+                    or (record.get("rotated") and now - record.get("rotated_at", 0) > _ROTATED_KEEP_S)):
+                del _refresh[token_hash]
+        state = {"access": copy.deepcopy(_access), "refresh": copy.deepcopy(_refresh)}
+        # Separate changed families so ordinary rotations never write to the vault.
+        llm_families = set()
+        normal_changed = False
+        for kind in ("access", "refresh"):
+            for token_hash in before[kind].keys() | state[kind].keys():
+                old, new = before[kind].get(token_hash), state[kind].get(token_hash)
+                if old != new:
+                    for record in (old, new):
+                        if record and record.get("family"):
+                            if record.get("scope") == "llm":
+                                llm_families.add(record["family"])
+                            else:
+                                normal_changed = True
+        if normal_changed:
+            # Commit normal revocations before attempting the independent LLM store.
+            normal_state = {"access": {h: r for h, r in state["access"].items()
+                                       if r.get("scope") != "llm"},
+                            "refresh": state["refresh"]}
+            try:
+                await normal.commit(normal_state, [
+                    record["family"] for kind in ("access", "refresh")
+                    for token_hash in before[kind].keys() | state[kind].keys()
+                    for record in (before[kind].get(token_hash), state[kind].get(token_hash))
+                    if record and record.get("scope") != "llm"
+                    and before[kind].get(token_hash) != state[kind].get(token_hash)
+                ], normal.generation)
+            except (Exception, asyncio.CancelledError):
+                for token_hash, record in list(_access.items()):
+                    if record.get("scope") == "llm" or normal.ready:
+                        del _access[token_hash]
+                _access.update({h: r for h, r in before["access"].items()
+                                if r.get("scope") == "llm" or normal.ready})
+                if normal.ready:
+                    _refresh.clear()
+                    _refresh.update(before["refresh"])
+                raise
+        if llm_families:
+            # Failure after journaling leaves the affected store closed for recovery.
+            if store is None or store.hub is not hub or not store.ready:
+                for token_hash, record in list(_access.items()):
+                    if record.get("scope") == "llm":
+                        del _access[token_hash]
+                _access.update({h: r for h, r in before["access"].items()
+                                if r.get("scope") == "llm"})
+                raise RuntimeError("LLM key storage is unavailable")
+            llm_state = {"access": {h: r for h, r in state["access"].items()
+                                    if r.get("scope") == "llm"}, "refresh": {}}
+            try:
+                await store.commit(llm_state, llm_families, generation)
+            except (Exception, asyncio.CancelledError):
+                if store.ready:
+                    for token_hash, record in list(_access.items()):
+                        if record.get("scope") == "llm":
+                            del _access[token_hash]
+                    _access.update({h: r for h, r in before["access"].items()
+                                    if r.get("scope") == "llm"})
+                raise
+        return result
+
+
+async def issue_pair_durable(hub, authorize, name=""):
+    """Reauthorize under the identity lock, then durably issue a token pair."""
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        user_id, user = authorize()
+        return await _durable_mutate(
+            hub, lambda: issue_pair(hub, user_id, user, name, _persist=False),
+            require_store=False)
+
+
+class InvalidLLMTenant(ValueError):
+    """The requested LLM tenant is missing or ambiguous."""
+
+
+async def issue_llm_key_durable(hub, authorize, tenant, name=""):
+    """Issue a non-expiring bearer restricted to one tenant's LLM gateway."""
+    if not isinstance(tenant, str) or not tenant.strip():
+        raise InvalidLLMTenant("a tenant is required for an LLM key")
+
+    def mint():
+        """Create the key and its hash-only, tenant-scoped record."""
+        _enforce_cap(user_id, llm=True)
+        token = secrets.token_urlsafe(32)
+        _access[_hash(token)] = {
+            "user_id": user_id, "user": _snapshot(user), "created": time.time(),
+            "expires": None, "family": secrets.token_hex(8), "name": name or "LLM key",
+            "scope": "llm", "llm_tenant": tenant,
+        }
+        return token
+
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        # Resolve and authorize under the lock so tenant changes cannot race issuance.
+        try:
+            tenant = hub.state.tenant_key(tenant)
+        except ValueError as exc:
+            raise InvalidLLMTenant("LLM key tenant is ambiguous") from exc
+        if tenant is None:
+            raise InvalidLLMTenant("LLM key tenant does not exist")
+        user_id, user = authorize(tenant)
+        return await _durable_mutate(hub, mint)
+
+
+async def refresh_durable(hub, refresh_token):
+    """Rotate a refresh family durably, including replay-triggered revocation."""
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        return await _durable_mutate(
+            hub, lambda: refresh(hub, refresh_token, _persist=False),
+            require_store=False)
+
+
+async def revoke_durable(hub, user_id, family_id, authorize=None):
+    """Durably revoke the caller's family before confirming success."""
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        if authorize:
+            authorize()
+
+        def revoke_family():
+            """Do not report a missing key while its store is unavailable."""
+            found = revoke(hub, user_id, family_id, _persist=False)
+            if not found:
+                from api_token_store import backend
+                if (_durable_store is None or _durable_store.hub is not hub or not _durable_store.ready
+                        or backend(hub) != _durable_store.binding):
+                    raise RuntimeError("LLM key storage is unavailable")
+            return found
+
+        return await _durable_mutate(hub, revoke_family, require_store=False)
+
+
+async def reset_llm_keys(hub, authorize):
+    """Revoke all LLM keys after explicit reauthorization, leaving other tokens alone."""
+    global _durable_store
+    from api_token_store import DurableTokenStore
+
+    if not _durable_enabled or _identity_lock is None or _durable_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        authorize()
+        async with _durable_lock:
+            store = DurableTokenStore(hub, llm_only=True)
+            if _durable_store is not None:
+                _durable_store.ready = False
+            _durable_store = store
+            for token_hash, record in list(_access.items()):
+                if record.get("scope") == "llm":
+                    del _access[token_hash]
+            await store.reset_llm()
+
+
+async def invalidate_user_durable(hub, user_id):
+    """Durably revoke every family owned by a changed user."""
+    return await _durable_mutate(
+        hub, lambda: invalidate_user(hub, user_id, _persist=False))
+
+
+async def invalidate_users_durable(hub, user_ids):
+    """Revoke multiple users together before a group or tenant change."""
+    ids = set(user_ids)
+
+    def invalidate():
+        """Gather all affected families from both token stores."""
+        families = {record.get("family") for records in (_access, _refresh)
+                    for record in records.values() if record.get("user_id") in ids}
+        families.discard(None)
+        _revoke_families(families)
+        return len(families)
+
+    return await _durable_mutate(hub, invalidate)
+
+
+async def invalidate_llm_tenant_durable(hub, tenant):
+    """Revoke keys bound to a deleted tenant before its identifier can be reused."""
+    def invalidate():
+        """Remove exact canonical tenant bindings, including keys owned by admins."""
+        families = {record.get("family") for record in _access.values()
+                    if record.get("scope") == "llm" and record.get("llm_tenant") == tenant}
+        _revoke_families(families)
+        return len(families)
+
+    return await _durable_mutate(hub, invalidate)
+
+
+@asynccontextmanager
+async def principal_change(hub, user_ids=(), tenant_ids=(), *, authorize=None, targets=None):
+    """Revoke affected families before an identity change, blocking new issuance."""
+    if not _durable_enabled:
+        yield
+        return
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock:
+        # Recheck the actor and affected identities after acquiring the lock.
+        if authorize:
+            authorize()
+        ids, tenants = targets() if targets else (user_ids, tenant_ids)
+        ids, tenants = set(ids), set(tenants)
+
+        def invalidate():
+            """Revoke affected users and tenant-bound keys in one durable mutation."""
+            families = {record.get("family") for records in (_access, _refresh)
+                        for record in records.values()
+                        if record.get("user_id") in ids
+                        or (record.get("scope") == "llm"
+                            and record.get("llm_tenant") in tenants)}
+            families.discard(None)
+            _revoke_families(families)
+
+        await _durable_mutate(hub, invalidate)
+        yield
