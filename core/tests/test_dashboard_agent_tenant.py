@@ -36,7 +36,7 @@ def dashboard_client(monkeypatch):
     )
     ctx = SimpleNamespace(
         _session_user=lambda request: {},
-        _is_admin=lambda session: False,
+        _is_admin=lambda session: getattr(hub, "_test_admin", False),
         _resolve_tenant=lambda request, tenant: request.headers.get("X-Test-Tenant"),
         _resolve_prefixes_for_tenant=lambda *args: [],
         _filter_enabled=lambda *args: False,
@@ -99,3 +99,40 @@ def test_agent_error_alert_uses_canonical_agent_identity(dashboard_client):
         {"spoke_id": "agent:guid-one", "tier": "error"}]
     row = _items(client, "group:tenant-one")["host-one"]
     assert (row["online"], row["status"], row["tier"]) == (True, "red", "error")
+
+
+@pytest.mark.parametrize(
+    "canonical,legacy,expected_tier,expected_status",
+    [
+        ("warning", "error", "warning", "yellow"),
+        ("none", "error", "none", "green"),
+        ("error", "warning", "error", "red"),
+    ],
+    ids=["canonical_warning_legacy_error",
+         "canonical_none_legacy_error", "canonical_error_legacy_warning"],
+)
+def test_issue2359_spoke_alert_tier_merging(
+        dashboard_client, canonical, legacy, expected_tier, expected_status):
+    """issue2359: hub.get_active_spoke_alerts returns both legacy and canonical IDs."""
+    client, hub = dashboard_client
+    alerts = []
+    if canonical is not None:
+        alerts.append({"spoke_id": "agent:guid-one", "tier": canonical})
+    if legacy is not None:
+        alerts.append({"spoke_id": "host-one", "tier": legacy})
+    hub.get_active_spoke_alerts = lambda: alerts
+    row = _items(client, "group:tenant-one")["host-one"]
+    assert row["online"] is True
+    assert row["tier"] == expected_tier
+    assert row["status"] == expected_status
+
+
+def test_issue2359_fallback_legacy_only_warning(dashboard_client):
+    """issue2359: a single legacy spoke warning still yields warning/yellow."""
+    client, hub = dashboard_client
+    hub.get_active_spoke_alerts = lambda: [
+        {"spoke_id": "host-one", "tier": "warning"}]
+    row = _items(client, "group:tenant-one")["host-one"]
+    assert row["online"] is True
+    assert row["tier"] == "warning"
+    assert row["status"] == "yellow"
