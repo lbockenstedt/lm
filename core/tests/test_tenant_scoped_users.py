@@ -152,6 +152,46 @@ def _seed_protected():
     }}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path,body,user_id", [
+    ("POST", "/api/tenant/acme/users", {"user_id": "new", "permissions": {}}, "new"),
+    ("POST", "/api/tenant/acme/users/op1", {"permissions": {}}, "op1"),
+    ("POST", "/api/tenant/acme/users/op1/set-password", {"password": "replacement"}, "op1"),
+    ("DELETE", "/api/tenant/acme/users/op1", None, "op1"),
+])
+async def test_tenant_user_change_requires_durable_token_revocation(
+        tmp_path, monkeypatch, method, path, body, user_id):
+    import copy
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub, holder = _build(_seed_regular())
+    holder.current = _tenant_admin()
+    hub.state.data_dir = str(tmp_path)
+    original = copy.deepcopy(hub.state.system_state["users"])
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: (user_id, {"user_id": user_id}))
+
+        def fail_write(_path, _data):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(api_token_store, "write_local", fail_write)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.request(method, path, json=body)
+        assert response.status_code == 500
+        assert hub.state.system_state["users"] == original
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
 # ── list ─────────────────────────────────────────────────────────────────────
 def test_list_own_tenant_users_as_tenant_admin():
     seed = {**_seed_regular(), **{"op2": {

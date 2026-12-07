@@ -108,6 +108,7 @@ logger = logging.getLogger("BaseControlPlane")
 # instead of killing a genuinely-working request. Fast commands finish before
 # the first keepalive interval, so they never emit a frame.
 _KEEPALIVE_CMDS = {
+    "LLM_CHAT",
     "LLM_PREPARE",
     "LLM_ACTIVATE",
     "LLM_QUALIFY",
