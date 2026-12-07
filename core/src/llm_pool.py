@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import time
 from time import time as _wall_clock  # epoch seconds for job expiry
@@ -238,6 +239,7 @@ class LlmPool:
         self.metric_rows = {}
         self.qualification_jobs = {}
         self.active_jobs = {}
+        self.ab_requests = None
         self.runtime_versions = {}
         self.hardware = {}
         self.worker_options = {}
@@ -1055,10 +1057,29 @@ class LlmPool:
         if (not isinstance(tenant, str) or not tenant
                 or not (tenant_is_shared(tenant) or self.hub.state.get_tenant(tenant))):
             return {"status": "ERROR", "code": "not_configured"}
-        result = await self.complete(tenant, {
-            "task": task, "prompt": request.get("prompt"),
-            "format": request.get("format", "text"),
-        })
+        async def run():
+            """Use the unchanged local-only scheduler for a new authorized request."""
+            return await self.complete(tenant, {
+                "task": task, "prompt": request.get("prompt"),
+                "format": request.get("format", "text"),
+            })
+
+        if request.get("operation") not in (None, "status"):
+            return {"status": "ERROR", "code": "invalid_request"}
+        if "request_id" in request:
+            from llm_requests import RequestJournal
+            if self.ab_requests is None:
+                self.ab_requests = RequestJournal(
+                    lambda: os.path.join(self.hub.state.data_dir, "llm_requests"))
+            try:
+                result = await self.ab_requests.request(request, tenant, certificate_names, run)
+            except (OSError, ValueError):
+                logger.exception("AppBuilder inference receipt unavailable; dispatch is not replayed")
+                return {"status": "ERROR", "code": "request_journal_unavailable", "request_state": "unknown"}
+        elif request.get("operation") == "status":
+            return {"status": "ERROR", "code": "invalid_request"}
+        else:
+            result = await run()
         # A reasoning model (deepseek-r1) puts its chain of thought in a leading <think> block even with
         # thinking disabled; AB parses the verdict that follows, so hand it only the answer.
         if isinstance(result, dict) and isinstance(result.get("text"), str):
