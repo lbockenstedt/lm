@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 # List of every tenant id, used when warming per-tenant caches.
 from access import all_tenant_ids, raw_tenant_id, same_tenant, tenant_among
+from display_names import node_name
 # Request/exception types and shared helpers re-exported by the main API module (access checks,
 # tenant scoping, logger, spoke lookup, and the secrets/time/uuid modules).
 from api import (
@@ -807,6 +808,7 @@ async def _aggregate_agents(hub, agent_spokes):
         for a in data.get("agents", []) or []:
             aid = a["agent_id"]
             a["spoke_id"] = parent_spoke
+            a["spoke_name"] = node_name(hub.state.system_state, hub._primary_key(parent_spoke))
             # B2: agent_config / agent_display_names / the {spoke}:{agent}
             # composite heartbeat are guid-keyed post-arm; resolve the agent +
             # spoke primary keys so reads land on the guid-keyed state. Pre-arm
@@ -857,6 +859,7 @@ async def _aggregate_agents(hub, agent_spokes):
         # Pending (unapproved) agents just get tagged with their parent spoke.
         for p in data.get("pending_agents", []) or []:
             p["spoke_id"] = parent_spoke
+            p["spoke_name"] = node_name(hub.state.system_state, hub._primary_key(parent_spoke))
             all_pending.append(p)
     # Return the merged lists; spoke_connected tells the UI at least one spoke answered.
     return {"agents": all_agents, "pending_agents": all_pending, "spoke_connected": True}
@@ -941,6 +944,7 @@ def _offline_relay_agents(hub, live_ids):
             out.append({
                 "agent_id": raw,
                 "spoke_id": spoke_pk,
+                "spoke_name": node_name(ss, spoke_pk),
                 "spoke_guid": spoke_pk,
                 "spoke_hostname": spoke_meta.get("hostname", ""),
                 "display_name": (cfg.get("display_name") or names.get(apk)

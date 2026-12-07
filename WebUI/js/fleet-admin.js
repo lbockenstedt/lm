@@ -524,7 +524,7 @@ async function _renderUnifiedSpokesAndAgentsTable(container, trueSpokes, generic
             return [s.spoke_id, safe];
         }));
         const rawParent = a.spoke_name || spokeNameById.get(a.spoke_id) || '';
-        const parentSpokeLabel = rawParent && !_isUuid(rawParent) ? rawParent : 'pxmx';
+        const parentSpokeLabel = rawParent && !_isUuid(rawParent) ? rawParent : 'Unknown spoke';
 
         return {
             kind: 'pxmx-agent',

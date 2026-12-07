@@ -22,6 +22,8 @@ These lock in:
 * alert tiers still win: an error-tier alert is red even on a fresh agent.
 """
 
+from types import SimpleNamespace
+
 from routes.dashboard import (
     _AGENT_GREEN_S, _AGENT_RED_S, infra_item_status, relayed_agent_last_seen,
 )
@@ -39,10 +41,12 @@ class _FakeHub:
     """Minimal hub: identity is a no-op (pre-arm aliases are empty → identity),
     which is exactly how a lab hub behaves before the guid migration."""
 
-    def __init__(self, connected=(), agent_info=None, heartbeat_last=None):
+    def __init__(self, connected=(), agent_info=None, heartbeat_last=None,
+                 agent_config=None):
         self.active_connections = {c: object() for c in connected}
         self.agent_info = agent_info or {}
         self.heartbeat = _FakeHeartbeat(heartbeat_last)
+        self.state = SimpleNamespace(system_state={"agent_config": agent_config or {}})
 
     def _primary_key(self, spoke_id):
         return spoke_id
@@ -140,3 +144,61 @@ def test_index_degrades_to_empty_on_a_malformed_hub():
     class _Bare:
         pass
     assert relayed_agent_last_seen(_Bare()) == {}
+
+
+# ── alias enrichment (agent_config → hostname bridge) ──────────────────────
+
+def test_alias_resolves_legacy_hostname_from_agent_config():
+    """A restarted hub resolves the legacy hostname from persisted state alone."""
+    hub = _FakeHub(
+        heartbeat_last={"bridge:guid-one": NOW - 10},
+        agent_config={"guid-one": {"hostname": "host-one"}},
+    )
+    assert _status(hub, "host-one") == (True, "green")
+
+
+def test_stale_guid_alias_does_not_borrow():
+    """A stale GUID >=300s remains red; the alias copies the stale age."""
+    hub = _FakeHub(
+        agent_info={"guid-one": {"last_seen": NOW - 350}},
+        agent_config={"guid-one": {"hostname": "host-one"}},
+    )
+    assert _status(hub, "host-one") == (False, "red")
+
+
+def test_ambiguous_hostname_stays_unresolved():
+    """Two GUIDs claiming 'host-one': alias is dropped as ambiguous."""
+    hub = _FakeHub(
+        agent_info={
+            "guid-one": {"last_seen": NOW - 10},
+            "guid-two": {"last_seen": NOW - 20},
+        },
+        agent_config={
+            "guid-one": {"hostname": "host-one"},
+            "guid-two": {"hostname": "host-one"},
+        },
+    )
+    assert _status(hub, "host-one") == (False, "red")
+
+
+def test_alias_does_not_borrow_another_agent_heartbeat():
+    """A real direct spoke with module_metadata install_uuid must NOT
+    borrow the heartbeat of another agent via a stale alias."""
+    hub = _FakeHub(
+        agent_info={"guid-other": {"last_seen": NOW - 10}},
+        agent_config={"guid-other": {"hostname": "host-one"}},
+    )
+    hub.state.system_state["module_metadata"] = {
+        "host-one": {"install_uuid": "install-one"}}
+    assert _status(hub, "host-one") == (False, "red")
+
+
+def test_connected_spoke_not_downgraded_by_stale_guid_alias():
+    """A connected spoke cannot be downgraded by a stale GUID alias that
+    happens to map to its name."""
+    hub = _FakeHub(
+        connected=["host-one"],
+        agent_info={"guid-stale": {"last_seen": 0.0}},
+        agent_config={"guid-stale": {"hostname": "host-one"}},
+    )
+    assert _status(hub, "host-one") == (True, "green")
