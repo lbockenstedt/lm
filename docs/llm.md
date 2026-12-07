@@ -110,11 +110,12 @@ when the access token changes.
 Set the CLI's OpenAI provider base URL to
 `https://<hub>/api/llm/openai/<tenant>/v1`, its bearer token to the LM access
 token, and its model to `task:pr_summary` (or another task listed by the models
-route). For example, with `COPILOT_PROVIDER_BASE_URL` and
-`COPILOT_PROVIDER_BEARER_TOKEN` already set securely:
+route). For example, with `COPILOT_PROVIDER_BASE_URL` and `LM_API_KEY` already
+exported securely, have the CLI read the key from `LM_API_KEY` for each request:
 
 ```sh
-COPILOT_PROVIDER_TYPE=openai COPILOT_MODEL=task:pr_summary \
+env -u COPILOT_PROVIDER_BEARER_TOKEN -u COPILOT_PROVIDER_API_KEY \
+  COPILOT_PROVIDER_TYPE=openai COPILOT_PROVIDER_API_KEY_COMMAND='printenv LM_API_KEY' COPILOT_MODEL=task:pr_summary \
   copilot --available-tools view
 ```
 

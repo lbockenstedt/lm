@@ -847,7 +847,8 @@ def test_real_cli_round_trip_through_pool(monkeypatch, tmp_path, stream):
         env = {k: v for k, v in os.environ.items() if not k.startswith("COPILOT_")}
         env.update(HOME=str(tmp_path), COPILOT_OFFLINE="true", COPILOT_PROVIDER_TYPE="openai",
                    COPILOT_PROVIDER_BASE_URL=f"http://127.0.0.1:{port}/api/llm/openai/tenant-a/v1",
-                   COPILOT_PROVIDER_API_KEY="synthetic-token", COPILOT_MODEL="task:coding")
+                   LM_API_KEY="synthetic-token", COPILOT_PROVIDER_API_KEY_COMMAND="printenv LM_API_KEY",
+                   COPILOT_MODEL="task:coding")
         proc = subprocess.run(
             ["copilot", "-p", "Read fixture.txt and reply SYNTHETIC_DONE.", "--no-custom-instructions",
              "--model", "task:coding", "--stream", stream, "--allow-tool", "view",
