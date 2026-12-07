@@ -369,9 +369,9 @@ def register(app, hub, ctx):
         sess = _require_admin(request)
         if _running():
             raise HTTPException(status_code=409, detail="Feed is already running")
-        return await _do_start_feed(_cfg(), _who(sess))
+        return await _do_start_feed(_cfg(), _who(sess), authorize=lambda: _require_admin(request))
 
-    async def _do_start_feed(c, actor):
+    async def _do_start_feed(c, actor, authorize=None):
         """Spawn the feeder from an already-validated-by-caller config.
 
         Shared by the operator-driven /start route and _resume_feed_on_startup,
@@ -440,21 +440,22 @@ def register(app, hub, ctx):
                 raise HTTPException(
                     status_code=502,
                     detail=f"could not read the source snapshot to map tenants: {e}")
-            # Refuse before anything is written: guessing which tenant an
-            # ambiguous id means could replay one tenant's spokes into another.
-            ambiguous = _ambiguous_source_tenants(hub, src_registry, src_tenants)
-            if ambiguous:
-                raise HTTPException(
-                    status_code=409,
-                    detail="These source tenants differ only by case or surrounding "
-                           "spaces from another tenant, so they cannot be matched "
-                           "to one tenant here: "
-                           + ", ".join(ambiguous) + ". Rename all but one of each "
-                           "(on the source, or in Setup → Tenants here), then start "
-                           "the feed again.")
-            await _ensure_local_tenants(
-                hub, src_registry or {t: {} for t in src_tenants},
-                _local_tenant_ids())
+            import api_tokens
+            async with api_tokens.principal_change(hub, authorize=authorize):
+                # Check ambiguity under the same lock as tenant creation/deletion.
+                ambiguous = _ambiguous_source_tenants(hub, src_registry, src_tenants)
+                if ambiguous:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="These source tenants differ only by case or surrounding "
+                               "spaces from another tenant, so they cannot be matched "
+                               "to one tenant here: "
+                               + ", ".join(ambiguous) + ". Rename all but one of each "
+                               "(on the source, or in Setup → Tenants here), then start "
+                               "the feed again.")
+                await _ensure_local_tenants(
+                    hub, src_registry or {t: {} for t in src_tenants},
+                    _local_tenant_ids())
 
         fallback = raw_tenant_id(c.get("receiver_tenant")) or _shared_tenant()
         if not fallback:

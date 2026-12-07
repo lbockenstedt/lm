@@ -145,6 +145,572 @@ def _admin_user(uid="admin", password="pass1234"):
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_llm_commit", [False, True])
+async def test_admin_normalization_revokes_before_identity_change(tmp_path, monkeypatch, fail_llm_commit):
+    """Normalization cannot persist while an affected LLM revocation fails."""
+    import api_tokens
+    from types import SimpleNamespace
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {
+        "first": {"permissions": {}, "tenants": ["lab-a"]},
+        "other": {"permissions": {"role": "admin", "admin": True}, "protected": True, "tenants": []},
+    }
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        normal, refresh, _ = await api_tokens.issue_pair_durable(hub, lambda: ("first", {"user_id": "first"}))
+        llm = await api_tokens.issue_llm_key_durable(hub, lambda _: ("first", {"user_id": "first"}), "lab-a")
+        other, _, _ = await api_tokens.issue_pair_durable(hub, lambda: ("other", {"user_id": "other"}))
+        def request(token):
+            return SimpleNamespace(headers={"Authorization": f"Bearer {token}"})
+        llm_request = SimpleNamespace(headers={"Authorization": f"Bearer {llm}"},
+                                      url=SimpleNamespace(path="/api/llm/openai/lab-a/v1/models"))
+        if fail_llm_commit:
+            async def fail(*_args):
+                raise OSError("simulated vault failure")
+
+            monkeypatch.setattr(api_tokens._durable_store, "commit", fail)
+            with pytest.raises(OSError):
+                await api_mod._ensure_admin_lockout(hub)
+            assert users["first"]["tenants"] == ["lab-a"]
+            assert api_tokens.bearer_session(llm_request)
+            await api_tokens.start_durable(hub)
+            assert api_tokens.bearer_session(request(normal)) is None
+            assert api_tokens.bearer_session(llm_request)
+            await api_mod._ensure_admin_lockout(hub)
+            assert api_tokens.bearer_session(llm_request) is None
+        else:
+            await api_mod._ensure_admin_lockout(hub)
+            assert users["first"]["protected"] is True
+            assert users["first"]["tenants"] == []
+            await api_tokens.start_durable(hub)
+            assert api_tokens.bearer_session(llm_request) is None
+        assert api_tokens.bearer_session(request(normal)) is None
+        assert await api_tokens.refresh_durable(hub, refresh) is None
+        assert api_tokens.bearer_session(request(other))
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_startup_normalizes_after_legacy_token_migration(tmp_path, monkeypatch):
+    """Legacy families are revoked before the initial admin record is repaired."""
+    import api_tokens
+    from types import SimpleNamespace
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {"first": {"permissions": {}, "tenants": ["lab-a"]}}
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    hub.state.tenant_state = {"tenants": {}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    api_tokens._durable_enabled = False
+    try:
+        token, _, _ = api_tokens.issue_pair(hub, "first", {"user_id": "first"})
+        app = api_mod.create_app(hub)
+        assert users["first"]["tenants"] == ["lab-a"]
+        startup = next(fn for fn in app.router.on_startup if fn.__name__ == "_start_token_storage")
+        await startup()
+        assert users["first"]["protected"] is True
+        await api_tokens.start_durable(hub)
+        assert api_tokens.bearer_session(SimpleNamespace(headers={"Authorization": f"Bearer {token}"})) is None
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_admin_normalization_serializes_token_issuance(tmp_path, monkeypatch):
+    """A token issued during normalization uses the repaired identity."""
+    import api_tokens
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {"first": {"permissions": {}, "tenants": ["lab-a"]}}
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: ("first", {"user_id": "first"}))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_commit = api_tokens._normal_store.commit
+
+        async def hold_commit(*args):
+            entered.set()
+            await release.wait()
+            return await original_commit(*args)
+
+        monkeypatch.setattr(api_tokens._normal_store, "commit", hold_commit)
+        normalize = asyncio.create_task(api_mod._ensure_admin_lockout(hub))
+        await asyncio.wait_for(entered.wait(), 5)
+        authorized = []
+
+        def authorize():
+            authorized.append(True)
+            return "first", {"user_id": "first", "permissions": dict(users["first"]["permissions"])}
+
+        issue = asyncio.create_task(api_tokens.issue_pair_durable(hub, authorize))
+        await asyncio.sleep(0)
+        assert not authorized
+        release.set()
+        await normalize
+        token, _, _ = await issue
+        assert api_tokens._access[api_tokens._hash(token)]["user"]["permissions"]["admin"] is True
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_vault_admin_rotation_requires_durable_token_revocation(
+        tmp_path, monkeypatch, fail_write):
+    """Do not rotate the password in the vault if revocation cannot be committed."""
+    import api_token_store
+    import api_tokens
+    import key_vault
+    import security.oidc
+
+    hub = _FakeHub(str(tmp_path), {
+        "users": {"admin": {**_admin_user(), "protected": True}},
+        "global_config": {"key_vault": {"vault_url": "https://vault.example"}},
+    })
+    old_hash = hub.state.system_state["users"]["admin"]["password_hash"]
+    sent = []
+
+    async def set_secret(*args):
+        sent.append(True)
+
+    monkeypatch.setattr(key_vault, "set_secret", set_secret)
+    monkeypatch.setattr(security.oidc, "get_oidc_config", lambda _hub: None)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        token, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("admin", {"user_id": "admin"}))
+        if fail_write:
+            def reject_write(_path, _data):
+                raise OSError("simulated disk failure")
+
+            monkeypatch.setattr(api_token_store, "write_local", reject_write)
+            with pytest.raises(OSError):
+                await key_vault.do_rotate_admin(hub)
+            assert not sent
+            assert hub.state.system_state["users"]["admin"]["password_hash"] == old_hash
+        else:
+            await key_vault.do_rotate_admin(hub)
+            assert sent == [True]
+            assert hub.state.system_state["users"]["admin"]["password_hash"] != old_hash
+            await api_tokens.start_durable(hub)
+            assert api_tokens._hash(token) not in api_tokens._access
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_durable_token_routes_issue_refresh_and_revoke(tmp_path, monkeypatch):
+    """Route replies reflect token state that survives a restart."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            issued = await http.post("/auth/token", json={"username": "alice", "password": "pass1234"})
+            assert issued.status_code == 200
+            pair = issued.json()
+            await api_tokens.start_durable(hub)
+            rotated = await http.post("/auth/token/refresh", json={"refresh_token": pair["refresh_token"]})
+            assert rotated.status_code == 200
+            new_access = rotated.json()["access_token"]
+            token_id = api_tokens.list_tokens("alice")[0]["id"]
+            revoked = await http.post("/auth/token/revoke", json={"id": token_id},
+                                      headers={"Authorization": f"Bearer {new_access}"})
+            assert revoked.status_code == 200
+            assert revoked.json()["status"] == "ok"
+            await api_tokens.start_durable(hub)
+            assert api_tokens._hash(new_access) not in api_tokens._access
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_token_revoke_route_during_llm_vault_outage(tmp_path, monkeypatch):
+    """Regular token revocation works; an unavailable LLM key is not reported missing."""
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        access, _, _ = await api_tokens.issue_pair_durable(hub, lambda: ("alice", {"user_id": "alice"}))
+        await api_tokens.issue_llm_key_durable(hub, lambda _: ("alice", {"user_id": "alice"}), "lab-a")
+        tokens = api_tokens.list_tokens("alice")
+        normal_id = next(item["id"] for item in tokens if item.get("scope") != "llm")
+        llm_id = next(item["id"] for item in tokens if item.get("scope") == "llm")
+
+        def unavailable(_hub):
+            raise RuntimeError("vault unavailable")
+
+        monkeypatch.setattr(api_token_store, "backend", unavailable)
+        with pytest.raises(RuntimeError):
+            await api_tokens.start_durable(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            headers = {"Authorization": f"Bearer {access}"}
+            response = await http.post("/auth/token/revoke", json={"id": llm_id}, headers=headers)
+            assert response.status_code == 503
+            response = await http.post("/auth/token/revoke", json={"id": normal_id}, headers=headers)
+            assert response.status_code == 200 and response.json()["status"] == "ok"
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_key_route_binds_tenant_and_requires_edit_access(tmp_path, monkeypatch):
+    """Only an interactive authorized user can mint a tenant-bound key."""
+    import httpx
+    import api_tokens
+    from types import SimpleNamespace
+
+    users = {
+        "admin": _admin_user(),
+        "editor": {"auth_type": "local", "permissions": {"edit": True}, "tenants": ["lab-a"]},
+        "viewer": {"auth_type": "local", "permissions": {}, "tenants": ["lab-a"]},
+    }
+    client, hub = _build(users, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}, "lab-b": {"name": "B"}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        admin = _mint_session(hub)
+        editor = _mint_tenant_session(hub, "editor", "lab-a", rights=("edit",))
+        viewer = _mint_tenant_session(hub, "viewer", "lab-a", rights=())
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            denied = await http.post("/auth/token/llm", json={"tenant": "lab-b"},
+                                     cookies={"lm_session": editor})
+            assert denied.status_code == 403
+            denied = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                     cookies={"lm_session": viewer})
+            assert denied.status_code == 403
+            editor_key = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                         cookies={"lm_session": editor})
+            assert editor_key.status_code == 200
+            response = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                       cookies={"lm_session": admin})
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            body = response.json()
+            assert body["tenant"] == "lab-a" and body["expires_in"] is None
+            token = body["access_token"]
+            await api_tokens.start_durable(hub)
+            def request(path):
+                return SimpleNamespace(headers={"Authorization": f"Bearer {token}"},
+                                       url=SimpleNamespace(path=path))
+
+            assert api_tokens.bearer_session(request("/api/llm/openai/lab-a/v1/models"))
+            assert not api_tokens.bearer_session(request("/api/llm/openai/lab-b/v1/models"))
+            assert not api_tokens.bearer_session(request("/auth/token/llm"))
+            token_id = api_tokens.list_tokens("admin")[0]["id"]
+            revoked = await http.post("/auth/token/revoke", json={"id": token_id},
+                                      cookies={"lm_session": admin})
+            assert revoked.status_code == 200 and revoked.json()["status"] == "ok"
+            await api_tokens.start_durable(hub)
+            assert not api_tokens.bearer_session(request("/api/llm/openai/lab-a/v1/models"))
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_key_route_rechecks_live_permissions_after_waiting(tmp_path, monkeypatch):
+    """A user demoted during issuance cannot receive a non-expiring key."""
+    import httpx
+    import api_tokens
+
+    users = {"editor": {"auth_type": "local", "permissions": {"edit": True}, "tenants": ["lab-a"]}}
+    client, hub = _build(users, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    entered = asyncio.Event()
+    original_issue = api_tokens.issue_llm_key_durable
+
+    async def observed_issue(*args, **kwargs):
+        entered.set()
+        return await original_issue(*args, **kwargs)
+
+    monkeypatch.setattr(api_tokens, "issue_llm_key_durable", observed_issue)
+    try:
+        await api_tokens.start_durable(hub)
+        cookie = _mint_tenant_session(hub, "editor", "lab-a", rights=("edit",))
+        await api_tokens._identity_lock.acquire()
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            request = asyncio.create_task(http.post(
+                "/auth/token/llm", json={"tenant": "lab-a"}, cookies={"lm_session": cookie}))
+            await asyncio.wait_for(entered.wait(), 2)
+            hub.state.system_state["users"]["editor"]["permissions"] = {}
+            api_tokens._identity_lock.release()
+            response = await request
+        assert response.status_code == 403
+        assert not api_tokens._access
+    finally:
+        if api_tokens._identity_lock.locked():
+            api_tokens._identity_lock.release()
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_key_route_does_not_return_key_when_persistence_fails(tmp_path, monkeypatch):
+    """A failed token-store write must never return a usable key."""
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        cookie = _mint_session(hub)
+
+        def reject_write(_path, _data):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(api_token_store, "write_local", reject_write)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                       cookies={"lm_session": cookie})
+        assert response.status_code == 503
+        assert "access_token" not in response.text
+        assert not api_tokens._durable_store.ready
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_app_startup_enables_llm_keys(tmp_path, monkeypatch):
+    """The registered startup hook makes key creation available to a real session."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        start = next(callback for callback in client.app.router.on_startup
+                     if callback.__name__ == "_start_token_storage")
+        await start()
+        cookie = _mint_session(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.post("/auth/token/llm", json={"tenant": "lab-a"},
+                                       cookies={"lm_session": cookie})
+        assert response.status_code == 200
+        assert response.json().get("access_token")
+        assert response.headers["cache-control"] == "no-store"
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_reset_requires_confirmed_interactive_admin(tmp_path, monkeypatch):
+    """Only a confirmed admin reset may revoke all LLM keys."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"admin": _admin_user()}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        key = await api_tokens.issue_llm_key_durable(
+            hub, lambda _tenant: ("admin", {"user_id": "admin"}), "lab-a")
+        admin_token, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("admin", {"user_id": "admin", "permissions": {"admin": True}}))
+        request = type("Request", (), {"headers": {"Authorization": f"Bearer {key}"},
+                                       "url": type("URL", (), {
+                                           "path": "/api/llm/openai/lab-a/v1/models"})()})()
+        cookie = _mint_session(hub)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            missing = await http.post("/auth/token/llm/reset", json={},
+                                      cookies={"lm_session": cookie})
+            assert missing.status_code == 400
+            assert api_tokens.bearer_session(request)
+            bearer = await http.post("/auth/token/llm/reset",
+                                     json={"revoke_all_llm_keys": True},
+                                     headers={"Authorization": f"Bearer {admin_token}"})
+            assert bearer.status_code in (401, 403)
+            response = await http.post("/auth/token/llm/reset",
+                                       json={"revoke_all_llm_keys": True},
+                                       cookies={"lm_session": cookie})
+        assert response.status_code == 200
+        assert api_tokens.bearer_session(request) is None
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_llm_key_tenant_list_excludes_other_and_shared_tenants(tmp_path):
+    """A tenant editor sees only issuable tenants and no shared tenant names."""
+    import httpx
+
+    users = {"editor": {"auth_type": "local", "permissions": {"edit": True}, "tenants": ["lab-a"]}}
+    client, hub = _build(users, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {
+        "lab-a": {"name": "Allowed"}, "lab-b": {"name": "Private"},
+        "shared-x": {"name": "Shared infrastructure", "shared": True}}}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    cookie = _mint_tenant_session(hub, "editor", "lab-a", rights=("edit",))
+    transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        response = await http.get("/auth/token/llm/tenants", cookies={"lm_session": cookie})
+    assert response.status_code == 200
+    assert response.json() == {"tenants": [{"id": "lab-a", "name": "Allowed"}]}
+
+
+@pytest.mark.asyncio
+async def test_durable_token_issue_rechecks_password_after_waiting(tmp_path, monkeypatch):
+    """An old password cannot mint a token after its account changes."""
+    import httpx
+    import api_tokens
+
+    client, hub = _build({"alice": _admin_user()}, tmp_path=tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    entered = asyncio.Event()
+    original_issue = api_tokens.issue_pair_durable
+
+    async def observed_issue(*args, **kwargs):
+        entered.set()
+        return await original_issue(*args, **kwargs)
+
+    monkeypatch.setattr(api_tokens, "issue_pair_durable", observed_issue)
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens._identity_lock.acquire()
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            request = asyncio.create_task(http.post(
+                "/auth/token", json={"username": "alice", "password": "pass1234"}))
+            await asyncio.wait_for(entered.wait(), 2)
+            hub.state.system_state["users"]["alice"]["password_hash"] = api_mod._hash_password("newpassword")
+            api_tokens._identity_lock.release()
+            response = await request
+        assert response.status_code == 401
+        assert not api_tokens._access
+    finally:
+        if api_tokens._identity_lock.locked():
+            api_tokens._identity_lock.release()
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_first_run_revokes_old_families_before_reusing_username(
+        tmp_path, monkeypatch, fail_write):
+    """A newly created admin cannot inherit an old identity's API token."""
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    client, hub = _build(tmp_path=tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        old, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("admin", {"user_id": "admin"}))
+        if fail_write:
+            def reject_write(_path, _data):
+                raise OSError("simulated disk failure")
+
+            monkeypatch.setattr(api_token_store, "write_local", reject_write)
+        transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            response = await http.post("/auth/setup", json={"username": "admin", "password": "password123"})
+        if fail_write:
+            assert response.status_code == 500
+            assert not hub.state.system_state["users"]
+        else:
+            assert response.status_code == 200
+            await api_tokens.start_durable(hub)
+            assert api_tokens._hash(old) not in api_tokens._access
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
 def _mint_session(hub, uid="admin", perms=None, last_seen=None):
     """Drop a live admin session straight into the store (bypass login)."""
     user_data = {"user_id": uid, "auth_type": "local",
@@ -526,6 +1092,147 @@ def test_delete_user_invalidates_sessions(tmp_path):
     r = c.delete("/setup/users/alice", cookies={"lm_session": admin_token})
     assert r.status_code == 200
     assert token not in api_mod._sessions
+
+
+@pytest.mark.asyncio
+async def test_delete_user_durably_revokes_api_tokens(tmp_path, monkeypatch):
+    import httpx
+    import api_tokens
+
+    users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
+    c, hub = _build(users, tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        access, _, _ = await api_tokens.issue_pair_durable(
+            hub, lambda: ("alice", {"user_id": "alice"}))
+        admin_token = _mint_session(hub, "admin")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=c.app),
+                                     base_url="http://testserver") as client:
+            response = await client.delete("/setup/users/alice", cookies={"lm_session": admin_token})
+        assert response.status_code == 200
+        await api_tokens.start_durable(hub)
+        request = type("Request", (), {"headers": {"Authorization": f"Bearer {access}"}})()
+        assert api_tokens.bearer_session(request) is None
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_delete_user_does_not_change_identity_when_token_store_fails(tmp_path, monkeypatch):
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
+    c, hub = _build(users, tmp_path)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: ("alice", {"user_id": "alice"}))
+        admin_token = _mint_session(hub, "admin")
+
+        def fail_write(_path, _data):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(api_token_store, "write_local", fail_write)
+        transport = httpx.ASGITransport(app=c.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.delete("/setup/users/alice", cookies={"lm_session": admin_token})
+        assert response.status_code == 500
+        assert "alice" in hub.state.system_state["users"]
+        assert not api_tokens._normal_store.ready
+        assert api_tokens._durable_store.ready
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,body", [
+    ("/setup/users", {"user_id": "alice", "permissions": {"admin": True}}),
+    ("/setup/users/alice/set-password", {"password": "replacement"}),
+    ("/setup/users/assign-tenant", {"user_id": "alice", "tenant_id": "lab"}),
+    ("/setup/users/remove-tenant", {"user_id": "alice", "tenant_id": "lab"}),
+    ("/setup/users/set-tenants", {"user_id": "alice", "add": ["lab"]}),
+])
+async def test_user_change_waits_for_durable_revocation(tmp_path, monkeypatch, path, body):
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    users = {"alice": {"auth_type": "local", "permissions": {}, "tenants": []}}
+    c, hub = _build(users, tmp_path)
+    monkeypatch.setattr(hub.state, "get_tenant", lambda _tenant: {"name": "lab"})
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    original = dict(hub.state.system_state["users"]["alice"])
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: ("alice", {"user_id": "alice"}))
+        admin_token = _mint_session(hub, "admin")
+
+        def fail_write(_path, _data):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(api_token_store, "write_local", fail_write)
+        transport = httpx.ASGITransport(app=c.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post(path, json=body, cookies={"lm_session": admin_token})
+        assert response.status_code == 500
+        assert hub.state.system_state["users"]["alice"] == original
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path,body", [
+    ("POST", "/setup/groups", {"group_id": "operators", "name": "operators", "permissions": {}}),
+    ("DELETE", "/setup/groups/operators", None),
+])
+async def test_group_change_waits_for_member_token_revocation(
+        tmp_path, monkeypatch, method, path, body):
+    import copy
+    import httpx
+    import api_token_store
+    import api_tokens
+
+    users = {"alice": {"permissions": {}, "tenants": [], "groups": ["operators"]}}
+    groups = {"operators": {"name": "operators", "permissions": {"admin": True}}}
+    c, hub = _build(users, tmp_path, {"permission_groups": groups})
+    before = copy.deepcopy(hub.state.system_state)
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: ("alice", {"user_id": "alice"}))
+        admin_token = _mint_session(hub, "admin")
+
+        def fail_write(_path, _data):
+            raise OSError("simulated disk failure")
+
+        monkeypatch.setattr(api_token_store, "write_local", fail_write)
+        transport = httpx.ASGITransport(app=c.app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.request(method, path, json=body, cookies={"lm_session": admin_token})
+        assert response.status_code == 500
+        assert hub.state.system_state["users"] == before["users"]
+        assert hub.state.system_state["permission_groups"] == before["permission_groups"]
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
 
 
 # ── 6. Idle timeout + per-user session cap ───────────────────────────────────

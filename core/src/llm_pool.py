@@ -14,6 +14,7 @@ from access import same_tenant, tenant_is_shared
 import instance_vault
 import llm_cloud
 from llm_candidates import CANDIDATES, default_task_models
+from llm_chat import SchemaValidatorUnavailable, native_request, valid_reply
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,10 @@ REMEDIATION = {
     "inference_failed": "Check Ollama service health and VM memory pressure.",
     "no_matching_models": "Verify the approved model name and digest match the local inventory.",
     "no_capacity": "Retry locally when an eligible worker frees up; do not silently use cloud.",
+    "unsupported_chat": "Update the worker to a release that supports local chat and tool calls.",
+    "schema_validator_unavailable": "Install the declared JSON Schema dependency on the hub or worker.",
+    "context_too_large": "Shorten the conversation or select a task profile with a larger context.",
+    "tools_unsupported": "Select an approved local model that supports function tools.",
     "cloud_invalid_endpoint": "Check the configured cloud HTTPS endpoint.",
     "cloud_rate_limit": "Retry later or check the provider's rate limit.",
     "cloud_provider_failed": "Check the provider status and the configured Vault credential.",
@@ -243,6 +248,7 @@ class LlmPool:
         self.runtime_versions = {}
         self.hardware = {}
         self.worker_options = {}
+        self.worker_chat = set()
         self.bootstrap_done = {}
         self.bootstrap_retry_at = {}
         # Auto-provisioning state (volatile; the live inventory is re-checked each pass).
@@ -884,6 +890,7 @@ class LlmPool:
         if (data.get("status") != "SUCCESS" or not isinstance(models, dict)
                 or len(models) > 64):
             self.inventory.pop(key, None)
+            self.worker_chat.discard(key)
             self.runtime_versions.pop(key, None)
             code = worker_issue_code(data.get("code")) or "runtime_unavailable"
             detail_code = worker_issue_code(data.get("detail_code"))
@@ -906,6 +913,10 @@ class LlmPool:
         self.start_attempts.pop(key, None)
         approved = {name: digest for name, digest in models.items() if valid_model(name, digest)}
         self.inventory[key] = (time.monotonic(), websocket, approved, data.get("available") is True)
+        if data.get("supports_chat_v1") is True:
+            self.worker_chat.add(key)
+        else:
+            self.worker_chat.discard(key)
         options = data.get("supported_options")
         self.worker_options[key] = (
             {name for name in options if isinstance(name, str) and name in SAMPLING_LIMITS}
@@ -990,6 +1001,7 @@ class LlmPool:
         self.runtime_versions.pop(key, None)
         self.hardware.pop(key, None)
         self.worker_options.pop(key, None)
+        self.worker_chat.discard(key)
         self.worker_issues.pop(key, None)
         self.start_attempts.pop(key, None)
         self.provision_skipped.pop(key, None)
@@ -1171,10 +1183,19 @@ class LlmPool:
         """Route a validated job without touching the durable message mailbox."""
         prompt = data.get("prompt")
         output_format = data.get("format", "text")
-        if (not isinstance(tenant, str) or not tenant.strip()
-                or not isinstance(prompt, str) or not prompt.strip()
-                or len(prompt.encode("utf-8", errors="replace")) > MAX_PROMPT_BYTES
-                or output_format not in ("text", "json", "python")):
+        if output_format == "chat":
+            prompt = data.get("chat")
+            try:
+                await asyncio.to_thread(native_request, prompt)
+            except SchemaValidatorUnavailable:
+                return {"status": "ERROR", **diagnostic("schema_validator_unavailable")}
+            except (TypeError, ValueError, RecursionError):
+                return {"status": "ERROR", "code": "invalid_request"}
+        elif (not isinstance(prompt, str) or not prompt.strip()
+              or len(prompt.encode("utf-8", errors="replace")) > MAX_PROMPT_BYTES
+              or output_format not in ("text", "json", "python")):
+            return {"status": "ERROR", "code": "invalid_request"}
+        if not isinstance(tenant, str) or not tenant.strip():
             return {"status": "ERROR", "code": "invalid_request"}
 
         # Try task-approved artifacts in order. Never substitute an approximate
@@ -1186,7 +1207,7 @@ class LlmPool:
         # could be served by a connected worker that is merely busy. Only then is
         # a miss worth waiting for; otherwise no_capacity is recorded as usual.
         wait = queue_wait(self.hub.state.get_global_config())
-        capable = ([a for a in artifacts if self._could_serve_soon(tenant, [a])]
+        capable = ([a for a in artifacts if self._could_serve_soon(tenant, [a], output_format == "chat")]
                    if wait and self.queued < MAX_QUEUED else [])
         result = await self._try_artifacts(
             tenant, prompt, artifacts, output_format, quiet=bool(capable))
@@ -1196,6 +1217,9 @@ class LlmPool:
             result = await self._queue(tenant, prompt, artifacts, capable[0], output_format, wait)
             if result is not None:
                 return result
+        if (output_format == "chat" and not self._could_serve_soon(tenant, artifacts, chat=True)
+                and self._could_serve_soon(tenant, artifacts)):
+            return {"status": "ERROR", **diagnostic("unsupported_chat")}
         return {"status": "ERROR", **diagnostic("no_capacity"), "retryable": True}
 
     async def _try_artifacts(self, tenant, prompt, artifacts, output_format,
@@ -1254,7 +1278,8 @@ class LlmPool:
         deadline = started + wait
         self.active_jobs[id(job)] = job
         self.queued += 1
-        ticket = {"tenant": tenant, "artifacts": artifacts, "deadline": deadline, "waiting": True}
+        ticket = {"tenant": tenant, "artifacts": artifacts, "deadline": deadline, "waiting": True,
+                  "chat": output_format == "chat"}
         self.waiters.append(ticket)
         step = min(QUEUE_POLL_S, wait / 4)  # a short wait still gets several polls before its deadline
         waiting = True  # False once a dispatch attempt owns the row's final record
@@ -1264,9 +1289,9 @@ class LlmPool:
                 await asyncio.sleep(max(0, min(step, deadline - time.monotonic())))
                 if time.monotonic() >= deadline:
                     break  # the wait expired while sleeping; never dispatch after the deadline
-                if not self._could_serve_soon(tenant, artifacts):
+                if not self._could_serve_soon(tenant, artifacts, output_format == "chat"):
                     break  # the pool lost its last capable worker; waiting is pointless
-                idle = [a for a in artifacts if self._has_idle_worker(tenant, a)]
+                idle = [a for a in artifacts if self._has_idle_worker(tenant, a, output_format == "chat")]
                 if not idle:
                     continue
                 waiting = ticket["waiting"] = False
@@ -1303,24 +1328,25 @@ class LlmPool:
             if other is ticket:
                 break
             if (other["waiting"] and other["deadline"] > now
-                    and any(self._eligible(key, other["tenant"], model, digest, minimums, sampling)
+                    and any(self._eligible(key, other["tenant"], model, digest, minimums, sampling,
+                                           chat=other.get("chat", False))
                             for model, digest, minimums, sampling in other["artifacts"])):
                 return True
         return False
 
-    def _has_idle_worker(self, tenant, artifact):
+    def _has_idle_worker(self, tenant, artifact, chat=False):
         """True when some tenant worker can take this artifact right now."""
         model, digest, minimums, sampling = artifact
-        return any(self._eligible(key, tenant, model, digest, minimums, sampling)
+        return any(self._eligible(key, tenant, model, digest, minimums, sampling, chat=chat)
                    for key in self._tenant_workers(tenant))
 
-    def _could_serve_soon(self, tenant, artifacts):
+    def _could_serve_soon(self, tenant, artifacts, chat=False):
         """True when a connected approved worker holds an artifact but is busy or provisioning.
 
         A role being unloaded closes its hub socket before it drains (agent_spoke._stop_role),
         and eligibility requires the live socket, so a stopping worker never counts here.
         """
-        return any(self._eligible(key, tenant, model, digest, minimums, sampling, busy_ok=True)
+        return any(self._eligible(key, tenant, model, digest, minimums, sampling, busy_ok=True, chat=chat)
                    for model, digest, minimums, sampling in artifacts
                    for key in self._tenant_workers(tenant))
 
@@ -1350,7 +1376,9 @@ class LlmPool:
     async def _dispatch(self, tenant, prompt, model, digest, output_format, job, minimums,
                         sampling=(), ticket=None):
         """Try one artifact across its eligible workers, or return no capacity."""
-        request = {"prompt": prompt, "model": model, "digest": digest, "format": output_format}
+        chat = output_format == "chat"
+        request = {"model": model, "digest": digest}
+        request.update({"chat": prompt} if chat else {"prompt": prompt, "format": output_format})
         if sampling:
             request["options"] = dict(sampling)
         # Least-recently-dispatched first (never-used = 0), so idle workers win and
@@ -1358,7 +1386,7 @@ class LlmPool:
         workers = sorted(self._tenant_workers(tenant),
                          key=lambda key: (self.last_dispatch.get(key, 0), key))
         for key in workers:
-            if (not self._eligible(key, tenant, model, digest, minimums, sampling)
+            if (not self._eligible(key, tenant, model, digest, minimums, sampling, chat=chat)
                     or self._older_waiter_wants(key, ticket)):
                 continue  # no await between this check and the reservation below
             job["version"] = self.runtime_versions.get(key)
@@ -1368,7 +1396,7 @@ class LlmPool:
             try:
                 # A lost response is ambiguous. Do not replay on another worker.
                 reply = await asyncio.wait_for(self.hub.request_response(
-                    key, "LLM_COMPLETE", request, timeout=7230), timeout=7235)
+                    key, "LLM_CHAT" if chat else "LLM_COMPLETE", request, timeout=7230), timeout=7235)
             except (TimeoutError, ConnectionError):
                 return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
             finally:
@@ -1380,6 +1408,8 @@ class LlmPool:
                 return {"status": "ERROR", "code": "invalid_response"}
             if payload.get("message") == SPOKE_TIMEOUT:
                 return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+            if chat and payload.get("code") in ("unsupported_command", "unknown_command"):
+                return {"status": "ERROR", **diagnostic("unsupported_chat")}
             if payload.get("code") in (
                     "busy", "runtime_unavailable", "model_unavailable", "runtime_version_mismatch"):
                 continue
@@ -1391,7 +1421,16 @@ class LlmPool:
                 and 0 <= metrics[name] < 2**53}
             if isinstance(metrics, dict) and metrics.get("done_reason") in ("stop", "length"):
                 safe_metrics["done_reason"] = metrics["done_reason"]
-            if (payload.get("status") == "SUCCESS" and isinstance(payload.get("text"), str)
+            if chat and payload.get("status") == "SUCCESS":
+                try:
+                    valid = await asyncio.to_thread(valid_reply, payload.get("message"), prompt.get("tools", []))
+                except SchemaValidatorUnavailable:
+                    return {"status": "ERROR", **diagnostic("schema_validator_unavailable")}
+                if not valid:
+                    return {"status": "ERROR", **diagnostic("invalid_response")}
+                return {"status": "SUCCESS", "message": payload["message"], "model": model,
+                        "metrics": safe_metrics}
+            if (not chat and payload.get("status") == "SUCCESS" and isinstance(payload.get("text"), str)
                     and 0 < len(payload["text"].encode("utf-8", errors="replace")) <= 262144):
                 elapsed = round(time.monotonic() - started, 3)
                 # Near-deadline CPU jobs are advisory only: latency is not corruption.
@@ -1404,7 +1443,7 @@ class LlmPool:
             return {"status": "ERROR", **diagnostic(code), "metrics": safe_metrics}
         return None
 
-    def _eligible(self, key, tenant, model, digest, minimums=(0, 0), sampling=(), busy_ok=False):
+    def _eligible(self, key, tenant, model, digest, minimums=(0, 0), sampling=(), busy_ok=False, chat=False):
         """Use fresh live status only; a stale snapshot cannot authorize routing.
 
         busy_ok ignores only the busy/reserved/provisioning state, to ask whether
@@ -1412,6 +1451,8 @@ class LlmPool:
         """
         status = self.inventory.get(key)
         if not status or (key in self.reserved and not busy_ok) or key not in self._tenant_workers(tenant):
+            return False
+        if chat and key not in self.worker_chat:
             return False
         # Older workers may ignore options; never silently lose context or sampling.
         required = {name for name, _ in sampling}

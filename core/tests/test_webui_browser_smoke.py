@@ -27,7 +27,7 @@ else:
     sync_api = pytest.importorskip("playwright.sync_api")
 
 import api as api_mod  # noqa: E402
-from test_auth_session_security import _FakeHub  # noqa: E402
+from test_auth_session_security import _FakeHub, _admin_user  # noqa: E402
 
 
 SPOKE_UUID = "3f2b8c1e-9d4a-4e6b-8a71-2c5d9e0f1a22"
@@ -51,7 +51,7 @@ def hub_url_and_session():
     """Serve the real app on a free local port; yield (base_url, admin token)."""
     import uvicorn
 
-    hub = _FakeHub(tempfile.mkdtemp(), {"users": {}})
+    hub = _FakeHub(tempfile.mkdtemp(), {"users": {"admin": _admin_user()}})
     hub.state.tenant_state = {"tenants": {}}
     app = api_mod.create_app(hub)
     token = api_mod._record_session(hub, {

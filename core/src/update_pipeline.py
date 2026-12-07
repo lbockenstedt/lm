@@ -1657,8 +1657,8 @@ class UpdatePipelineMixin:
         # across all admin users. Runs on every update so manual edits to state
         # files cannot permanently lock out the initial admin or leave an
         # admin's "System Admin" checkbox unset in the WebUI.
-        if self.state.ensure_admin_lockout():
-            await self.state.save_state_now()
+        from api import _ensure_admin_lockout
+        await _ensure_admin_lockout(self)
 
         # Log the check and read local and remote versions.
         logger.info(f"Running update check (force={force})...")
