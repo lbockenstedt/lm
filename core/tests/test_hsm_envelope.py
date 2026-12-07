@@ -332,6 +332,36 @@ def test_remote_token_pointer_and_unknown_legacy_store_block_activation(install)
         hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
 
 
+@pytest.mark.parametrize("dependency", ["legacy", "remote", "strong"])
+def test_utf8_local_json_dependencies_are_inspected(install, dependency):
+    """A non-ASCII display name must not hide a token or remote pointer."""
+    data = {"display_name": "\u00e9"}
+    if dependency == "legacy":
+        data["blob"] = install.encryption._legacy_fernet.encrypt(b"old value").decode()
+    elif dependency == "remote":
+        data.update({"backend": ["azure", "example"], "generation": "b" * 32})
+    else:
+        data["blob"] = install.encryption.encrypt("strong value").decode()
+    (install.env.parent / "other_store.json").write_text(json.dumps(data, ensure_ascii=False))
+    if dependency == "strong":
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    else:
+        with pytest.raises(hsm.HSMError, match="nested legacy|remote API token store"):
+            hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+
+
+@pytest.mark.parametrize("suffix", [".json", ".enc"])
+@pytest.mark.parametrize("raw", [b"\xff\x80malformed", b"not-json-or-fernet", b""])
+def test_uninspectable_local_stores_block_initial_activation(install, suffix, raw):
+    """Invalid binary or text cannot be counted as verified local state."""
+    (install.env.parent / ("other_store" + suffix)).write_bytes(raw)
+    before = install.env.read_bytes()
+    with pytest.raises(hsm.HSMError, match="Cannot inspect"):
+        hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)
+    assert install.env.read_bytes() == before
+    assert not list(install.env.parent.glob(".hsm-*"))
+
+
 def test_commit_rechecks_nested_dependencies_after_provider_work(install):
     """A state change while wrapping cannot bypass the local eligibility check."""
     plan = hsm_setup.prepare(install.hub, "azure-key-vault", KEY_ID)

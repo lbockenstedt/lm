@@ -97,15 +97,17 @@ def _initial_dependencies(hub, decryptor, documents):
                 raw = stream.read(_MAX_SCAN_BYTES + 1)
             if len(raw) > _MAX_SCAN_BYTES:
                 raise HSMError("HSM dependency scan byte limit reached")
-            try:
-                roots.append(raw.decode("ascii"))
-            except UnicodeError:
-                continue
             # Plain pointers/config can contain references to remote ciphertext.
             try:
                 roots.append(json.loads(raw))
             except (ValueError, UnicodeError):
-                pass
+                try:
+                    token = raw.decode("ascii").strip()
+                except UnicodeError:
+                    raise HSMError("Cannot inspect a local HSM dependency store") from None
+                if not re.fullmatch(r"gAAAA[A-Za-z0-9_-]+={0,2}", token):
+                    raise HSMError("Cannot inspect a local HSM dependency store") from None
+                roots.append(token)
     _scan_dependencies(roots, decryptor, legacy)
 
 
