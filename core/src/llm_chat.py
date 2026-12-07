@@ -203,6 +203,7 @@ def native_request(chat):
             raise ValueError("empty message")
         native = {"role": role, "content": content or ""}
         if calls:
+            # History is caller-supplied context; available tools and schemas can change between turns.
             converted = []
             for call in calls:
                 if (not isinstance(call, dict) or call.keys() != {"id", "type", "function"}

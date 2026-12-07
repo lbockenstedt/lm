@@ -38,6 +38,8 @@ def test_tool_history_conversion_and_invalid_or_missing_results():
     assert native[-2]["tool_calls"][0]["id"] == "call_1"
     assert tools[0]["function"]["parameters"] == TOOL["function"]["parameters"]
     assert "Full input schema:" in tools[0]["function"]["description"]
+    history, _ = native_request({"messages": messages, "tools": []})
+    assert history[-2]["tool_calls"][0]["function"]["name"] == "lookup"
     with pytest.raises(ValueError):
         native_request({"messages": messages[:-1], "tools": [TOOL]})
     with pytest.raises(ValueError):
