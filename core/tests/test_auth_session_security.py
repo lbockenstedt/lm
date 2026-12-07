@@ -146,6 +146,143 @@ def _admin_user(uid="admin", password="pass1234"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_llm_commit", [False, True])
+async def test_admin_normalization_revokes_before_identity_change(tmp_path, monkeypatch, fail_llm_commit):
+    """Normalization cannot persist while an affected LLM revocation fails."""
+    import api_tokens
+    from types import SimpleNamespace
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {
+        "first": {"permissions": {}, "tenants": ["lab-a"]},
+        "other": {"permissions": {"role": "admin", "admin": True}, "protected": True, "tenants": []},
+    }
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    hub.state.tenant_state = {"tenants": {"lab-a": {"name": "A"}}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        normal, refresh, _ = await api_tokens.issue_pair_durable(hub, lambda: ("first", {"user_id": "first"}))
+        llm = await api_tokens.issue_llm_key_durable(hub, lambda _: ("first", {"user_id": "first"}), "lab-a")
+        other, _, _ = await api_tokens.issue_pair_durable(hub, lambda: ("other", {"user_id": "other"}))
+        def request(token):
+            return SimpleNamespace(headers={"Authorization": f"Bearer {token}"})
+        llm_request = SimpleNamespace(headers={"Authorization": f"Bearer {llm}"},
+                                      url=SimpleNamespace(path="/api/llm/openai/lab-a/v1/models"))
+        if fail_llm_commit:
+            async def fail(*_args):
+                raise OSError("simulated vault failure")
+
+            monkeypatch.setattr(api_tokens._durable_store, "commit", fail)
+            with pytest.raises(OSError):
+                await api_mod._ensure_admin_lockout(hub)
+            assert users["first"]["tenants"] == ["lab-a"]
+            assert api_tokens.bearer_session(llm_request)
+            await api_tokens.start_durable(hub)
+            assert api_tokens.bearer_session(request(normal)) is None
+            assert api_tokens.bearer_session(llm_request)
+            await api_mod._ensure_admin_lockout(hub)
+            assert api_tokens.bearer_session(llm_request) is None
+        else:
+            await api_mod._ensure_admin_lockout(hub)
+            assert users["first"]["protected"] is True
+            assert users["first"]["tenants"] == []
+            await api_tokens.start_durable(hub)
+            assert api_tokens.bearer_session(llm_request) is None
+        assert api_tokens.bearer_session(request(normal)) is None
+        assert await api_tokens.refresh_durable(hub, refresh) is None
+        assert api_tokens.bearer_session(request(other))
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_startup_normalizes_after_legacy_token_migration(tmp_path, monkeypatch):
+    """Legacy families are revoked before the initial admin record is repaired."""
+    import api_tokens
+    from types import SimpleNamespace
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {"first": {"permissions": {}, "tenants": ["lab-a"]}}
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    hub.state.tenant_state = {"tenants": {}}
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    api_tokens._durable_enabled = False
+    try:
+        token, _, _ = api_tokens.issue_pair(hub, "first", {"user_id": "first"})
+        app = api_mod.create_app(hub)
+        assert users["first"]["tenants"] == ["lab-a"]
+        startup = next(fn for fn in app.router.on_startup if fn.__name__ == "_start_token_storage")
+        await startup()
+        assert users["first"]["protected"] is True
+        await api_tokens.start_durable(hub)
+        assert api_tokens.bearer_session(SimpleNamespace(headers={"Authorization": f"Bearer {token}"})) is None
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
+async def test_admin_normalization_serializes_token_issuance(tmp_path, monkeypatch):
+    """A token issued during normalization uses the repaired identity."""
+    import api_tokens
+
+    class NormalizingState(_FakeState):
+        ensure_admin_lockout = StateManager.ensure_admin_lockout
+
+    users = {"first": {"permissions": {}, "tenants": ["lab-a"]}}
+    hub = _FakeHub(str(tmp_path), {"users": users})
+    hub.state = NormalizingState(str(tmp_path), {"users": users})
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    api_tokens._access.clear()
+    api_tokens._refresh.clear()
+    try:
+        await api_tokens.start_durable(hub)
+        await api_tokens.issue_pair_durable(hub, lambda: ("first", {"user_id": "first"}))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_commit = api_tokens._normal_store.commit
+
+        async def hold_commit(*args):
+            entered.set()
+            await release.wait()
+            return await original_commit(*args)
+
+        monkeypatch.setattr(api_tokens._normal_store, "commit", hold_commit)
+        normalize = asyncio.create_task(api_mod._ensure_admin_lockout(hub))
+        await asyncio.wait_for(entered.wait(), 5)
+        authorized = []
+
+        def authorize():
+            authorized.append(True)
+            return "first", {"user_id": "first", "permissions": dict(users["first"]["permissions"])}
+
+        issue = asyncio.create_task(api_tokens.issue_pair_durable(hub, authorize))
+        await asyncio.sleep(0)
+        assert not authorized
+        release.set()
+        await normalize
+        token, _, _ = await issue
+        assert api_tokens._access[api_tokens._hash(token)]["user"]["permissions"]["admin"] is True
+    finally:
+        api_tokens._access.clear()
+        api_tokens._refresh.clear()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_write", [False, True])
 async def test_vault_admin_rotation_requires_durable_token_revocation(
         tmp_path, monkeypatch, fail_write):

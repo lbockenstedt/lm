@@ -87,6 +87,7 @@ a bare ``raise HTTPException(500, detail=str(e))`` so hub logs capture the trace
 
 # Standard-library modules used across the hub API: files, regexes, TLS, async, encoding,
 # JSON, time, ids, logging, hashing, secure tokens and IP parsing.
+import copy
 import os
 import re
 import ssl
@@ -632,6 +633,33 @@ def _invalidate_user_sessions(hub, user_id, *, _skip_api_tokens=False) -> int:
         except Exception:  # noqa: BLE001
             pass
     return len(drop)
+
+
+async def _ensure_admin_lockout(hub):
+    """Revoke affected bearer families before normalizing stored identities."""
+    if not api_tokens._durable_enabled:
+        if hub.state.ensure_admin_lockout():
+            await hub.state.save_state_now()
+        return
+
+    def targets():
+        """Preview normalization without modifying the live identity state."""
+        # A detached user copy identifies the families without persisting the preview.
+        state = copy.copy(hub.state)
+        state.system_state = dict(hub.state.system_state)
+        state._preview_admin_lockout = True
+        original = state.system_state.get("users", {}) or {}
+        state.system_state["users"] = copy.deepcopy(original)
+        state.ensure_admin_lockout()
+        normalized = state.system_state["users"]
+        return ([uid for uid in original if original[uid] != normalized[uid]], [])
+
+    if not targets()[0]:
+        return
+    # Recompute under the identity lock, then revoke before changing the users.
+    async with api_tokens.principal_change(hub, targets=targets):
+        if hub.state.ensure_admin_lockout():
+            await hub.state.save_state_now()
 
 
 def _active_user_count(window_s: int = 300) -> int:
@@ -1210,18 +1238,11 @@ def create_app(hub):
         """Start the token stores without blocking interactive login on failure."""
         try:
             await api_tokens.start_durable(hub)
+            await _ensure_admin_lockout(hub)
         except Exception:
-            logger.exception("API token storage failed to start; affected bearer tokens are unavailable")
+            logger.exception("API token startup or identity normalization failed")
 
     app.router.on_startup.append(_start_token_storage)
-
-    # Anti-lockout migration: runs on every startup. Ensures the first user is
-    # a fully-privileged, protected, tenant-free admin and reconciles the two
-    # admin-flag forms (role + boolean) across all admin users so the WebUI
-    # "System Admin" checkbox renders correctly and an edit cannot silently
-    # demote an admin by dropping one of the two forms.
-    if hub.state.ensure_admin_lockout():
-        hub.state.save_state()
 
     # Register on the router's shutdown list directly: modern Starlette dropped
     # the app.add_event_handler("shutdown", ...) convenience method, but
