@@ -35,6 +35,8 @@ def relayed_agent_last_seen(hub) -> dict:
 
     Includes unambiguous persisted hostname/display-name aliases for legacy
     metadata rows. A real direct spoke never borrows another agent's timestamp.
+    A raw-key live agent entry also keeps its own timestamp, even if config is
+    absent: reusing a historical name must not make its former holder look live.
     """
     # Take each agent's last relayed frame time.
     out: dict = {}
@@ -59,6 +61,7 @@ def relayed_agent_last_seen(hub) -> dict:
     for alias, guid in agent_names.items():
         primary = hub._primary_key(alias)
         if (alias in direct_ids or alias in connected or alias in configs
+                or alias in (getattr(hub, "agent_info", {}) or {})
                 or primary in direct_ids or primary in connected):
             continue
         if alias in out:
@@ -598,7 +601,7 @@ def register(app, hub, ctx):
                 if not want_all and (not stid or not access.in_tenant_scope(
                         stid, access.tenant_scope_ids(tid or " "))):
                     continue
-            elif not want_all and tid and stid and not access.same_tenant(stid, tid):
+            elif not want_all and tid and stid and not access.tenant_in(stid, tid):
                 continue  # bound to another tenant (untagged = shared infra → shown)
             tier = alerts.get(sid, "none")
             if is_agent:

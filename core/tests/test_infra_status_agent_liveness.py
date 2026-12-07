@@ -24,6 +24,8 @@ These lock in:
 
 from types import SimpleNamespace
 
+import pytest
+
 from routes.dashboard import (
     _AGENT_GREEN_S, _AGENT_RED_S, infra_item_status, relayed_agent_last_seen,
 )
@@ -202,3 +204,40 @@ def test_connected_spoke_not_downgraded_by_stale_guid_alias():
         agent_config={"guid-stale": {"hostname": "host-one"}},
     )
     assert _status(hub, "host-one") == (True, "green")
+
+
+@pytest.mark.parametrize("raw_age,guid_age", [(5, 350), (350, 5)])
+def test_independent_raw_agent_does_not_exchange_historical_alias_liveness(raw_age, guid_age):
+    """A separately indexed raw name cannot lend or borrow its former holder's contact time."""
+    hub = _FakeHub(
+        agent_info={"old-name": {"agent_id": "old-name", "last_seen": NOW - raw_age}},
+        heartbeat_last={"bridge:guid-one": NOW - guid_age},
+        agent_config={"guid-one": {"hostname": "new-name"}},
+    )
+    hub.agent_id_alias = {"old-name": "guid-one"}
+    last_seen = relayed_agent_last_seen(hub)
+    assert last_seen["old-name"] == NOW - raw_age
+    assert last_seen["guid-one"] == NOW - guid_age
+    assert _status(hub, "guid-one") == (
+        (True, "green") if guid_age < _AGENT_GREEN_S else (False, "red"))
+
+
+def test_legacy_raw_heartbeat_still_updates_canonical_agent_without_independent_record():
+    """A durable pre-migration key remains usable when no separate raw live agent claims it."""
+    hub = _FakeHub(
+        heartbeat_last={"bridge:old-name": NOW - 5},
+        agent_config={"guid-one": {"hostname": "new-name"}},
+    )
+    hub.agent_id_alias = {"old-name": "guid-one"}
+    assert _status(hub, "guid-one") == (True, "green")
+
+
+def test_canonical_live_agent_may_still_use_its_historical_wire_name():
+    """The guard applies to raw-key records, not the canonical agent's own wire name."""
+    hub = _FakeHub(
+        agent_info={"guid-one": {
+            "agent_id": "old-name", "last_seen": NOW - 5}},
+        agent_config={"guid-one": {"hostname": "new-name"}},
+    )
+    hub.agent_id_alias = {"old-name": "guid-one"}
+    assert _status(hub, "guid-one") == (True, "green")
