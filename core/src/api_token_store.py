@@ -15,7 +15,7 @@ import cloud_vault
 from security.encryption import hub_encryption
 
 
-_AZURE_SECRET_LIMIT = 25 * 1024
+_VAULT_SECRET_LIMIT = 25 * 1024
 
 
 def backend(hub):
@@ -45,6 +45,15 @@ def _encode(data):
     """Encrypt a JSON snapshot containing token hashes, never raw tokens."""
     raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
     return hub_encryption.encrypt_bytes(zlib.compress(raw)).decode("ascii")
+
+
+def _check_snapshot_size(binding, blob):
+    """Reject snapshots that exceed the configured vault's secret size limit."""
+    size = len(blob.encode("ascii"))
+    if binding[0] == "oci":
+        size = 4 * ((size + 2) // 3)
+    if binding[0] != "local" and size > _VAULT_SECRET_LIMIT:
+        raise ValueError("API token state exceeds the vault secret size limit")
 
 
 def _decode(blob):
@@ -92,8 +101,7 @@ async def write_cloud(hub, expected_backend, name, data, *, attempts=8, delay=2.
     if backend(hub) != expected_backend or expected_backend[0] == "local":
         raise RuntimeError("API token vault configuration changed")
     blob = _encode(data)
-    if expected_backend[0] == "azure" and len(blob.encode("ascii")) > _AZURE_SECRET_LIMIT:
-        raise ValueError("API token state exceeds the vault secret size limit")
+    _check_snapshot_size(expected_backend, blob)
     await cloud_vault.set_secret(hub, name, blob, confirm=False)
     for attempt in range(attempts):
         if backend(hub) != expected_backend:
@@ -262,6 +270,14 @@ class DurableTokenStore:
             if expected_generation != self.generation:
                 raise RuntimeError("API token state changed concurrently")
             self.ready = False
+            try:
+                await asyncio.to_thread(_validate_snapshot, state)
+                if self.binding[0] != "local":
+                    blob = await asyncio.to_thread(_encode, state)
+                    _check_snapshot_size(self.binding, blob)
+            except (Exception, asyncio.CancelledError):
+                self.ready = True
+                raise
             await _finish_write(self._commit(state, families))
             await _finish_write(asyncio.to_thread(self._remove_old_local_generations))
             self.ready = True

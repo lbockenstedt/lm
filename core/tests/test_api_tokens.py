@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import types
 
 import pytest
@@ -240,6 +241,83 @@ async def test_oversized_azure_token_snapshot_is_not_written(tmp_path, monkeypat
         await api_token_store.write_cloud(
             hub, api_token_store.backend(hub), "test", {"data": secrets.token_hex(25000)})
     assert not called
+
+
+def test_oci_snapshot_size_accounts_for_base64_transport():
+    blob = "x" * 20000
+    api_token_store._check_snapshot_size(("azure", "vault"), blob)
+    with pytest.raises(ValueError, match="size limit"):
+        api_token_store._check_snapshot_size(("oci", "vault"), blob)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["azure", "oci"])
+async def test_oversized_mutation_preserves_existing_tokens(tmp_path, monkeypatch, provider):
+    hub = _fresh(tmp_path)
+    if provider == "azure":
+        config = {"key_vault": {"enabled": True, "vault_url": "https://vault.example"}}
+    else:
+        config = {"oci_vault": {"enabled": True, "region": "region", "vault_id": "vault"}}
+    hub.state.system_state = {"global_config": config}
+    values = {}
+
+    async def put(_hub, name, value, **_kwargs):
+        values[name] = value
+
+    async def get(_hub, name):
+        return values.get(name)
+
+    monkeypatch.setattr(api_token_store.cloud_vault, "set_secret", put)
+    monkeypatch.setattr(api_token_store.cloud_vault, "get_secret", get)
+    await api_tokens.start_durable(hub)
+    access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    before = api_tokens.list_tokens("alice")
+    writes = len(values)
+    limit = api_token_store._VAULT_SECRET_LIMIT
+    monkeypatch.setattr(api_token_store, "_VAULT_SECRET_LIMIT", 0)
+    with pytest.raises(ValueError, match="size limit"):
+        await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    assert api_tokens._durable_store.ready
+    assert api_tokens.list_tokens("alice") == before
+    assert api_tokens.bearer_session(_req(access))
+    assert len(values) == writes
+    assert not (tmp_path / "api_tokens_recovery.json").exists()
+    monkeypatch.setattr(api_token_store, "_VAULT_SECRET_LIMIT", limit)
+    await api_tokens.start_durable(hub)
+    assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.list_tokens("alice") == before
+
+
+@pytest.mark.asyncio
+async def test_cancelled_preflight_restores_existing_token_state(tmp_path, monkeypatch):
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    await api_tokens.start_durable(hub)
+    access, _, _ = await api_tokens.issue_pair_durable(hub, _authorize("alice"))
+    before = api_tokens.list_tokens("alice")
+    started, release = threading.Event(), threading.Event()
+    validate = api_token_store._validate_snapshot
+
+    def blocked_validate(state):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("test preflight was not released")
+        return validate(state)
+
+    monkeypatch.setattr(api_token_store, "_validate_snapshot", blocked_validate)
+    task = asyncio.create_task(api_tokens.issue_pair_durable(hub, _authorize("alice")))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        assert api_tokens.bearer_session(_req(access)) is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert api_tokens._durable_store.ready
+    assert api_tokens.bearer_session(_req(access))
+    assert api_tokens.list_tokens("alice") == before
+    assert not (tmp_path / "api_tokens_recovery.json").exists()
 
 
 def test_token_vault_configuration_fails_closed(tmp_path):

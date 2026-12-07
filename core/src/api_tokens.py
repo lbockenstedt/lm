@@ -448,7 +448,15 @@ async def _durable_mutate(hub, mutate):
                         if record and record.get("family"):
                             families.add(record["family"])
         if families:
-            await store.commit(state, families, generation)
+            try:
+                await store.commit(state, families, generation)
+            except (Exception, asyncio.CancelledError):
+                if store.ready:
+                    _access.clear()
+                    _access.update(before["access"])
+                    _refresh.clear()
+                    _refresh.update(before["refresh"])
+                raise
         return result
 
 
