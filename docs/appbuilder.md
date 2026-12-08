@@ -56,6 +56,7 @@ FastAPI dashboard on **8000** (HTTP). No WS listener — it is a WS **client** t
 
 ## Notable behaviors & gotchas
 
+- **Stop / Resume survives restart:** AB saves the state before changing it. An unreadable config or invalid saved flag starts paused; a failed save leaves the state unchanged. Stop does not cancel an active scan or disable independently configured batch and promotion schedulers.
 - **Human review override:** Settings → PR Review & Verification can enable this
   opt-in action. It shows the recorded review (which may be truncated), asks
   for confirmation and a reason, and records the request on the PR and the
