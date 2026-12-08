@@ -384,13 +384,17 @@ def test_override_hits_counts_only_view_answers_to_assigned_clients():
     assert hits[0]["client"] == "10.0.0.7" and hits[0]["view"] == "lm-ov-pavo-device"
 
 
-def test_worker_rendered_by_an_older_revision_is_re_pushed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("old_revision", [None, 2])
+def test_worker_rendered_by_an_older_revision_is_re_pushed(tmp_path, monkeypatch, old_revision):
     cluster = _Cluster(tmp_path, monkeypatch)
     coord = _coord(cluster, tmp_path / "ov.json")
     _setup(coord)
     ops = cluster.ops["w0"]
     marker = ops._load_overrides_marker()
-    marker["render"] = 2                      # as written by a revision-2 worker
+    if old_revision is None:
+        marker.pop("render")
+    else:
+        marker["render"] = old_revision
     with open(ops._overrides_marker_path, "w") as fh:
         json.dump(marker, fh)
     assert _run(coord.reconcile())["reconciled"] == ["w0"]
