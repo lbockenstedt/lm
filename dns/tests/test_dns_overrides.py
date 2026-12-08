@@ -386,6 +386,7 @@ def test_override_hits_counts_only_view_answers_to_assigned_clients():
 
 @pytest.mark.parametrize("old_revision", [None, 2])
 def test_worker_rendered_by_an_older_revision_is_re_pushed(tmp_path, monkeypatch, old_revision):
+    """Reconcile missing or stale render revisions."""
     cluster = _Cluster(tmp_path, monkeypatch)
     coord = _coord(cluster, tmp_path / "ov.json")
     _setup(coord)
