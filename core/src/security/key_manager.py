@@ -94,8 +94,9 @@ class KeyManager:
         ``LM_ALLOW_PLAINTEXT_FALLBACK=0`` to fail-closed so a botched rotation
         or lost key can NOT silently flip the highest-value secret stores to a
         plaintext read (the incident this guards against)."""
-        # Treat 1/true/yes as enabled; the default is enabled.
-        return os.environ.get("LM_ALLOW_PLAINTEXT_FALLBACK", "1").strip() in ("1", "true", "yes")
+        # Share the HSM mode's mandatory fail-closed policy with every state store.
+        from security.encryption import plaintext_fallback_allowed
+        return plaintext_fallback_allowed()
 
     def _load_or_generate_hub_secrets(self) -> List[str]:
         """Loads or generates the persistent secrets used by the Hub.
@@ -138,6 +139,9 @@ class KeyManager:
             # Any load failure falls through to generating a fresh secret.
             except Exception as e:
                 logger.error(f"Failed to load hub secrets: {e}")
+                from security.hsm import HSMError, enabled
+                if enabled():
+                    raise HSMError("Cannot load existing hub secrets in HSM mode") from None
 
         # Initial generation
         secrets_list = [secrets.token_urlsafe(64)]
@@ -194,6 +198,9 @@ class KeyManager:
                         return text
             except Exception as e:  # noqa: BLE001
                 logger.error(f"Failed to load hub recovery root: {e}")
+                from security.hsm import HSMError, enabled
+                if enabled():
+                    raise HSMError("Cannot load existing recovery root in HSM mode") from None
 
         # None loaded: mint a new recovery root, save it and use it.
         root = secrets.token_urlsafe(64)
@@ -379,6 +386,9 @@ class KeyManager:
             # On any load error, log it and keep the tables empty.
             except Exception as e:
                 logger.error(f"Error loading keys from {self.storage_path}: {e}")
+                from security.hsm import HSMError, enabled
+                if enabled():
+                    raise HSMError("Cannot load existing spoke keys in HSM mode") from None
                 return
             # One-time migration: a plaintext keys.json was just accepted. Re-save
             # under the primary Fernet key immediately so the file stops sitting

@@ -233,6 +233,10 @@ def register(app, hub, ctx):
         service" button) rather than a new restart mechanism. Never reads
         back or returns any OTHER line from .env — this route only ever
         writes the two values it was given."""
+        # A lower-tier control must not silently downgrade approved HSM custody.
+        from security.hsm import enabled
+        if enabled():
+            raise HTTPException(status_code=409, detail="HSM mode is active; Tier-1 downgrade is refused")
         # Read the JSON body (defaulting to {}).
         try:
             body = await request.json()
@@ -321,7 +325,8 @@ def register(app, hub, ctx):
         DR seed (keep it somewhere safe / off this hub). Upload it back via
         /restore on a fresh hub to bring logins + Azure + the backup source up."""
         # Build it and return it as a file download.
-        raw = _kv.build_min_backup(hub)
+        import asyncio
+        raw = await asyncio.to_thread(_kv.build_min_backup, hub)
         return Response(content=raw, media_type="application/json", headers={
             "Content-Disposition": 'attachment; filename="lm-min-backup.json"'})
 
@@ -359,7 +364,8 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400, detail="no bundle provided (upload a file or set from_vault)")
         # Apply it and log it.
         try:
-            res = _kv.apply_min_backup(hub, bundle)
+            import asyncio
+            res = await asyncio.to_thread(_kv.apply_min_backup, hub, bundle)
         except _kv.KeyVaultError as e:
             raise HTTPException(status_code=400, detail=str(e))
         logger.warning("Key Vault: min backup RESTORED via WebUI (users=%s)", res.get("users"))

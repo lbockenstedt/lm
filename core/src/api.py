@@ -2315,6 +2315,8 @@ def create_app(hub):
     cloud_nac_routes.register(app, hub, ctx)
     nac_users_routes.register(app, hub, ctx)
     key_vault_routes.register(app, hub, ctx)
+    from routes import hsm as hsm_routes
+    hsm_routes.register(app, hub, ctx)
     oci_vault_routes.register(app, hub, ctx)
     cred_vault_routes.register(app, hub, ctx)
     notifications_routes.register(app, hub, ctx)
