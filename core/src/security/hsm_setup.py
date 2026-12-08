@@ -202,6 +202,7 @@ def commit(plan: dict, authorize):
         try:
             os.replace(plan["staged"][1], plan["env_path"])
         except OSError:
+            # A cleanup failure can only leave an unreferenced keyring file.
             os.unlink(plan["target"])
             raise
         # Ciphertext and DEKs are unchanged. Block raw exports immediately rather
