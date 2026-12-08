@@ -199,7 +199,12 @@ def commit(plan: dict, authorize):
             raise HSMError("Boot configuration changed concurrently; test and retry activation")
         authorize()
         os.replace(plan["staged"][0], plan["target"])
-        os.replace(plan["staged"][1], plan["env_path"])
+        try:
+            os.replace(plan["staged"][1], plan["env_path"])
+        except OSError:
+            # A cleanup failure can only leave an unreferenced keyring file.
+            os.unlink(plan["target"])
+            raise
         # Ciphertext and DEKs are unchanged. Block raw exports immediately rather
         # than waiting for restart; other consumers keep the same Fernet object.
         os.environ.update(plan["updates"])
