@@ -282,6 +282,16 @@ def rotate(state_dir: str, env_file: Optional[str], apply_env: bool, dry_run: bo
     Returns (rotated_count, skipped_count, new_key_str). Raises on any error
     before ``.env`` is touched.
     """
+    # This env-only tool must not emit raw DEKs or strand an HSM-backed hub.
+    hsm_source = os.environ.get("LM_HSM_KEYRING", "").strip()
+    if env_file and os.path.isfile(env_file):
+        with open(env_file) as stream:
+            for line in stream:
+                declaration = line.strip().removeprefix("export ").strip()
+                if declaration.startswith("LM_HSM_KEYRING="):
+                    hsm_source = hsm_source or declaration.split("=", 1)[1].strip().strip("'\"")
+    if hsm_source:
+        raise RuntimeError("HSM mode requires wrapped-key-aware rotation; env-only rotation is refused")
     # Refuse to rotate a vault-backed key unless the operator confirms the vault is updated.
     kv_secret = _key_vault_source(env_file)
     if kv_secret and not allow_key_vault:
