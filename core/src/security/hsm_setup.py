@@ -63,6 +63,9 @@ def _scan_dependencies(roots, decryptor, legacy):
             try:
                 pending.append((json.loads(decoded), depth + 1))
             except (ValueError, UnicodeError):
+                # hub_secret_store and SMTP encrypt raw secret strings, not JSON.
+                # Strongly authenticated opaque values retain their decrypt key;
+                # embedded token-like text is not another application decrypt.
                 if decoded.startswith(b"gAAAA"):
                     pending.append((decoded.decode("ascii", errors="replace"), depth + 1))
         elif isinstance(value, str) and re.fullmatch(r"gAAAA[A-Za-z0-9_-]+={0,2}", value):

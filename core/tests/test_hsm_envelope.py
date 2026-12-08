@@ -296,6 +296,20 @@ def test_strong_previous_psk_and_unrelated_nested_values_remain_eligible(install
     _activate(install)
 
 
+def test_activation_preserves_actual_opaque_hub_generated_secret_values(install, monkeypatch):
+    """Raw string secret payloads are valid even when they contain token-like text."""
+    import hub_secret_store
+    monkeypatch.setattr(hub_secret_store, "hub_encryption", install.encryption)
+    monkeypatch.setattr(hub_secret_store, "vault_on", lambda hub: False)
+    blobs, record = {}, {}
+    value = "opaque prefix " + install.encryption._legacy_fernet.encrypt(b"text, not a dependency").decode()
+    asyncio.run(hub_secret_store.put(install.hub, blobs, "generated", record, value, "unused-"))
+    install.hub.state.system_state = {"generated": {"blobs": blobs, "record": record}}
+    assert asyncio.run(hub_secret_store.get(install.hub, blobs, "generated", record)) == value
+    _activate(install)
+    assert asyncio.run(hub_secret_store.get(install.hub, blobs, "generated", record)) == value
+
+
 def test_dependency_scan_depth_limit_is_not_a_clean_result(install):
     """Uninspected deep values cannot count as a safe migration."""
     nested = {}
