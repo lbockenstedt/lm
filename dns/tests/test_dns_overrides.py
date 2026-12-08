@@ -21,9 +21,9 @@ if _LM_ROOT not in sys.path:
 
 from dns_overrides import (  # noqa: E402
     EMPTY_DIGEST, DnsOverrideCoordinator, DnsOverrideError, DnsOverrideState,
-    assign, delete_profile, normalize_target, override_hits, overrides_digest,
-    parse_rendered, render_unbound, unassign, upsert_profile, validate_overrides,
-    validate_profile, view_name,
+    assign, delete_profile, normalize_target, override_hits,
+    overrides_digest, parse_rendered, render_unbound, unassign, upsert_profile,
+    validate_overrides, validate_profile, view_name,
 )
 import dns_worker  # noqa: E402
 from dns_worker import DnsWorkerOps  # noqa: E402
@@ -390,7 +390,7 @@ def test_worker_rendered_by_an_older_revision_is_re_pushed(tmp_path, monkeypatch
     _setup(coord)
     ops = cluster.ops["w0"]
     marker = ops._load_overrides_marker()
-    marker.pop("render")                      # as written by a pre-revision worker
+    marker["render"] = 2                      # as written by a revision-2 worker
     with open(ops._overrides_marker_path, "w") as fh:
         json.dump(marker, fh)
     assert _run(coord.reconcile())["reconciled"] == ["w0"]
@@ -482,3 +482,83 @@ def test_spoke_routes_override_commands(tmp_path, monkeypatch):
         r = await spoke._handle_override("DNS_OVERRIDE_PROFILE_DELETE", {"name": "PAVO-DEVICE"})
         assert r["status"] == "SUCCESS"
     _run(go())
+
+
+# ── exact CNAME redirect zones ──────────────────────────────────────────────
+
+_CNAME_PROFILE = {"name": "CNAME-PROFILE", "description": "exact cname test",
+                  "records": [{"name": "alias.example.com", "type": "CNAME",
+                               "value": "target.example.com"}],
+                  "block": []}
+
+
+def test_exact_cname_gets_a_redirect_zone():
+    clean = validate_overrides({"profiles": [_CNAME_PROFILE], "assignments": []})
+    text = render_unbound(clean)
+    assert 'local-zone: "alias.example.com." redirect' in text
+    assert 'local-data: "alias.example.com. 300 IN CNAME target.example.com."' in text
+    assert 'local-zone: "alias.example.com." transparent' not in text
+
+
+def test_wildcard_and_exact_cname_redirect_zones_deduplicate():
+    clean = validate_overrides({"profiles": [{
+        "name": "DUP-PROFILE", "description": "",
+        "records": [
+            {"name": "*.example.com", "type": "CNAME", "value": "wild.example.com"},
+            {"name": "alias.other.com", "type": "CNAME", "value": "target.other.com"},
+        ],
+        "block": []}], "assignments": []})
+    text = render_unbound(clean)
+    assert text.count('local-zone: "example.com." redirect') == 1
+    assert text.count('local-zone: "alias.other.com." redirect') == 1
+
+
+def test_normal_a_record_has_no_explicit_zone():
+    clean = validate_overrides({"profiles": [{
+        "name": "A-PROFILE", "description": "",
+        "records": [{"name": "host.example.com", "type": "A", "value": "10.1.2.3"}],
+        "block": []}], "assignments": []})
+    text = render_unbound(clean)
+    assert 'local-zone: "host.example.com."' not in text
+    assert 'local-data: "host.example.com. 300 IN A 10.1.2.3"' in text
+
+
+def test_nested_exact_a_beneath_cname_gets_transparent_zone():
+    clean = validate_overrides({"profiles": [{
+        "name": "NEST-PROFILE", "description": "",
+        "records": [
+            {"name": "alias.example.com", "type": "CNAME", "value": "target.example.com"},
+            {"name": "child.alias.example.com", "type": "A", "value": "10.1.2.4"},
+        ],
+        "block": []}], "assignments": []})
+    text = render_unbound(clean)
+    assert 'local-zone: "alias.example.com." redirect' in text
+    assert 'local-zone: "child.alias.example.com." transparent' in text
+    assert 'local-data: "child.alias.example.com. 300 IN A 10.1.2.4"' in text
+
+
+def test_transparent_zone_log_counts_but_sibling_descendant_does_not(tmp_path, monkeypatch):
+    """A transparent-zone log for the exact child counts; a different descendant does not."""
+    epoch = UnboundManager._line_epoch
+    t = 1_800_000_000
+    clean = validate_overrides({"profiles": [{
+        "name": "TR-PF", "description": "",
+        "records": [
+            {"name": "alias.example.com", "type": "CNAME", "value": "target.example.com"},
+            {"name": "child.alias.example.com", "type": "A", "value": "10.1.2.4"},
+        ],
+        "block": []}], "assignments": [
+        {"target": "10.0.0.7", "profile": "TR-PF"}]})
+    text = render_unbound(clean)
+    r = parse_rendered(text)
+    lines = [
+        # Exact child name: its transparent-zone log SHOULD count (data match).
+        _log(t, "child.alias.example.com", "transparent", "10.0.0.7",
+             "child.alias.example.com"),
+        # Different descendant of the same transparent zone: should NOT count.
+        _log(t + 1, "child.alias.example.com", "transparent", "10.0.0.7",
+             "deep.child.alias.example.com"),
+    ]
+    hits = override_hits(lines, r, since=t - 1, line_epoch=epoch)
+    assert len(hits) == 1
+    assert hits[0]["name"] == "child.alias.example.com"
