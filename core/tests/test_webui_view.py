@@ -89,3 +89,44 @@ def test_delegate_dispatches_data_actions():
         browser.close()
     assert calls == ["press 7", "tick 8 true", "typed php", "search"]
     assert url == "http://lm.test/"  # submit was prevented
+
+
+@pytest.mark.parametrize("status", ["active", "inactive", "failed"])
+def test_hsm_status_loading_preserves_unsaved_input_and_distinguishes_unknown(status):
+    """Delayed or failed status cannot mislabel custody or overwrite a typed key."""
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = _open(browser, '<div id="box"></div>')
+        page.evaluate("""async () => {
+            window.lmViews = {};
+            window.apiJson = () => new Promise((resolve, reject) => {
+                window.resolveStatus = resolve;
+                window.rejectStatus = reject;
+            });
+            await import('/js/views/hsm-keys.js');
+            window.renderJob = lmViews.hsmKeys('box');
+        }""")
+        # Type before the initial metadata request settles.
+        assert "HSM custody status unknown" in page.locator("#box").inner_text()
+        assert "HSM custody is not enabled" not in page.locator("#box").inner_text()
+        key = "https://example.vault.azure.net/keys/unsaved/" + "a" * 32
+        page.fill('[data-input="key"]', key)
+        assert page.locator('[data-action="activate"]').is_disabled()
+        page.evaluate("""async status => {
+            if (status === 'failed') rejectStatus(new Error('status unavailable'));
+            else resolveStatus({ active: status === 'active', key_id: 'server-side-reference' });
+            await renderJob;
+        }""", status)
+        # Metadata must never replace unsaved form state.
+        assert page.input_value('[data-input="key"]') == key
+        text = page.locator("#box").inner_text()
+        if status == "failed":
+            assert "HSM custody status unknown" in text
+            assert "status unavailable" in text
+            assert "HSM custody is not enabled" not in text
+            assert page.locator('[data-action="activate"]').is_disabled()
+        else:
+            expected = "HSM custody active" if status == "active" else "HSM custody is not enabled"
+            assert expected in text
+            assert page.locator('[data-action="activate"]').is_enabled()
+        browser.close()

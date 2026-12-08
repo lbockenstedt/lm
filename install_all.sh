@@ -23,6 +23,7 @@ EXCLUDE=()
 TLS_VERIFY=false
 TLS_CA_CERT=""
 SETUP_TOKEN=true   # generate LM_SETUP_TOKEN into .env (gates first-run /auth/setup)
+HSM_SUPPORT=false  # optional provider dependencies; never provisions or enables a key
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -38,6 +39,7 @@ while [[ "$#" -gt 0 ]]; do
         --tls-verify)      TLS_VERIFY=true ;;
         --tls-ca-cert)     shift; TLS_CA_CERT="$1" ;;
         --no-setup-token)  SETUP_TOKEN=false ;;  # leave first-run /auth/setup open (dev/loopback)
+        --hsm-support)     HSM_SUPPORT=true ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
     esac
     shift
@@ -948,8 +950,21 @@ HUB_ENV="$BASE_DIR/.env"
 touch "$HUB_ENV"
 chmod 600 "$HUB_ENV"
 
-# Fernet encryption key (preserve existing)
-if ! grep -q "^LM_FERNET_KEY=.\+" "$HUB_ENV" 2>/dev/null; then
+# Existing HSM custody survives reinstall; never manufacture a raw fallback.
+if grep -q "^LM_HSM_KEYRING=.\+" "$HUB_ENV" 2>/dev/null; then
+    HSM_SUPPORT=true
+    export LM_HSM_KEYRING="$(grep '^LM_HSM_KEYRING=' "$HUB_ENV" | cut -d= -f2-)"
+    export LM_HSM_CONTEXT="$(grep '^LM_HSM_CONTEXT=' "$HUB_ENV" | cut -d= -f2-)"
+    export LM_HSM_KEYRING_SHA256="$(grep '^LM_HSM_KEYRING_SHA256=' "$HUB_ENV" | cut -d= -f2-)"
+    export LM_HSM_CLIENT_ID="$(grep '^LM_HSM_CLIENT_ID=' "$HUB_ENV" | cut -d= -f2-)"
+    if grep -Eq '^(export[[:space:]]+)?LM_FERNET_KEY(_PREVIOUS|_KV_SECRET)?=.+$' "$HUB_ENV"; then
+        log_c "ERROR: HSM boot configuration still contains raw-key sources; refusing reinstall."
+        exit 1
+    fi
+    unset LM_FERNET_KEY_PREVIOUS LM_FERNET_KEY_KV_SECRET
+    export LM_FERNET_KEY=""
+    log_c "Preserving HSM custody; no raw Fernet key generated."
+elif ! grep -q "^LM_FERNET_KEY=.\+" "$HUB_ENV" 2>/dev/null; then
     FERNET_KEY=$("$BASE_DIR/core/venv/bin/python3" -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
     if grep -q "^LM_FERNET_KEY=" "$HUB_ENV" 2>/dev/null; then
         sed -i "s|^LM_FERNET_KEY=.*|LM_FERNET_KEY=$FERNET_KEY|" "$HUB_ENV"
@@ -960,7 +975,12 @@ if ! grep -q "^LM_FERNET_KEY=.\+" "$HUB_ENV" 2>/dev/null; then
 else
     log_c "✅ LM_FERNET_KEY already set — preserving existing key"
 fi
-export LM_FERNET_KEY=$(grep "^LM_FERNET_KEY=" "$HUB_ENV" | cut -d'=' -f2-)
+if [ "$HSM_SUPPORT" = true ]; then
+    "$BASE_DIR/core/venv/bin/python3" -m pip install -r "$BASE_DIR/core/requirements-hsm.txt" -q
+fi
+if [ -z "${LM_HSM_KEYRING:-}" ]; then
+    export LM_FERNET_KEY=$(grep "^LM_FERNET_KEY=" "$HUB_ENV" | cut -d'=' -f2-)
+fi
 
 # Local-only install token for pre-session setup mutations. This is never
 # printed; it lets hub-local install scripts call the two install-time /setup
@@ -1145,6 +1165,10 @@ export PYTHONPATH="$BASE_DIR/core/src"
 if command -v sudo >/dev/null 2>&1; then
     sudo -u $SvcUser env \
         LM_FERNET_KEY="$LM_FERNET_KEY" \
+        LM_HSM_KEYRING="${LM_HSM_KEYRING:-}" \
+        LM_HSM_CONTEXT="${LM_HSM_CONTEXT:-}" \
+        LM_HSM_KEYRING_SHA256="${LM_HSM_KEYRING_SHA256:-}" \
+        LM_HSM_CLIENT_ID="${LM_HSM_CLIENT_ID:-}" \
         LM_TLS_PORT=8000 \
         PYTHONPATH="$PYTHONPATH" \
         nohup "$BASE_DIR/core/venv/bin/python3" "$BASE_DIR/core/src/main.py" > "$LOG_DIR/hub.log" 2>&1 &

@@ -361,10 +361,22 @@ def build_min_backup(hub) -> bytes:
         "oidc_key_pem": _read(getattr(oidc_cfg, "key_path", "")),
         "mtls_ca_cert_pem": _mtls_ca_cert,
         "mtls_ca_key_pem": _mtls_ca_key,
-        "fernet_key": _primary_fernet_key(),
+        **_backup_encryption(),
     }
     # Serialise to JSON bytes.
     return _json.dumps(bundle).encode()
+
+
+def _backup_encryption() -> Dict[str, Any]:
+    """Keep HSM recovery wrapped; no raw-DEK escrow or browser export in HSM mode."""
+    from security.hsm import enabled
+    if enabled():
+        from security.encryption import hub_encryption
+        document = hub_encryption.hsm_keyring
+        if not document:
+            raise KeyVaultError("HSM recovery metadata is unavailable")
+        return {"hsm_keyring": document}
+    return {"fernet_key": _primary_fernet_key()}
 
 
 async def do_rotate_admin(hub, *, authorize=None) -> Dict[str, Any]:
@@ -408,6 +420,9 @@ async def do_rotate_admin(hub, *, authorize=None) -> Dict[str, Any]:
 async def do_push_fernet(hub) -> Dict[str, Any]:
     """Store the hub's Fernet key in the vault so encrypted backups can be decrypted after a rebuild.
     """
+    from security.hsm import enabled
+    if enabled():
+        raise KeyVaultError("HSM mode forbids raw data-key export; use wrapped recovery material")
     from security.oidc import get_oidc_config
     # Read settings and the current Fernet key; refuse if no key is available.
     cfg = get_config(hub)
@@ -460,6 +475,22 @@ def apply_min_backup(hub, bundle: dict) -> Dict[str, Any]:
     # Refuse anything that is not a min backup bundle.
     if not isinstance(bundle, dict) or bundle.get("kind") != "lm-min-backup":
         raise KeyVaultError("not a Lab Manager min backup (missing kind=lm-min-backup)")
+    # A replacement hub must first boot with recovered HSM keys. Do not mix
+    # restored login/state data with an unrelated fresh install's encryption key.
+    from security import hsm
+    if bundle.get("hsm_keyring") is not None:
+        from security.encryption import hub_encryption
+        document = hub_encryption.hsm_keyring
+        if not hsm.enabled() or not document:
+            raise KeyVaultError("Install the recovered HSM keyring before restoring this bootstrap bundle")
+        try:
+            keys = hsm.unwrap_keyring(bundle["hsm_keyring"], document["context"])
+        except hsm.HSMError:
+            raise KeyVaultError("HSM recovery keyring could not be verified") from None
+        if keys != [hub_encryption.primary_key()] + hub_encryption._previous_key_strs:
+            raise KeyVaultError("Recovery data keys differ from this hub; restore onto a matching HSM installation")
+    if hsm.enabled() and bundle.get("fernet_key"):
+        raise KeyVaultError("A raw-key bootstrap bundle cannot be restored in HSM mode")
     # Imported lazily for the OIDC cert/key paths.
     from security.oidc import get_oidc_config
     ss = hub.state.system_state
@@ -529,7 +560,8 @@ def apply_min_backup(hub, bundle: dict) -> Dict[str, Any]:
         "tenants": len(bundle.get("tenants", {}) or {}),
         "cert_files": wrote,
         "fernet_key_present": bool(bundle.get("fernet_key")),
-        "fernet_key": bundle.get("fernet_key", ""),
+        "fernet_key": "" if hsm.enabled() else bundle.get("fernet_key", ""),
+        "hsm_keyring_present": bool(bundle.get("hsm_keyring")),
         "backup_source": {k: self_backup.get(k) for k in
                           ("ssh_host", "ssh_user", "ssh_path", "ssh_port")
                           if k in self_backup},
