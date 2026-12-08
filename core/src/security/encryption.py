@@ -32,6 +32,11 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 # Standard-library logging for key loading and hardening messages.
 import logging
 
+try:
+    from . import hsm as _hsm
+except ImportError:  # standalone rotate_fernet_key.py imports encryption directly
+    import hsm as _hsm
+
 # One named logger so encryption messages can be filtered together.
 logger = logging.getLogger("Encryption")
 
@@ -45,6 +50,9 @@ def plaintext_fallback_allowed() -> bool:
     sessions/simulations) to a plaintext read. Shared by KeyManager (secrets)
     and the StateManager/SimulationsStore plaintext fallbacks so the operator's
     fail-closed promise holds across EVERY encrypted store, not just keys."""
+    # HSM custody must never degrade to plaintext, regardless of migration defaults.
+    if _hsm.enabled():
+        return False
     # Default "1" keeps the fallback; any other value fails closed.
     return os.environ.get("LM_ALLOW_PLAINTEXT_FALLBACK", "1").strip() in ("1", "true", "yes")
 
@@ -75,6 +83,24 @@ class HubEncryption:
         # hardening: shrink the /proc/<pid>/environ window a root reader can grab
         # the key from without ptrace/core-dump).
         self._primary_key_str: str = ""
+        self.hsm_keyring = None
+        self._previous_key_strs = []
+        if _hsm.enabled():
+            if any(os.environ.get(name, "").strip() for name in (
+                    "LM_FERNET_KEY", "LM_FERNET_KEY_PREVIOUS", "LM_FERNET_KEY_KV_SECRET")):
+                raise _hsm.HSMError("HSM mode forbids raw-key and secret-value boot sources")
+            # Resolve all versions before constructing any consumer or touching state.
+            self.hsm_keyring, keys = _hsm.load_keyring(
+                os.environ["LM_HSM_KEYRING"], os.environ.get("LM_HSM_CONTEXT", ""),
+                os.environ.get("LM_HSM_KEYRING_SHA256", ""))
+            self._primary_key_str = keys[0]
+            self._previous_key_strs = keys[1:]
+            self.fernet = Fernet(keys[0].encode())
+            self._previous_fernets = [Fernet(key.encode()) for key in keys[1:]]
+            self._legacy_fernet = None
+            self._decrypt_chain = [self.fernet] + self._previous_fernets
+            logger.info("Loaded HSM-wrapped hub data keys; raw-key and legacy fallbacks are disabled.")
+            return
         # Build the legacy key, load the required primary key, then any previous rotation keys.
         self._legacy_fernet = self._derive_machine_id_fernet()
         self.fernet = self._load_primary_fernet()
@@ -102,6 +128,7 @@ class HubEncryption:
         for tok in raw.replace(",", " ").split():
             try:
                 out.append(Fernet(tok.strip().encode()))
+                self._previous_key_strs.append(tok.strip())
             except Exception as e:  # noqa: BLE001
                 logger.warning("Ignoring invalid key in LM_FERNET_KEY_PREVIOUS: %s", e)
         # Mention how many fallback keys are active.
