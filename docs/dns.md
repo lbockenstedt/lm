@@ -178,7 +178,8 @@ Give specific clients (a device IP or a subnet) different DNS answers than every
 - One profile per client: Unbound picks the **longest matching** `access-control-view`, so a device assignment beats its subnet's, and profiles don't stack.
 - An `access-control-view` entry implicitly **allows** that client to query the resolver, even if no `access-control` line covered it before.
 - If the resolver has a more-specific `access-control:` line *inside* an assigned subnet, clients matching that line get **no** view (Unbound does not inherit views across ACL entries). Assign the narrower range explicitly.
-- CNAME answers are returned as-is; Unbound does not chase the target inside a view, so the client resolves the target itself (normally).
+- CNAME overrides use redirect zones: the owner and otherwise-uncovered subdomains point to the target. Unbound resolves the target upstream, not through local records or override views, so the target must be available upstream.
+- An exact A/AAAA override below a CNAME owner takes precedence; otherwise-uncovered names below that A/AAAA owner fall through to normal records, forwarders and recursion instead of inheriting the CNAME redirect.
 - The Records tab matches IPv6 devices only on an exact `/128` assignment (subnet inheritance is shown for IPv4).
 
 ## Related pages
