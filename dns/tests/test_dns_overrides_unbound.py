@@ -66,6 +66,7 @@ def resolver(tmp_path):
         '    local-data: "target.example.test. 60 IN A 192.0.2.12"\n'
         '    local-data: "target.example.test. 60 IN AAAA 2001:db8::11"\n'
         '    local-data: "alias.example.test. 60 IN A 192.0.2.99"\n'
+        '    local-data: "deep.child.alias.example.test. 60 IN A 192.0.2.77"\n'
     )
     profile = validate_overrides({
         "profiles": [{
@@ -163,3 +164,20 @@ def test_unresolvable_target_does_not_return_a_false_address(resolver):
     status, answers = _query(port, "missing.example.test")
     assert "status: NXDOMAIN" in status
     assert all(answer[1] != "A" for answer in answers)
+
+
+def test_assigned_client_respects_overrides_and_upstream(resolver):
+    """Nested A overrides fall through below their owner, unlike other descendants."""
+    port, _ = resolver
+    status, answers = _query(port, "child.alias.example.test")
+    assert "status: NOERROR" in status
+    assert ("child.alias.example.test.", "A", "192.0.2.20") in answers
+    status, answers = _query(port, "deep.child.alias.example.test")
+    assert "status: NOERROR" in status
+    assert ("deep.child.alias.example.test.", "A", "192.0.2.77") in answers
+    assert all(answer[1] != "CNAME" for answer in answers)
+    status, answers = _query(port, "other.alias.example.test")
+    assert "status: NOERROR" in status
+    assert ("other.alias.example.test.", "CNAME", "target.example.test.") in answers
+    assert {answer[2] for answer in answers if answer[1] == "A"} == {
+        "192.0.2.11", "192.0.2.12"}
