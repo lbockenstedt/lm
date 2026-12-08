@@ -229,6 +229,8 @@ def test_failed_activation_leaves_boot_and_ciphertext_unchanged(install, monkeyp
     assert Path(install.hub.state.system_path).read_bytes() == original
     assert not hsm.enabled() and not install.encryption.hsm_keyring
     assert not any(Path(path).exists() for path in plan["staged"])
+    if failure == "env-replace":
+        assert not Path(plan["target"]).exists()
 
 
 def test_plaintext_or_legacy_critical_store_blocks_activation_before_any_write(install):
