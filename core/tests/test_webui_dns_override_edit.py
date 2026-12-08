@@ -21,7 +21,8 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None,
 
 FUNCTIONS = ["_dnsOverrideQS", "_dnsOverrideFor", "_dnsOverridesView", "_dnsOverrideExact",
              "editDnsOverrideAssignment", "showDnsOverrideAssignModal",
-             "saveDnsOverrideAssignment"]
+             "saveDnsOverrideAssignment", "showDnsOverrideProfileModal",
+             "_dnsOverrideRecordLines"]
 
 OVERRIDES = {
     "profiles": [{"name": "PAVO-DEVICE"}, {"name": "STAGING"}],
@@ -56,11 +57,13 @@ globalThis.loadDNSData = () => {};
 globalThis.openModal = (id, html) => {
     OUT.html = html;
     for (const m of html.matchAll(/id="(dns-ova-[a-z]+)"[^>]*?value="([^"]*)"/g)) fields[m[1]] = { value: m[2] };
-    const sel = html.match(/<select id="dns-ova-profile"[\\s\\S]*?<\\/select>/)[0];
-    const chosen = sel.match(/<option value="([^"]*)" selected/);
-    fields['dns-ova-profile'] = { value: chosen ? chosen[1] : '' };
+    const sel = html.match(/<select id="dns-ova-profile"[\\s\\S]*?<\\/select>/);
+    if (sel) {
+        const chosen = sel[0].match(/<option value="([^"]*)" selected/);
+        fields['dns-ova-profile'] = { value: chosen ? chosen[1] : '' };
+    }
 };
-globalThis.document = { getElementById: id => id === 'dns-override-assign-modal' ? modal : fields[id] };
+globalThis.document = { getElementById: id => id === 'dns-override-assign-modal' ? modal : id === 'dns-override-profile-modal' ? modal : fields[id] };
 globalThis._spokeFetch = async (url, opts) => {
     OUT.fetches.push({ url, method: opts.method, body: JSON.parse(opts.body) });
     return { ok: true, data: { status: 'SUCCESS' } };
@@ -115,3 +118,19 @@ def test_new_assignment_sends_comment_but_no_old_target():
     body = out["fetches"][0]["body"]
     assert body["comment"] == "testing captive portal"
     assert "old_target" not in body
+
+
+def test_show_dns_override_profile_modal_add():
+    """The add-profile dialog explains CNAME redirect behavior."""
+    out = _run("showDnsOverrideProfileModal();")
+    assert "CNAME redirect details" in out["html"]
+    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in out["html"]
+    assert "Add Override Profile" in out["html"]
+
+
+def test_show_dns_override_profile_modal_edit():
+    """The edit-profile dialog explains CNAME redirect behavior."""
+    out = _run("showDnsOverrideProfileModal({ name: 'PAVO-DEVICE', description: 'test', records: [{ name: 'api.example.com', type: 'A', value: '10.1.2.3' }], block: [] });")
+    assert "CNAME redirect details" in out["html"]
+    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in out["html"]
+    assert "Edit Override Profile" in out["html"]
