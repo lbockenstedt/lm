@@ -53,7 +53,7 @@ OVERRIDES_CONF_NAME = "lm-overrides.conf"
 VIEW_PREFIX = "lm-ov-"
 #: Bumped whenever render_unbound's output changes for the same override set,
 #: so workers still serving the old rendering report drift and get re-pushed.
-RENDER_REVISION = 2
+RENDER_REVISION = 3
 
 # Allowed record types and size/TTL limits.
 OVERRIDE_RECORD_TYPES = ("A", "AAAA", "CNAME")
@@ -430,13 +430,40 @@ def render_unbound(clean: Dict[str, Any]) -> str:
             lines.append(f'    local-zone: "{_fqdn(zone)}" always_nxdomain\n')
         # Collect each wildcard's zone once, in order.
         redirect_zones = []
+        # Exact CNAMEs need redirect zones to resolve targets upstream.
+        cname_redirect_zones = []
         for record in profile.get("records") or []:
             zone = _zone_of(record["name"])
-            if zone and zone not in redirect_zones:
-                redirect_zones.append(zone)
-        # Wildcard zones are redirect zones: every name below answers from the apex data.
+            if zone:
+                # Wildcard zone.
+                if zone not in redirect_zones:
+                    redirect_zones.append(zone)
+            elif record["type"] == "CNAME":
+                # Exact-name CNAME: emit a redirect zone for its owner.
+                if record["name"] not in cname_redirect_zones:
+                    cname_redirect_zones.append(record["name"])
+        # Emit redirect zones (wildcards first, then exact CNAME owners).
         for zone in redirect_zones:
             lines.append(f'    local-zone: "{_fqdn(zone)}" redirect\n')
+        for zone in cname_redirect_zones:
+            lines.append(f'    local-zone: "{_fqdn(zone)}" redirect\n')
+        # Collect exact-name A/AAAA owners that fall under a CNAME redirect zone;
+        # those need an explicit transparent zone so their configured child records
+        # continue working (Unbound transparent-view local-data).
+        transparent_zones = []
+        for record in profile.get("records") or []:
+            zone = _zone_of(record["name"])
+            if zone or record["type"] not in ("A", "AAAA"):
+                continue
+            owner = record["name"]
+            # Check if this owner is a proper descendant of any CNAME redirect zone.
+            for cz in cname_redirect_zones:
+                if _under(owner, cz):
+                    if owner not in transparent_zones:
+                        transparent_zones.append(owner)
+                    break
+        for zone in transparent_zones:
+            lines.append(f'    local-zone: "{_fqdn(zone)}" transparent\n')
         # Add each record as local data on its owner (zone apex for wildcards).
         for record in profile.get("records") or []:
             owner = _fqdn(_zone_of(record["name"]) or record["name"])
@@ -473,10 +500,11 @@ def parse_rendered(text: str) -> Dict[str, Any]:
             current = m.group(1)
             views[current], data[current] = [], []
             continue
-        # A local-zone line inside a view: record the zone.
-        m = re.match(r'local-zone:\s*"([^"]+)"', line)
+        # A local-zone line inside a view: record the zone (skip transparent).
+        m = re.match(r'local-zone:\s*"([^"]+)"\s+(\S+)', line)
         if m and current:
-            views[current].append(m.group(1).rstrip(".").lower())
+            if m.group(2) != "transparent":
+                views[current].append(m.group(1).rstrip(".").lower())
             continue
         # A local-data line inside a view: record name and type.
         m = re.match(r'local-data:\s*"(\S+)\s+\d+\s+IN\s+(\w+)', line)
