@@ -1066,3 +1066,65 @@ async def test_openai_routes_accept_friendly_tenant_name_and_emit_gateway_path(m
         hash_headers = {"Authorization": "Bearer " + res_hash.json()["access_token"]}
         assert (await http.get("/api/llm/openai/Lab%20%232/v1/models", headers=hash_headers)).status_code == 200
         assert (await http.get("/api/llm/openai/Lab%20%232/v1/models", headers=headers)).status_code == 200
+
+
+@pytest.mark.parametrize(("message", "tools", "expected_content", "expect_calls"), [
+    ({"role": "assistant", "content": "\n\nOK", "thinking": "chain of thought"}, [], "\n\nOK", False),
+    ({"role": "assistant", "content": "OK", "thinking": None}, [], "OK", False),
+    ({"role": "assistant", "content": "OK", "thinking": ""}, [], "OK", False),
+    ({"role": "assistant", "content": "", "thinking": "plan",
+      "tool_calls": [{"function": {"name": "lookup", "arguments": {"key": "v"}}}]}, [TOOL], None, True),
+    ({"role": "assistant", "content": "  <think>step 1\nstep 2</think>\nOK"}, [], "OK", False),
+    ({"role": "assistant", "content": "<think>plan</think>\n",
+      "tool_calls": [{"function": {"name": "lookup", "arguments": {"key": "v"}}}]}, [TOOL], None, True),
+])
+def test_openai_message_drops_reasoning_thinking_without_leaking(message, tools, expected_content, expect_calls):
+    """Reasoning models emitting thinking or leading <think> still return clean OpenAI messages."""
+    result = {"done": True, "done_reason": "stop", "model": JOB["model"], "message": message}
+    answer = openai_message(result, JOB["model"], tools)
+    assert "thinking" not in answer
+    assert answer["role"] == "assistant"
+    assert answer["content"] == expected_content
+    assert bool(answer.get("tool_calls")) is expect_calls
+    assert valid_reply(answer, tools)
+
+
+@pytest.mark.parametrize("bad_message", [
+    {"role": "assistant", "content": "", "thinking": "only thought, no answer"},
+    {"role": "assistant", "content": "   ", "thinking": "whitespace answer only"},
+    {"role": "assistant", "content": "<think>only thought</think>   "},
+    {"role": "assistant", "content": "OK", "thinking": 123},
+    {"role": "assistant", "content": "OK", "thinking": ["list"]},
+    {"role": "assistant", "content": "OK", "thinking": {"nested": "dict"}},
+    {"role": "assistant", "content": "OK", "thinking": True},
+])
+def test_openai_message_rejects_empty_or_malformed_thinking(bad_message):
+    """Thinking alone never counts as an answer, and non-string thinking is rejected."""
+    result = {"done": True, "done_reason": "stop", "model": JOB["model"], "message": bad_message}
+    with pytest.raises(ValueError):
+        openai_message(result, JOB["model"], [])
+
+
+def test_chat_worker_accepts_reasoning_model_thinking_field(monkeypatch):
+    """LlmSpoke LLM_CHAT succeeds when Ollama returns message.thinking (e.g. deepseek-r1:70b)."""
+    from agent.src import llm_spoke
+
+    def request(path, body=None, timeout=None):
+        """Return pinned inventory and a deepseek-r1 style reply with thinking."""
+        if path == "/api/version":
+            return {"version": "0.40.16"}
+        if path == "/api/tags":
+            return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
+        return {"done": True, "done_reason": "stop", "model": JOB["model"],
+                "prompt_eval_count": 12, "eval_count": 34,
+                "message": {"role": "assistant", "content": "\n\nOK", "thinking": "internal reasoning"}}
+
+    monkeypatch.setattr(llm_spoke, "ollama_request", request)
+    worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
+    worker._service_started = True
+    result = asyncio.run(worker.handle_command("LLM_CHAT", {
+        "model": JOB["model"], "digest": DIGEST, "chat": CHAT}))
+    assert result["status"] == "SUCCESS"
+    assert result["message"] == {"role": "assistant", "content": "\n\nOK"}
+    assert "thinking" not in result["message"]
+    assert result["metrics"] == {"prompt_eval_count": 12, "eval_count": 34}
