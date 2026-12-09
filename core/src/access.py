@@ -37,6 +37,7 @@ import logging
 import os
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from simulations.tenant_filter import (filter_items_by_prefixes,
                                        filter_firewall_rules, filter_record_by_prefixes,
@@ -1456,6 +1457,85 @@ def push_tenant_key(hub, tenant_id) -> str:
     except ValueError:
         logger.warning("tenant id %r names several tenants; not synced", tid)
         return ""
+
+
+def resolve_openai_tenant(state, raw_tenant) -> str | None:
+    """Resolve an OpenAI LLM gateway ``{tenant}`` segment to a canonical tenant ID.
+
+    Accepts either a canonical/case-matched tenant ID or a unique tenant display
+    name (case- and surrounding-whitespace-insensitive). Fails closed (returns
+    ``None``) on blank inputs, ambiguous IDs, duplicate friendly names, or the
+    Shared tenant. Tenant IDs always take precedence over friendly names so one
+    tenant's display name can never hijack or shadow another tenant's ID.
+    """
+    # Reject missing state or blank/non-string tenant segments immediately.
+    if state is None or not isinstance(raw_tenant, str) or not raw_tenant.strip():
+        return None
+    tenants = (getattr(state, "tenant_state", None) or {}).get("tenants") or {}
+    tenant_key = getattr(state, "tenant_key", None)
+    get_tenant = getattr(state, "get_tenant", None)
+    # 1. Try canonical/case-insensitive tenant ID lookup first (IDs beat display names).
+    if callable(tenant_key) and (hasattr(state, "tenant_state") or not callable(get_tenant)):
+        try:
+            key = tenant_key(raw_tenant)
+        except ValueError:
+            return None
+        if key is not None:
+            rec = tenants.get(key) if isinstance(tenants, dict) else None
+            if tenant_is_shared(key) or (isinstance(rec, dict) and rec.get("shared")):
+                return None
+            return key
+    # 2. Fall back to get_tenant for lightweight test stubs without tenant_state.
+    if callable(get_tenant):
+        rec = get_tenant(raw_tenant)
+        if rec:
+            if tenant_is_shared(raw_tenant) or (isinstance(rec, dict) and rec.get("shared")):
+                return None
+            return raw_tenant
+    # 3. Match a unique display name across stored tenants; fail closed on duplicates or Shared.
+    if not isinstance(tenants, dict):
+        return None
+    wanted = raw_tenant.strip().casefold()
+    matches = [
+        tid for tid, rec in tenants.items()
+        if isinstance(rec, dict) and isinstance(rec.get("name"), str)
+        and rec["name"].strip().casefold() == wanted
+    ]
+    if len(matches) != 1:
+        return None
+    tid = str(matches[0])
+    rec = tenants[matches[0]]
+    if tenant_is_shared(tid) or rec.get("shared"):
+        return None
+    return tid
+
+
+def openai_gateway_path(state, tenant_id) -> str | None:
+    """Return the friendly-name OpenAI gateway base path for ``tenant_id``, or None.
+
+    Returns ``/api/llm/openai/<encoded-name>/v1`` only when the tenant's display
+    name is non-empty, contains no path/query/fragment/control characters, and
+    resolves uniquely back to ``tenant_id`` via :func:`resolve_openai_tenant`.
+    """
+    # Require a concrete non-Shared tenant record.
+    if state is None or not isinstance(tenant_id, str) or not tenant_id.strip():
+        return None
+    get_tenant = getattr(state, "get_tenant", None)
+    rec = get_tenant(tenant_id) if callable(get_tenant) else None
+    if not isinstance(rec, dict) or rec.get("shared") or tenant_is_shared(tenant_id):
+        return None
+    # Validate the display name is URL-safe and round-trips uniquely back to tenant_id.
+    name = rec.get("name")
+    if not isinstance(name, str):
+        return None
+    clean = name.strip()
+    if (not clean or clean in (".", "..")
+            or any(ch in clean for ch in ("/", "\\", "%", "?", "#"))
+            or any(ord(ch) < 32 for ch in clean)):
+        return None
+    if resolve_openai_tenant(state, clean) != tenant_id:
+        return None
+    return f"/api/llm/openai/{quote(clean, safe='')}/v1"
 
 
 def drop_blank_grants(user):

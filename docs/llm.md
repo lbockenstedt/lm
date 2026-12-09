@@ -103,12 +103,24 @@ API **Bearer access token**, not an AB certificate or a browser cookie. Use
 HTTPS and the hub's verified certificate. Ordinary `/auth/token` access tokens
 expire after four hours and rotate through `/auth/token/refresh`.
 
+The `{tenant}` path segment (and the `tenant` field in `POST /auth/token/llm`)
+accepts either a concrete non-Shared tenant ID or that tenant's unique display
+name (case- and surrounding-whitespace-insensitive; URL-encode spaces, e.g.
+`Acme%20Lab`). Tenant IDs take precedence over display names. Duplicate display
+names and the Shared tenant fail closed; if a tenant is renamed or another
+tenant adopts the same display name, friendly URLs stop resolving (401/403)
+while the canonical tenant ID keeps working. The UI omits the friendly base URL
+when a tenant's display name is ambiguous, `.` / `..`, or contains `/`, `\`,
+`%`, `?`, `#`, or control characters.
+
 Under **Settings → API Tokens**, select **Create LLM key**, choose an
 authorized concrete non-Shared tenant and optionally name the key. An
 interactive, non-impersonating user with full access to the tenant can also
 call `POST /auth/token/llm` with `tenant` and `name`. The non-expiring key works
-only on that tenant's LLM models and chat routes. It is shown once; store it
-securely. Revoke it from the API Tokens list.
+only on that tenant's LLM models and chat routes. It is shown once alongside
+the ready-to-copy OpenAI-compatible base URL (when the tenant has a unique,
+URL-safe display name); store the key securely. Revoke it from the API Tokens
+list.
 
 The key's hash is stored in the enabled Azure or OCI vault, or
 Fernet-encrypted on the hub when no cloud vault is enabled. No human vault
