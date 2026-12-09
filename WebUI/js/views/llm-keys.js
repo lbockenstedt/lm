@@ -5,9 +5,17 @@ import { createView, delegate } from '../core/view.js';
 // Draw a one-time key only in the current page; never log or persist it.
 function controls(s) {
     const options = s.tenants.map(t => safeHtml`<option value="${t.id}" ${t.id === s.tenant ? 'selected' : ''}>${t.name}</option>`);
-    const key = s.token ? safeHtml`<div class="rounded-md border border-green-300 bg-green-50 p-4 text-xs">
-        <p class="font-bold text-green-800">Copy this LLM key now; it will not be shown again.</p>
-        <code class="block break-all bg-white border border-slate-200 rounded px-2 py-1 mt-1">${s.token}</code>
+    const origin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : '';
+    const gatewayUrl = s.openaiPath ? `${origin}${s.openaiPath}` : '';
+    const key = s.token ? safeHtml`<div class="rounded-md border border-green-300 bg-green-50 p-4 text-xs space-y-2">
+        <div>
+            <p class="font-bold text-green-800">Copy this LLM key now; it will not be shown again.</p>
+            <code class="block break-all bg-white border border-slate-200 rounded px-2 py-1 mt-1">${s.token}</code>
+        </div>
+        ${gatewayUrl ? safeHtml`<div>
+            <p class="font-bold text-green-800">OpenAI-compatible base URL</p>
+            <code class="block break-all bg-white border border-slate-200 rounded px-2 py-1 mt-1">${gatewayUrl}</code>
+        </div>` : safeHtml`<p class="text-slate-600">Give this tenant a unique URL-safe name to show a friendly gateway URL.</p>`}
     </div>` : '';
     const reset = s.admin ? safeHtml`<button type="button" data-action="reset"
         class="text-xs text-red-600 hover:text-red-700 font-medium" ${s.busy ? 'disabled' : ''}
@@ -36,7 +44,7 @@ function controls(s) {
 async function renderLlmKeys(id) {
     const root = document.getElementById(id);
     if (!root) return;
-    const state = { tenants: [], tenant: '', name: '', token: '', busy: false, error: '',
+    const state = { tenants: [], tenant: '', name: '', token: '', openaiPath: '', busy: false, error: '',
         admin: typeof isAdmin === 'function' && isAdmin() };
     const view = createView({ el: root, state, render: controls });
     const current = () => document.getElementById(id) === root && root.isConnected;
@@ -50,14 +58,19 @@ async function renderLlmKeys(id) {
         create: async () => {
             if (state.busy || !state.tenant) return;
             const name = state.name;
-            state.busy = true; state.error = ''; state.token = ''; refresh();
+            state.busy = true; state.error = ''; state.token = ''; state.openaiPath = ''; refresh();
             try {
                 const data = await apiJson('/auth/token/llm', {
                     method: 'POST', credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ tenant: state.tenant, name }),
                 });
-                if (current()) { state.token = data.access_token; state.name = ''; loadApiTokens(); }
+                if (current()) {
+                    state.token = data.access_token;
+                    state.openaiPath = typeof data.openai_path === 'string' ? data.openai_path : '';
+                    state.name = '';
+                    loadApiTokens();
+                }
             } catch (e) {
                 if (current()) state.error = `Could not create LLM key: ${e.message || e}`;
             } finally { state.busy = false; refresh(); }
@@ -67,7 +80,7 @@ async function renderLlmKeys(id) {
             if (state.busy || typeof showConfirmToast !== 'function') return;
             if (!await showConfirmToast('Revoke ALL LLM keys and rebind key storage? Every LLM client must be reconfigured.')) return;
             if (!current()) return;
-            state.busy = true; state.error = ''; state.token = ''; refresh();
+            state.busy = true; state.error = ''; state.token = ''; state.openaiPath = ''; refresh();
             try {
                 await apiJson('/auth/token/llm/reset', {
                     method: 'POST', credentials: 'same-origin',

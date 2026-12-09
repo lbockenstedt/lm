@@ -979,3 +979,90 @@ def test_default_cli_tools_round_trip_through_adapter(monkeypatch, tmp_path):
         server.should_exit = True
         thread.join(timeout=10)
         listener.close()
+
+
+@pytest.mark.asyncio
+async def test_openai_routes_accept_friendly_tenant_name_and_emit_gateway_path(monkeypatch, tmp_path):
+    """OpenAI gateway routes and LLM key issuance work with unique tenant display names."""
+    import httpx
+    import api as api_mod
+    from test_auth_session_security import _build
+
+    for attr in ("_durable_enabled", "_durable_store", "_normal_store", "_durable_lock", "_identity_lock"):
+        monkeypatch.setattr(api_tokens, attr, getattr(api_tokens, attr))
+    monkeypatch.setattr(api_tokens, "_access", {})
+    monkeypatch.setattr(api_tokens, "_refresh", {})
+    user = {"auth_type": "local", "password_hash": api_mod._hash_password("test-password"),
+            "permissions": {"edit": True}, "tenants": ["t-acme", "t-dup-1", "t-hash"], "protected": False}
+    client, hub = _build(users={"fixture": user}, tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {
+        "t-acme": {"name": "Acme Lab"},
+        "t-other": {"name": "Other Lab"},
+        "t-dup-1": {"name": "Duplicate"},
+        "t-dup-2": {"name": "duplicate"},
+        "t-hash": {"name": "Lab #2"},
+        "shared": {"name": "Shared", "shared": True},
+    }}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    hub.llm_pool = SimpleNamespace(
+        complete=AsyncMock(return_value={
+            "status": "SUCCESS", "model": JOB["model"],
+            "message": {"role": "assistant", "content": "ok"}}),
+        _job_models=lambda job: [{"model": JOB["model"], "digest": DIGEST}] if job.get("task") == "coding" else [],
+    )
+    hub.state.get_global_config = lambda: {"llm_task_models": {"coding": [{"model": JOB["model"], "digest": DIGEST}]}}
+
+    await api_tokens.start_durable(hub)
+    transport = httpx.ASGITransport(app=client.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+        # Regular bearer token works via URL-encoded friendly name and canonical ID, denies foreign/ambiguous/shared.
+        issued = await http.post("/auth/token", json={"username": "fixture", "password": "test-password", "name": "cli"})
+        assert issued.status_code == 200
+        headers = {"Authorization": "Bearer " + issued.json()["access_token"]}
+        payload = {"model": "task:coding", **CHAT}
+
+        assert (await http.get("/api/llm/openai/Acme%20Lab/v1/models", headers=headers)).status_code == 200
+        assert (await http.post("/api/llm/openai/acme%20lab/v1/chat/completions", json=payload, headers=headers)).status_code == 200
+        assert hub.llm_pool.complete.await_args.args[0] == "t-acme"
+        assert (await http.get("/api/llm/openai/Other%20Lab/v1/models", headers=headers)).status_code == 403
+        assert (await http.get("/api/llm/openai/Duplicate/v1/models", headers=headers)).status_code == 403
+        assert (await http.get("/api/llm/openai/Shared/v1/models", headers=headers)).status_code == 403
+
+        # Interactive POST /auth/token/llm accepts friendly name and returns canonical tenant + openai_path.
+        sid = "sess-friendly"
+        api_mod._sessions[sid] = {
+            "user_id": "fixture",
+            "user": {"user_id": "fixture", "tenants": ["t-acme", "t-dup-1", "t-hash"], "permissions": {"edit": True}},
+            "expires": time.time() + 300,
+        }
+        try:
+            res_ok = await http.post("/auth/token/llm", json={"tenant": "Acme Lab", "name": "cli-llm"},
+                                     cookies={"lm_session": sid})
+            assert res_ok.status_code == 200
+            body_ok = res_ok.json()
+            assert body_ok["tenant"] == "t-acme"
+            assert body_ok["openai_path"] == "/api/llm/openai/Acme%20Lab/v1"
+
+            res_dup = await http.post("/auth/token/llm", json={"tenant": "t-dup-1", "name": "dup-llm"},
+                                      cookies={"lm_session": sid})
+            assert res_dup.status_code == 200
+            assert res_dup.json()["openai_path"] is None
+
+            res_hash = await http.post("/auth/token/llm", json={"tenant": "t-hash", "name": "hash-llm"},
+                                       cookies={"lm_session": sid})
+            assert res_hash.status_code == 200
+            assert res_hash.json()["openai_path"] is None
+        finally:
+            api_mod._sessions.pop(sid, None)
+
+        llm_headers = {"Authorization": "Bearer " + body_ok["access_token"]}
+        assert (await http.get("/api/llm/openai/Acme%20Lab/v1/models", headers=llm_headers)).status_code == 200
+        assert (await http.post("/api/llm/openai/Acme%20Lab/v1/chat/completions", json=payload, headers=llm_headers)).status_code == 200
+        assert (await http.get("/api/llm/openai/t-acme/v1/models", headers=llm_headers)).status_code == 200
+        assert (await http.get("/api/llm/openai/Other%20Lab/v1/models", headers=llm_headers)).status_code == 401
+        assert (await http.get("/api/llm/openai/Duplicate/v1/models", headers=llm_headers)).status_code == 401
+
+        # Encoded '#' in tenant name works for both regular and LLM keys because bearer_session reads ASGI scope["path"].
+        hash_headers = {"Authorization": "Bearer " + res_hash.json()["access_token"]}
+        assert (await http.get("/api/llm/openai/Lab%20%232/v1/models", headers=hash_headers)).status_code == 200
+        assert (await http.get("/api/llm/openai/Lab%20%232/v1/models", headers=headers)).status_code == 200

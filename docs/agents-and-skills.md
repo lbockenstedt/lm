@@ -10,9 +10,10 @@ Claude and AppBuilder) working the same way:
 
 | Kind | What it is | Lives in (edit here only) |
 | :--- | :--- | :--- |
-| **Fleet rules** | The rules every change must follow, with an enforcement map. | `lm/.github/fleet-rules.md` |
+| **Fleet rules** | The engineering & process rules every change must follow, with an enforcement map. | `lm/.github/fleet-rules.md` |
+| **AI operating rules** | Generic harness-agnostic coordination, local-first routing, safety exceptions, and pre-push review rules. | `lm/.github/ai-rules.md` |
 | **Agents** | A specialist persona and checklist for one kind of work, e.g. "spoke integration" or "tenant scope audit". | `lm/.github/agents/<name>.agent.md` |
-| **Skills** | A step-by-step recipe for one repeatable change, e.g. "add a vault secret field". | `lm/.claude/skills/<name>/SKILL.md` (+ optional `reference.md`) |
+| **Skills** | A step-by-step recipe for one repeatable change, e.g. "add a vault secret field". | `lm/.claude/skills/<name>/SKILL.md` (registered in `.agents/skills.json`) |
 
 An agent says *how to think* about an area and which skills to follow. A
 skill says *exactly which files to touch, in what order*, and how to test.
@@ -23,13 +24,18 @@ skill says *exactly which files to touch, in what order*, and how to test.
 owns. On every lm `dev` push that changes them, `sync-fleet-files.yml` runs
 `.github/scripts/sync_fleet_files.py`, which:
 
-- copies `.github/fleet-rules.md`, `.github/agents/`, `.claude/skills/` and
-  the AI spend gate (`.github/hooks/`, `.github/ai-budget.json`), the
-  model policy (`.github/model-policy.json`) and the Copilot instructions
-  (`.github/copilot-instructions.md`) and the promotion scripts (`.github/scripts/promote.sh`, `bump_version.py`,
-  `promotion_selftest.sh`; repos ran stale hand-copied versions) into each repo, removing files lm no longer has (except a repo's own `<repo>-*`
+- copies `.github/fleet-rules.md`, `.github/ai-rules.md`, `.github/agents/`,
+  `.claude/skills/`, `.agents/skills.json`, the AI spend gate (`.github/hooks/`,
+  `.github/ai-budget.json`), the model policy (`.github/model-policy.json`),
+  and the promotion scripts (`.github/scripts/promote.sh`, `bump_version.py`,
+  `promotion_selftest.sh`; repos ran stale hand-copied versions) into each
+  repo, removing files lm no longer has (except a repo's own `<repo>-*`
   agents and skills);
-- writes the rules into each repo's `AGENTS.md`, between the
+- generates `.github/copilot-instructions.md` and `.agents/rules/ai-rules.md`
+  byte-identical to `.github/ai-rules.md` in `lm` and every fleet repo
+  (checked by `check_twins.py`), so there is only one source of truth and
+  each harness loads the rules exactly once;
+- writes the fleet rules into each repo's `AGENTS.md`, between the
   `fleet-rules:begin` and `fleet-rules:end` markers, so any tool that
   auto-loads `AGENTS.md` sees them. The rest of `AGENTS.md` holds that repo's
   own facts and is never touched.
@@ -41,12 +47,13 @@ in place instead of in lm. Run the sync locally with:
 
 ## Who uses them
 
-- **GitHub Copilot (CLI, VS Code, coding agent)** loads `AGENTS.md` (and so
-  the rules) automatically. Pick an agent with `/agent`, or let Copilot pick
-  one by its description. Skills are used automatically when they match.
-- **Claude Code, Codex, Cursor and others** read `AGENTS.md`. Point Claude at
-  it with a personal `CLAUDE.md` containing `@AGENTS.md`; the fleet ships no
-  `CLAUDE.md`, so nothing is loaded twice.
+- **Interactive AI harnesses** all load the same two canonical rule files
+  exactly once without double-loading: `AGENTS.md` (fleet rules) and
+  `.github/ai-rules.md` (operating rules, mirrored automatically to
+  `.github/copilot-instructions.md` and `.agents/rules/ai-rules.md`). The
+  fleet intentionally ships no `CLAUDE.md` or `GEMINI.md` so no harness loads
+  the same rules twice. Skills are discovered from `.claude/skills/` and
+  `.agents/skills.json`; specialist checklists live in `.github/agents/`.
 - **AppBuilder** reads `.github/fleet-rules.md` into every fix, build and
   review prompt (`fleet_checks.rules_text()`), and loads lm's skills and
   agents (`skills_loader`).
@@ -210,12 +217,12 @@ ladder. It is fleet-owned (edit only in lm) and synced to every repo.
 Who reads it:
 
 - **CLI**: straight from the repo, with no installer. The coordinator rules
-  are `.github/copilot-instructions.md`, and the `cloud-coder*` agents in
-  `.github/agents` pin each rung's model (`.github/tests/test_model_policy.py`
-  checks they match the policy). Both are fleet-owned and synced like the
-  rules. The optional `scripts/copilot-setup/install.sh` copies only the
-  coordinator model and effort into `~/.copilot/settings.json`
-  (`scripts/copilot-setup/README.md`).
+  live in `.github/ai-rules.md` (mirrored to harness loaders automatically),
+  and the `cloud-coder*` agents in `.github/agents` pin each rung's model
+  (`.github/tests/test_model_policy.py` checks they match the policy). Both are
+  fleet-owned and synced like the rules. The optional
+  `scripts/copilot-setup/install.sh` copies only the coordinator model and
+  effort into `~/.copilot/settings.json` (`scripts/copilot-setup/README.md`).
 - **AB**: fixes walk `coding.ladder` (Settings → Fix model ladder,
   `FIX_MODEL_LADDER`, on by default; see `ab/docs/ab.md`, "Fix model
   ladder"). AB's review panels still seat several reviewers through
