@@ -9,9 +9,9 @@ from api import (
     get_netbox_spoke, get_tenant_scoping, logger, os, secrets, time,
 )
 # Tenant access checks and RBAC (group + per-user) effective-permission resolution.
-from access import (check_tenant_access, granted_tenants, read_scope,
-                    resolve_effective_permissions, session_effective_tenant,
-                    tenant_is_shared, write_scope)
+from access import (check_tenant_access, granted_tenants, openai_gateway_path,
+                    read_scope, resolve_effective_permissions, resolve_openai_tenant,
+                    session_effective_tenant, tenant_is_shared, write_scope)
 # One-time RSA key exchange so the browser never sends the password in clear text.
 from security import login_crypto
 # Resolves a user's password hash, including hashes held in the credential store.
@@ -363,8 +363,11 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400, detail="tenant is required")
         name = str(data.get("name") or "LLM key")[:64]
 
+        resolved_tenant = None
+
         def authorize(bound_tenant):
             """Use current permissions and require full access to the bound tenant."""
+            nonlocal resolved_tenant
             current = _session_user(request)
             if (not current or current.get("api_token") or current.get("impersonator")
                     or current.get("user_id") != user_id):
@@ -375,6 +378,7 @@ def register(app, hub, ctx):
             snap = _user_snapshot(hub, user_id, user)
             if not _llm_tenant_allowed(hub, snap, bound_tenant):
                 raise HTTPException(status_code=403, detail="Full access to the selected tenant is required")
+            resolved_tenant = bound_tenant
             return user_id, snap
 
         try:
@@ -385,9 +389,12 @@ def register(app, hub, ctx):
         except (OSError, RuntimeError, ValueError) as exc:
             logger.exception("Unable to persist LLM API key")
             raise HTTPException(status_code=503, detail="LLM key storage is unavailable") from exc
+        bound_id = resolved_tenant or resolve_openai_tenant(hub.state, tenant)
         logger.info("Issued LLM API key '%s' for user %s", name, user_id)
         return JSONResponse({"token_type": "Bearer", "access_token": token,
-                             "tenant": hub.state.tenant_key(tenant), "expires_in": None},
+                             "tenant": bound_id,
+                             "openai_path": openai_gateway_path(hub.state, bound_id),
+                             "expires_in": None},
                             headers={"Cache-Control": "no-store"})
 
     # List the caller's own API tokens.
