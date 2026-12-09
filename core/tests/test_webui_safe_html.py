@@ -52,7 +52,7 @@ def test_values_are_escaped_and_nesting_is_not_reescaped():
 def test_llm_key_controls_issue_and_confirm_reset():
     module = (WEBUI / "js" / "views" / "llm-keys.js").as_uri()
     out = _run(f"""
-        globalThis.window = {{}};
+        globalThis.window = {{location: {{origin: 'https://hub.example'}}}};
         globalThis.lmViews = {{}};
         const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
         globalThis.document = {{getElementById: id => id === 'llm-key-controls' ? root : null}};
@@ -62,10 +62,11 @@ def test_llm_key_controls_issue_and_confirm_reset():
         let confirm = false;
         globalThis.showConfirmToast = async () => confirm;
         const calls = [];
+        let openaiPath = '/api/llm/openai/%3CLab%20A%3E/v1';
         globalThis.apiJson = async (url, opts = {{}}) => {{
             calls.push([url, opts.body || null]);
             if (url.endsWith('/tenants')) return {{tenants: [{{id: 'lab-a', name: '<Lab A>'}}]}};
-            if (url === '/auth/token/llm') return {{access_token: 'synthetic-key'}};
+            if (url === '/auth/token/llm') return {{access_token: 'synthetic-key', openai_path: openaiPath}};
             return {{status: 'ok'}};
         }};
         await import({json.dumps(module)});
@@ -76,13 +77,17 @@ def test_llm_key_controls_issue_and_confirm_reset():
         const selected = root.innerHTML.includes('value="lab-a" selected');
         await root._lmActions.create();
         const shown = root.innerHTML.includes('synthetic-key');
+        const urlShown = root.innerHTML.includes('https://hub.example/api/llm/openai/%3CLab%20A%3E/v1');
+        openaiPath = null;
+        await root._lmActions.create();
+        const hintShown = root.innerHTML.includes('unique URL-safe name') && !root.innerHTML.includes('https://hub.example/api/llm/openai');
         await root._lmActions.reset();
         const refused = calls.filter(c => c[0].endsWith('/reset')).length === 0;
         confirm = true;
         await root._lmActions.reset();
-        console.log(JSON.stringify({{escaped, selected, shown, refused,
+        console.log(JSON.stringify({{escaped, selected, shown, urlShown, hintShown, refused,
             cleared: !root.innerHTML.includes('synthetic-key'), calls}}));
     """)
-    assert out["escaped"] and out["selected"] and out["shown"] and out["refused"] and out["cleared"]
+    assert out["escaped"] and out["selected"] and out["shown"] and out["urlShown"] and out["hintShown"] and out["refused"] and out["cleared"]
     assert out["calls"][1] == ["/auth/token/llm", '{"tenant":"lab-a","name":"CLI"}']
-    assert out["calls"][2] == ["/auth/token/llm/reset", '{"revoke_all_llm_keys":true}']
+    assert out["calls"][3] == ["/auth/token/llm/reset", '{"revoke_all_llm_keys":true}']

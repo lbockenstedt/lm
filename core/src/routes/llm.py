@@ -10,8 +10,8 @@ import uuid
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from access import (read_scope, request_effective_tenant, safe_external_url, same_tenant,
-                    tenant_is_shared, write_scope)
+from access import (read_scope, request_effective_tenant, resolve_openai_tenant,
+                    safe_external_url, same_tenant, tenant_is_shared, write_scope)
 import api_tokens
 import instance_vault
 from llm_chat import MAX_CHAT_BYTES, SchemaValidatorUnavailable, native_request
@@ -285,7 +285,10 @@ def register(app, hub, ctx):
         session = api_tokens.bearer_session(request)
         if session is None:
             raise HTTPException(401, "A valid user API bearer token is required")
-        return scoped_tenant(request, tenant, run=run, session=session)
+        resolved = resolve_openai_tenant(hub.state, tenant)
+        if resolved is None:
+            raise HTTPException(403, "Select a tenant you can access")
+        return scoped_tenant(request, resolved, run=run, session=session)
 
     def openai_error(message, status=400, code="invalid_request"):
         """Return a content-free OpenAI-style failure without echoing input."""

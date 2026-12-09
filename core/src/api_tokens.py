@@ -37,8 +37,8 @@ import time
 # Type hints only.
 from typing import Optional, Tuple
 
-# Drops blank tenant grants from a stored user snapshot.
-from access import drop_blank_grants, same_tenant
+# Drops blank tenant grants from a stored user snapshot and resolves LLM gateway tenants.
+from access import drop_blank_grants, resolve_openai_tenant
 
 # One named logger so API-token messages can be filtered together.
 logger = logging.getLogger("APITokens")
@@ -211,20 +211,22 @@ def bearer_session(request):
             return None
     expiry = rec.get("expires", 0)
     if rec.get("scope") == "llm":
-        path = getattr(getattr(request, "url", None), "path", "")
+        # Prefer ASGI scope["path"] so decoded '#' or '?' in a tenant name are not truncated by URL splitting.
+        scope = getattr(request, "scope", None)
+        path = (scope.get("path") if isinstance(scope, dict) and isinstance(scope.get("path"), str)
+                else getattr(getattr(request, "url", None), "path", ""))
         match = re.fullmatch(r"/api/llm/openai/([^/]+)/v1/(?:models|chat/completions)", path)
         tenant = rec.get("llm_tenant")
-        if (not match or not isinstance(tenant, str) or not tenant.strip()
-                or not same_tenant(match.group(1), tenant)):
+        if not match or not isinstance(tenant, str) or not tenant.strip():
             return None
         if _durable_store is None:
             return None
         try:
             bound = _durable_store.hub.state.tenant_key(tenant)
-            requested = _durable_store.hub.state.tenant_key(match.group(1))
         except ValueError:
             return None
-        if bound is None or requested != bound:
+        requested = resolve_openai_tenant(_durable_store.hub.state, match.group(1))
+        if bound is None or requested is None or requested != bound:
             return None
         if expiry is not None and (type(expiry) not in (int, float) or expiry < time.time()):
             return None
@@ -552,11 +554,14 @@ async def issue_llm_key_durable(hub, authorize, tenant, name=""):
     async with _identity_lock:
         # Resolve and authorize under the lock so tenant changes cannot race issuance.
         try:
-            tenant = hub.state.tenant_key(tenant)
+            resolved = hub.state.tenant_key(tenant)
         except ValueError as exc:
             raise InvalidLLMTenant("LLM key tenant is ambiguous") from exc
-        if tenant is None:
+        if resolved is None:
+            resolved = resolve_openai_tenant(hub.state, tenant)
+        if resolved is None:
             raise InvalidLLMTenant("LLM key tenant does not exist")
+        tenant = resolved
         user_id, user = authorize(tenant)
         return await _durable_mutate(hub, mint)
 

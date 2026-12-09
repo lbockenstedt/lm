@@ -168,7 +168,7 @@ intent is UNKNOWN and names the cause: `promote.sh` reported no `unit_sha`,
 `git rev-list` failed, or it found no commit between the target and the unit.
 
 **Fleet-owned files never stall a promotion.** `sync-fleet-files.yml` copies the files in `twins.json`
-(`fleet-rules.md`, `copilot-instructions.md`, the promotion scripts, `ai-budget.json`, `model-policy.json`, `.github/agents/`,
+(`fleet-rules.md`, `ai-rules.md`, generated `copilot-instructions.md` and `.agents/rules/ai-rules.md`, `.agents/skills.json`, the promotion scripts, `ai-budget.json`, `model-policy.json`, `.github/agents/`,
 `.github/hooks/`, `.claude/skills/`) onto dev and onto qa/main separately, so the merge often sees the same
 file added on both sides (add/add). `promote.sh` resolves a conflict in those paths to the source branch's
 copy, as it pins `VERSION`, on a forward promotion only (dev to qa, qa to main). In `AGENTS.md`, a conflict only inside the fleet-rules block takes the source's block (the rest is merged
@@ -191,10 +191,11 @@ starts CI.
 
 ## Rules, agents and skills sync (`sync-fleet-files.yml`)
 
-On an lm `dev` push that changes `.github/fleet-rules.md`, `.github/agents/`,
+On an lm `dev` push that changes `.github/fleet-rules.md`, `.github/ai-rules.md`,
+`.agents/skills.json`, `.agents/rules/ai-rules.md`, `.github/agents/`,
 `.claude/skills/`, the AI spend gate (`.github/hooks/`,
 `.github/ai-budget.json`), the model policy (`.github/model-policy.json`),
-the Copilot instructions (`.github/copilot-instructions.md`) or the `fleet`
+generated `.github/copilot-instructions.md` or the `fleet`
 section of `twins.json`, this
 workflow runs
 `.github/scripts/sync_fleet_files.py`. The script copies those files to every
