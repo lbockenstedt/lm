@@ -119,6 +119,7 @@ def check_fleet(twins, repo, root, branch):
         return out
     src = fleet["source"]
     rels = list(fleet.get("files", []))
+    rels += [g["target"] for g in fleet.get("generated", []) if g.get("target")]
     # Directory entries: this repo's copies of lm's files (not its own "<repo>-*").
     for d in fleet.get("dirs", []):
         for base, _dirs, names in os.walk(os.path.join(root, d)):
