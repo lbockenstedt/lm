@@ -7,6 +7,7 @@ import uuid
 MAX_CHAT_BYTES = 192 * 1024
 MAX_REPLY_BYTES = 256 * 1024
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
 SCHEMA_TYPES = {"null", "boolean", "object", "array", "number", "integer", "string"}
 SCHEMA_KEYS = {"type", "properties", "required", "items", "description", "enum",
                "anyOf", "additionalProperties"}
@@ -238,7 +239,13 @@ def openai_message(result, model, tools):
         raise ValueError("invalid completion")
     message = result.get("message")
     if (not isinstance(message, dict) or message.keys() - {"role", "content", "tool_calls", "thinking"}
-            or message.get("role") != "assistant" or message.get("thinking")):
+            or message.get("role") != "assistant"):
+        raise ValueError("invalid completion")
+    # Reasoning models (e.g. deepseek-r1) may still emit chain-of-thought in
+    # message["thinking"] or a leading <think> block even when think=False is set.
+    # Validate thinking as an optional string and drop it; never forward it to callers.
+    thinking = message.get("thinking")
+    if thinking is not None and not isinstance(thinking, str):
         raise ValueError("invalid completion")
     content = message.get("content", "")
     calls = message.get("tool_calls", [])
@@ -246,6 +253,7 @@ def openai_message(result, model, tools):
         raise ValueError("invalid completion")
     if "\ufffd" in content or any(0xD800 <= ord(c) <= 0xDFFF for c in content):
         raise ValueError("invalid completion")
+    content = _THINK.sub("", content, count=1)
     # Generate stable per-response IDs, and forward only advertised tool names.
     names = {tool["function"]["name"] for tool in tools}
     converted = []
