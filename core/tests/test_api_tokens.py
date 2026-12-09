@@ -813,3 +813,76 @@ async def test_backend_change_disables_bearer_without_local_fallback(tmp_path):
     assert api_tokens.bearer_session(_llm_req(key)) is None
     assert api_tokens.bearer_session(_req(access))
     assert not api_tokens._durable_store.ready
+
+
+@pytest.mark.asyncio
+async def test_llm_key_accepts_unique_friendly_tenant_name_and_fails_closed(tmp_path):
+    """LLM keys resolve unique tenant display names and fail closed on ambiguity or Shared."""
+    from access import match_tenant_id, openai_gateway_path, resolve_openai_tenant
+
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    hub.state.tenant_state = {"tenants": {
+        "t-alpha": {"name": "Alpha Lab"},
+        "t-beta": {"name": "Beta"},
+        "Beta": {"name": "Shadow Target"},
+        "t-dup-1": {"name": "Shared Name"},
+        "t-dup-2": {"name": "shared name"},
+        "t-slash": {"name": "Org/Team"},
+        "t-dots": {"name": ".."},
+        "t-pct": {"name": "100% Lab"},
+        "t-hash": {"name": "Lab #2"},
+        "t-query": {"name": "R&D?"},
+        "shared": {"name": "Shared", "shared": True},
+    }}
+    hub.state.get_tenant = lambda tid: hub.state.tenant_state["tenants"].get(tid)
+    hub.state.tenant_key = lambda tenant: match_tenant_id(
+        tenant, set(hub.state.tenant_state["tenants"]),
+    )
+    await api_tokens.start_durable(hub)
+
+    # Issued by friendly name or canonical ID; both bind to the canonical tenant ID.
+    key_alpha = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "alpha lab")
+    key_t_beta = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "t-beta")
+    key_beta_id = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "Beta")
+    key_dup = await api_tokens.issue_llm_key_durable(hub, _authorize("alice"), "t-dup-1")
+
+    def req(token, path):
+        return types.SimpleNamespace(headers={"Authorization": f"Bearer {token}"},
+                                     url=types.SimpleNamespace(path=path))
+
+    # Friendly name (exact, case-insensitive, trimmed) and canonical ID both work.
+    assert api_tokens.bearer_session(req(key_alpha, "/api/llm/openai/Alpha Lab/v1/models"))
+    assert api_tokens.bearer_session(req(key_alpha, "/api/llm/openai/alpha lab/v1/chat/completions"))
+    assert api_tokens.bearer_session(req(key_alpha, "/api/llm/openai/ Alpha Lab /v1/models"))
+    assert api_tokens.bearer_session(req(key_alpha, "/api/llm/openai/t-alpha/v1/models"))
+    assert api_tokens.bearer_session(req(key_alpha, "/api/llm/openai/t-beta/v1/models")) is None
+
+    # Tenant ID takes precedence over another tenant's friendly name ("Beta" ID beats t-beta's name "Beta").
+    assert api_tokens.bearer_session(req(key_beta_id, "/api/llm/openai/Beta/v1/models"))
+    assert api_tokens.bearer_session(req(key_t_beta, "/api/llm/openai/Beta/v1/models")) is None
+    assert api_tokens.bearer_session(req(key_t_beta, "/api/llm/openai/t-beta/v1/models"))
+
+    # Duplicate friendly names fail closed; canonical ID still works.
+    assert api_tokens.bearer_session(req(key_dup, "/api/llm/openai/Shared Name/v1/models")) is None
+    assert api_tokens.bearer_session(req(key_dup, "/api/llm/openai/t-dup-1/v1/models"))
+
+    # Shared tenant is rejected by both ID and friendly name.
+    assert resolve_openai_tenant(hub.state, "shared") is None
+    assert resolve_openai_tenant(hub.state, "Shared") is None
+
+    # Friendly gateway path URL-encodes spaces and rejects unsafe or ambiguous/shadowed names.
+    assert openai_gateway_path(hub.state, "t-alpha") == "/api/llm/openai/Alpha%20Lab/v1"
+    assert openai_gateway_path(hub.state, "t-beta") is None
+    assert openai_gateway_path(hub.state, "t-dup-1") is None
+    assert openai_gateway_path(hub.state, "t-slash") is None
+    assert openai_gateway_path(hub.state, "t-dots") is None
+    assert openai_gateway_path(hub.state, "t-pct") is None
+    assert openai_gateway_path(hub.state, "t-hash") is None
+    assert openai_gateway_path(hub.state, "t-query") is None
+    assert openai_gateway_path(hub.state, "shared") is None
+
+    # Case-colliding tenant IDs fail closed without falling through to friendly names.
+    hub.state.tenant_state["tenants"]["lab-x"] = {"name": "Lab-X"}
+    hub.state.tenant_state["tenants"]["LAB-X"] = {"name": "Other"}
+    assert resolve_openai_tenant(hub.state, "Lab-X") is None
