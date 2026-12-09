@@ -123,14 +123,22 @@ def test_new_assignment_sends_comment_but_no_old_target():
 def test_show_dns_override_profile_modal_add():
     """The add-profile dialog explains CNAME redirect behavior."""
     out = _run("showDnsOverrideProfileModal();")
-    assert "CNAME redirect details" in out["html"]
-    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in out["html"]
-    assert "Add Override Profile" in out["html"]
+    html = out["html"]
+    assert "Add Override Profile" in html
+    # The hint is a visible <p> element, not a tooltip title.
+    assert re.search(r'<p[^>]*id="dns-ovp-cname-hint"[^>]*>CNAME overrides also redirect', html)
+    assert 'title="CNAME overrides also redirect' not in html
+    assert re.search(r'<textarea\b(?=[^>]*\bid="dns-ovp-records")(?=[^>]*\baria-describedby="dns-ovp-cname-hint")[^>]*>', html)
+    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in html
 
 
 def test_show_dns_override_profile_modal_edit():
     """The edit-profile dialog explains CNAME redirect behavior."""
     out = _run("showDnsOverrideProfileModal({ name: 'PAVO-DEVICE', description: 'test', records: [{ name: 'api.example.com', type: 'A', value: '10.1.2.3' }], block: [] });")
-    assert "CNAME redirect details" in out["html"]
-    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in out["html"]
-    assert "Edit Override Profile" in out["html"]
+    html = out["html"]
+    assert "Edit Override Profile" in html
+    # The hint is a visible <p> element, not a tooltip title.
+    assert re.search(r'<p[^>]*id="dns-ovp-cname-hint"[^>]*>CNAME overrides also redirect', html)
+    assert 'title="CNAME overrides also redirect' not in html
+    assert re.search(r'<textarea\b(?=[^>]*\bid="dns-ovp-records")(?=[^>]*\baria-describedby="dns-ovp-cname-hint")[^>]*>', html)
+    assert "CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views." in html

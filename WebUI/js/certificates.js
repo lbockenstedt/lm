@@ -3200,9 +3200,9 @@ function showDnsOverrideProfileModal(editItem) {
             </div>
             <div class="space-y-1">
                 <label class="text-xs text-slate-500 font-bold">Answers</label>
-                <textarea id="dns-ovp-records" rows="6" class="${inputCls} font-mono text-xs" placeholder="api.example.com A 10.1.2.3&#10;*.cdn.example.com A 10.1.2.4 60&#10;portal.example.com CNAME lab.example.net">${escapeHtml(isEdit ? _dnsOverrideRecordLines(editItem) : '')}</textarea>
+                <textarea id="dns-ovp-records" rows="6" class="${inputCls} font-mono text-xs" placeholder="api.example.com A 10.1.2.3&#10;*.cdn.example.com A 10.1.2.4 60&#10;portal.example.com CNAME lab.example.net" aria-describedby="dns-ovp-cname-hint">${escapeHtml(isEdit ? _dnsOverrideRecordLines(editItem) : '')}</textarea>
                 <p class="text-xs text-slate-500">One per line: <span class="font-mono">name TYPE value [ttl]</span>. TYPE is A, AAAA or CNAME. <span class="font-mono">*.zone</span> answers every name under that zone.</p>
-                <p class="text-xs text-slate-500" tabindex="0" title="CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views.">CNAME redirect details</p>
+                <p id="dns-ovp-cname-hint" class="text-xs text-slate-500">CNAME overrides also redirect otherwise-uncovered subdomains. The target must resolve upstream, not through local records or override views.</p>
             </div>
             <div class="space-y-1">
                 <label class="text-xs text-slate-500 font-bold">Blocked names</label>
