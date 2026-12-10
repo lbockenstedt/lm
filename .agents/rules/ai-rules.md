@@ -27,24 +27,40 @@ on. It does not write routine code itself beyond the 5-line exception below.
 
 For every interactive session (Copilot, Claude, Antigravity, Codex) and for
 AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate**: always try free
-/ zero-cost resources first — OpenRouter `:free` (Nemotron priority),
-configured local or remote Ollama GPUs, and the Lab Manager LLM pool — before
-spending any paid cloud tokens, even when they take longer.
+/ zero-cost resources first — OpenRouter `:free` (Nemotron priority, for
+non-sensitive work only), configured private local or remote Ollama GPUs, and
+the private Lab Manager LLM pool — before spending any paid cloud tokens, even
+when they take longer.
 
-- **Mandatory pre-task check:** Before starting any coding, scouting, or
-  review task, verify free-tier availability on the current host/pool and
-  confirm the free tier runs first.
-- **Explicit human bypass only:** Never skip the free tier unless the human
-  operator explicitly instructs a bypass for that task (for example, *"Bypass
-  the free models and use `<model>`"*). Naming a cloud model (such as *"use
-  `<model>` to review"*) only selects which cloud model runs **after** the
-  free pass is clean — it never authorizes skipping the free pass.
+- **Mandatory pre-task check:** Before starting any non-trivial coding,
+  scouting, or review task (beyond trivial 1–2 call lookups or the 5-line
+  coordinator exception below), verify free-tier availability on the current
+  host/pool and confirm the free tier runs first.
+- **Sensitive diffs stay private (fleet rule 5.2):** Never send security,
+  auth, tenant, or credential diffs to third-party free endpoints (such as
+  OpenRouter `:free`). Use only private zero-cost endpoints (the private
+  Lab Manager LLM pool or a private Ollama GPU), or keep the task on the
+  coordinator / private review path when no private free endpoint fits.
+- **Explicit exits & human bypass only:** Never skip the free tier unless one
+  of these exits holds: (a) the free pass completed cleanly (normal
+  progression to final frontier review); (b) the free pass stalled with no
+  measurable progress on remaining findings; (c) the task class is unsuitable
+  for free/local offloading (below); (d) every eligible free endpoint is
+  verified offline or exhausted; or (e) a human explicitly instructs a bypass
+  for that task (for example, *"Bypass the free models and use `<model>`"*).
+  Naming a cloud model (such as *"use `<model>` to review"*) only selects
+  which cloud model runs **after** the free pass finishes — it never
+  authorizes skipping the free pass.
 - **Strict per-GPU concurrency = 1:** Send at most **1 request at a time** to
-  any single Ollama GPU host; overflow parallel work to OpenRouter `:free`
-  (Nemotron first) and the Lab Manager LLM pool.
-- **AB parity:** AB follows the same zero-cost-first workflow (`openrouter_free_first`
-  → Lab Manager LLM pool) and never bypasses free models to paid cloud unless
-  a human explicitly overrides it in Settings or the free pass is clean/exhausted.
+  any single Ollama GPU host; overflow parallel non-sensitive work to
+  OpenRouter `:free` (Nemotron first) and the Lab Manager LLM pool.
+- **AB parity:** AB enforces the same zero-cost-first workflow
+  (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md` and
+  `lm/docs/llm.md`) and never bypasses free models to paid cloud unless a
+  human overrides settings in AB; AB climbs to paid cloud only on normal
+  progression (free filter pass approved for final frontier review),
+  free-tier stall (`free_stall_limit`), or when all eligible free endpoints
+  are unavailable/exhausted.
 
 - `local-coder`: fully scoped mechanical edits and focused tests.
 - `local-docs`: prose and comments from supplied, verified facts.
@@ -62,17 +78,20 @@ alone is not a reason to bypass local after the change is fully scoped.
 Do not offload dense new parsing specifications, security, auth, tenant or
 credential work, design/cross-service diagnosis, live operations, or final
 frontier pre-push attestation to local models — **except** that free
-local/remote GPU pre-review passes MUST run before paid cloud frontier review
-to catch defects at $0. The coordinator keeps its duties above and the 5-line
-exception below.
+private local/remote GPU or LM-pool pre-review passes run before paid cloud
+frontier review to catch defects at $0 (with non-sensitive diffs also
+eligible for OpenRouter `:free`). The coordinator keeps its duties above and
+the 5-line exception below.
 
-Try suitable free/local models until progress stalls or every free endpoint is
-verified unavailable/exhausted. If free/local work is unsuitable, unavailable
-on the current host or pool, or unusable, state the specific reason and check
-the spend gate before cloud dispatch. Do not loop endlessly on a stuck attempt
-or start services/install models to make it work. Run free/local work in the
-background alongside independent work, review every diff, and record every
-result. AB's cloud review thresholds and 3-turn paid cap do not change.
+Try suitable free/local models until the pass is clean, progress stalls, or
+every eligible free endpoint is verified unavailable/exhausted. If free/local
+work is unsuitable, unavailable on the current host or pool, or stalled,
+state the specific reason and check the spend gate before cloud dispatch. Do
+not loop endlessly on a stuck attempt or start services/install models to
+make it work. Run free/local work in the background alongside independent
+work, review every diff, and record every result. Cloud review round caps
+(interactive `review` skill step 6; AB `pr_auto_remediate_max_attempts`) and
+the 0.90 approval threshold do not change.
 
 When cloud coding is needed, use the policy's `coding.ladder`, cheapest cloud
 rung first:
