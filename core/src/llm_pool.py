@@ -14,7 +14,7 @@ from access import same_tenant, tenant_is_shared
 import instance_vault
 import llm_cloud
 from llm_candidates import CANDIDATES, default_task_models
-from llm_chat import SchemaValidatorUnavailable, native_request, valid_reply
+from llm_chat import SchemaValidatorUnavailable, native_request, strip_leading_think, valid_reply
 
 logger = logging.getLogger(__name__)
 
@@ -1095,7 +1095,7 @@ class LlmPool:
         # A reasoning model (deepseek-r1) puts its chain of thought in a leading <think> block even with
         # thinking disabled; AB parses the verdict that follows, so hand it only the answer.
         if isinstance(result, dict) and isinstance(result.get("text"), str):
-            result = {**result, "text": re.sub(r"\A\s*<think>.*?</think>\s*", "", result["text"], count=1, flags=re.DOTALL)}
+            result = {**result, "text": strip_leading_think(result["text"])}
         return result
 
     async def _public_cloud_summary(self, tenant, prompt, unavailable):
