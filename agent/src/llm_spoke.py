@@ -13,7 +13,13 @@ import time
 from pathlib import Path
 
 from core.src.base_spoke import BaseSpoke
-from core.src.llm_chat import SchemaValidatorUnavailable, native_request, openai_message
+from core.src.llm_chat import (
+    MAX_REPLY_BYTES,
+    MAX_THINKING_BYTES,
+    SchemaValidatorUnavailable,
+    native_request,
+    openai_message,
+)
 from agent.src.llm_install import PUBLIC_RUNTIME_VERSION
 from agent.src.llm_options import SAMPLING_LIMITS, valid_sampling
 
@@ -23,7 +29,10 @@ from agent.src.llm_options import SAMPLING_LIMITS, valid_sampling
 logger = logging.getLogger("LLMSpoke")
 
 MAX_PROMPT_BYTES = 192 * 1024  # keep equal to the hub limit in core/src/llm_pool.py
-MAX_RESPONSE_BYTES = 256 * 1024
+MAX_RESPONSE_BYTES = MAX_REPLY_BYTES
+# /api/chat replies may carry a dropped message.thinking trace up to MAX_THINKING_BYTES
+# alongside a MAX_REPLY_BYTES answer; openai_message still enforces both bounds separately.
+MAX_CHAT_RESPONSE_BYTES = MAX_REPLY_BYTES + MAX_THINKING_BYTES + 16 * 1024
 DEFAULT_NUM_PREDICT = 1024  # reply cap when the task profile sets no num_predict
 INFERENCE_TIMEOUT = 7200  # slow CPU models may take hours; speed does not matter
 # Start from the owner's CLI pin; Linux CPU artifacts still need qualification.
@@ -93,8 +102,12 @@ def runtime_failure_code():
     return "runtime_start_failed"
 
 
-def ollama_request(path, body=None, timeout=3, *, port=SERVING_PORT):
+def ollama_request(path, body=None, timeout=3, *, port=SERVING_PORT, max_bytes=None):
     """Read one bounded JSON reply without using HTTP proxies or redirects."""
+    limit = (
+        MAX_CHAT_RESPONSE_BYTES if (max_bytes is None and path == "/api/chat")
+        else (MAX_RESPONSE_BYTES if max_bytes is None else max_bytes)
+    )
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request(
@@ -107,8 +120,8 @@ def ollama_request(path, body=None, timeout=3, *, port=SERVING_PORT):
             # Ollama explains a 5xx in a small JSON body; keep a bounded, single-line copy for the log.
             detail = reply.read(300).decode("utf-8", "replace").replace("\n", " ").strip()
             raise ValueError(f"Ollama returned an error status: {reply.status} for {path}: {detail}")
-        content = reply.read(MAX_RESPONSE_BYTES + 1)
-        if len(content) > MAX_RESPONSE_BYTES:
+        content = reply.read(limit + 1)
+        if len(content) > limit:
             raise ValueError("Ollama response exceeds the size limit")
         if reply.length:
             raise http.client.IncompleteRead(content, reply.length)

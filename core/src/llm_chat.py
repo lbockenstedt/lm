@@ -6,6 +6,7 @@ import uuid
 
 MAX_CHAT_BYTES = 192 * 1024
 MAX_REPLY_BYTES = 256 * 1024
+MAX_THINKING_BYTES = 2 * 1024 * 1024
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
 SCHEMA_TYPES = {"null", "boolean", "object", "array", "number", "integer", "string"}
@@ -16,6 +17,13 @@ MAX_SCHEMA_DEPTH = 8
 MAX_SCHEMA_BRANCHES = 8
 MAX_ARGUMENT_NODES = 2048
 MAX_ARGUMENT_DEPTH = 16
+
+
+def strip_leading_think(text):
+    """Drop a single leading <think>...</think> reasoning block; leave other text intact."""
+    if not isinstance(text, str):
+        return text
+    return _THINK.sub("", text, count=1)
 
 
 class SchemaValidatorUnavailable(RuntimeError):
@@ -233,7 +241,7 @@ def native_request(chat):
 def openai_message(result, model, tools):
     """Validate the completed native reply and preserve tool calls and arguments."""
     # A partial, truncated or unexpected model response must not become a success.
-    if (_size(result) > MAX_REPLY_BYTES or result.get("remote_host") or result.get("remote_model")
+    if (not isinstance(result, dict) or result.get("remote_host") or result.get("remote_model")
             or result.get("done") is not True
             or result.get("done_reason") != "stop" or result.get("model") != model):
         raise ValueError("invalid completion")
@@ -243,9 +251,23 @@ def openai_message(result, model, tools):
         raise ValueError("invalid completion")
     # Reasoning models (e.g. deepseek-r1) may still emit chain-of-thought in
     # message["thinking"] or a leading <think> block even when think=False is set.
-    # Validate thinking as an optional string and drop it; never forward it to callers.
+    # Validate thinking as a bounded optional string and drop it before applying
+    # MAX_REPLY_BYTES so a long reasoning trace does not reject a valid short answer.
     thinking = message.get("thinking")
-    if thinking is not None and not isinstance(thinking, str):
+    if thinking is not None:
+        if not isinstance(thinking, str):
+            raise ValueError("invalid completion")
+        try:
+            thinking_bytes = len(thinking.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("invalid completion") from exc
+        if thinking_bytes > MAX_THINKING_BYTES:
+            raise ValueError("invalid completion")
+    bounded_result = (
+        {**result, "message": {k: v for k, v in message.items() if k != "thinking"}}
+        if "thinking" in message else result
+    )
+    if _size(bounded_result) > MAX_REPLY_BYTES:
         raise ValueError("invalid completion")
     content = message.get("content", "")
     calls = message.get("tool_calls", [])
@@ -253,7 +275,10 @@ def openai_message(result, model, tools):
         raise ValueError("invalid completion")
     if "\ufffd" in content or any(0xD800 <= ord(c) <= 0xDFFF for c in content):
         raise ValueError("invalid completion")
-    content = _THINK.sub("", content, count=1)
+    content = strip_leading_think(content)
+    # Reject malformed unclosed leading chain-of-thought rather than forwarding it to callers.
+    if content.lstrip().startswith("<think>") and "</think>" not in content:
+        raise ValueError("invalid completion")
     # Generate stable per-response IDs, and forward only advertised tool names.
     names = {tool["function"]["name"] for tool in tools}
     converted = []

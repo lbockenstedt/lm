@@ -1128,3 +1128,128 @@ def test_chat_worker_accepts_reasoning_model_thinking_field(monkeypatch):
     assert result["message"] == {"role": "assistant", "content": "\n\nOK"}
     assert "thinking" not in result["message"]
     assert result["metrics"] == {"prompt_eval_count": 12, "eval_count": 34}
+
+
+def test_strip_leading_think_shared_helper():
+    """strip_leading_think drops one leading <think> block and leaves non-strings/mid-text intact."""
+    from core.src.llm_chat import strip_leading_think
+
+    assert strip_leading_think("  <think>step 1\nstep 2</think>\nOK") == "OK"
+    assert strip_leading_think("Explain <think> tags here") == "Explain <think> tags here"
+    assert strip_leading_think(None) is None
+
+
+def test_openai_message_allows_long_thinking_within_cap_and_rejects_oversized_or_unclosed():
+    """Long thinking does not trip MAX_REPLY_BYTES; runaway thinking, huge content, and unclosed <think> fail."""
+    from core.src.llm_chat import MAX_REPLY_BYTES, MAX_THINKING_BYTES
+
+    # Long thinking (> MAX_REPLY_BYTES) with a short answer succeeds and is dropped.
+    long_thinking = "t" * (MAX_REPLY_BYTES + 16384)
+    res_ok = {"done": True, "done_reason": "stop", "model": JOB["model"],
+              "message": {"role": "assistant", "content": "OK", "thinking": long_thinking}}
+    answer = openai_message(res_ok, JOB["model"], [])
+    assert answer == {"role": "assistant", "content": "OK"}
+
+    # Runaway thinking (> MAX_THINKING_BYTES) is still rejected.
+    huge_thinking = "t" * (MAX_THINKING_BYTES + 1)
+    res_huge_think = {"done": True, "done_reason": "stop", "model": JOB["model"],
+                      "message": {"role": "assistant", "content": "OK", "thinking": huge_thinking}}
+    with pytest.raises(ValueError):
+        openai_message(res_huge_think, JOB["model"], [])
+
+    # Unpaired surrogate in thinking is rejected.
+    res_bad_utf = {"done": True, "done_reason": "stop", "model": JOB["model"],
+                   "message": {"role": "assistant", "content": "OK", "thinking": "\ud800"}}
+    with pytest.raises(ValueError):
+        openai_message(res_bad_utf, JOB["model"], [])
+
+    # Oversized answer content (> MAX_REPLY_BYTES) is still rejected.
+    huge_content = "a" * (MAX_REPLY_BYTES + 1)
+    res_huge_content = {"done": True, "done_reason": "stop", "model": JOB["model"],
+                        "message": {"role": "assistant", "content": huge_content}}
+    with pytest.raises(ValueError):
+        openai_message(res_huge_content, JOB["model"], [])
+
+    # Unclosed leading <think> is rejected rather than leaking chain-of-thought.
+    res_unclosed = {"done": True, "done_reason": "stop", "model": JOB["model"],
+                    "message": {"role": "assistant", "content": "  <think>unfinished reasoning"}}
+    with pytest.raises(ValueError):
+        openai_message(res_unclosed, JOB["model"], [])
+
+    # Unclosed leading <think> alongside tool calls is also rejected.
+    res_unclosed_tool = {
+        "done": True, "done_reason": "stop", "model": JOB["model"],
+        "message": {"role": "assistant", "content": "<think>unfinished",
+                    "tool_calls": [{"function": {"name": "lookup", "arguments": {"key": "v"}}}]},
+    }
+    with pytest.raises(ValueError):
+        openai_message(res_unclosed_tool, JOB["model"], [TOOL])
+
+    # Mid-text mention of <think> in a real answer is preserved.
+    res_mid = {"done": True, "done_reason": "stop", "model": JOB["model"],
+               "message": {"role": "assistant", "content": "Use <think> carefully"}}
+    assert openai_message(res_mid, JOB["model"], []) == {
+        "role": "assistant", "content": "Use <think> carefully",
+    }
+
+
+def test_chat_worker_reads_long_thinking_trace_end_to_end(monkeypatch):
+    """LlmSpoke._chat via real ollama_request accepts >256 KiB thinking and rejects oversized raw replies."""
+    import http.client
+    from agent.src import llm_spoke
+    from core.src.llm_chat import MAX_REPLY_BYTES, MAX_THINKING_BYTES
+
+    long_thinking = "t" * (MAX_REPLY_BYTES + 32768)
+    chat_body = json.dumps({
+        "done": True, "done_reason": "stop", "model": JOB["model"],
+        "prompt_eval_count": 10, "eval_count": 20,
+        "message": {"role": "assistant", "content": "OK", "thinking": long_thinking},
+    }).encode("utf-8")
+    tags_body = json.dumps({"models": [{"name": JOB["model"], "digest": DIGEST}]}).encode("utf-8")
+    ver_body = json.dumps({"version": "0.40.16"}).encode("utf-8")
+
+    class _FakeReply:
+        def __init__(self, payload):
+            self.status = 200
+            self._buf = payload
+            self.length = len(payload)
+
+        def read(self, n=-1):
+            chunk = self._buf[:n] if n >= 0 else self._buf
+            self._buf = self._buf[len(chunk):]
+            self.length = len(self._buf)
+            return chunk
+
+    class _FakeConn:
+        def __init__(self, host, port, timeout=None):
+            self._path = None
+
+        def request(self, method, path, body=None, headers=None):
+            self._path = path
+
+        def getresponse(self):
+            if self._path == "/api/version":
+                return _FakeReply(ver_body)
+            if self._path == "/api/tags":
+                return _FakeReply(tags_body)
+            return _FakeReply(chat_body)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    worker = llm_spoke.LlmSpoke("test", {"models": {JOB["model"]: DIGEST}})
+    worker._service_started = True
+    result = asyncio.run(worker.handle_command("LLM_CHAT", {
+        "model": JOB["model"], "digest": DIGEST, "chat": CHAT}))
+    assert result["status"] == "SUCCESS"
+    assert result["message"] == {"role": "assistant", "content": "OK"}
+
+    # Raw /api/chat payload exceeding MAX_CHAT_RESPONSE_BYTES still fails closed.
+    chat_body = json.dumps({
+        "done": True, "done_reason": "stop", "model": JOB["model"],
+        "message": {"role": "assistant", "content": "OK", "thinking": "t" * (MAX_THINKING_BYTES + 65536)},
+    }).encode("utf-8")
+    res_too_big = asyncio.run(worker.handle_command("LLM_CHAT", {
+        "model": JOB["model"], "digest": DIGEST, "chat": CHAT}))
+    assert res_too_big == {"status": "ERROR", "code": "inference_failed"}
