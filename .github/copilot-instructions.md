@@ -25,7 +25,7 @@ on. It does not write routine code itself beyond the 5-line exception below.
 
 ### Free / local resources first; cloud ladder is a fallback (explicit human bypass only)
 
-For every interactive session (Copilot, Claude, Antigravity, Codex) and for
+For every interactive session (in any AI harness) and for
 AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate**: always try free
 / zero-cost resources first — OpenRouter `:free` (Nemotron priority, for
 non-sensitive work only), configured private local or remote Ollama GPUs, and

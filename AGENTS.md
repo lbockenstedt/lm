@@ -214,7 +214,7 @@ live in the synced skills directory registered in `.agents/skills.json`.
    chain of follow-ups.
 10. **Cloud AI is scarce: free/zero-cost models first, explicit human bypass only, and a daily spend gate.**
     - **Free / zero-cost resources first (hard pre-cloud gate):** Both
-      interactive sessions (Copilot, Claude, Antigravity, Codex) and
+      interactive sessions (in any AI harness) and
       AppBuilder (AB) must always try free / zero-cost resources first —
       OpenRouter `:free` (Nemotron priority, for non-sensitive diffs only),
       configured private local or remote Ollama GPUs (`local-*` agents,
