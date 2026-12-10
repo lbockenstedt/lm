@@ -1101,6 +1101,18 @@ class LlmPool:
         if (not isinstance(tenant, str) or not tenant
                 or not (tenant_is_shared(tenant) or self.hub.state.get_tenant(tenant))):
             return {"status": "ERROR", "code": "not_configured"}
+        # Discovery and selection remain limited to the authorized task's
+        # configured artifacts and do not change its tenant or certificate.
+        if request.get("operation") == "models":
+            return {"status": "SUCCESS", "protocol": "ab-task-model-v1",
+                    "models": [{"model": model, "digest": digest}
+                               for model, digest, _, _ in self._job_models({"task": task})]}
+        selected = request.get("selected_model")
+        if selected is not None:
+            if (not isinstance(selected, dict) or set(selected) != {"model", "digest"}
+                    or not valid_model(selected.get("model"), selected.get("digest"))
+                    or not self._job_models({"task": task, "selected_model": selected})):
+                return {"status": "ERROR", "code": "invalid_request"}
         journal_key = [None]
 
         async def _status_sink(info):
@@ -1115,13 +1127,20 @@ class LlmPool:
                 "task": task, "prompt": request.get("prompt"),
                 "format": request.get("format", "text"),
             }
+            if selected is not None:
+                payload["selected_model"] = selected
             try:
                 accepts_status = "on_status" in inspect.signature(self.complete).parameters
             except (TypeError, ValueError):
                 accepts_status = False
             if accepts_status:
-                return await self.complete(tenant, payload, on_status=_status_sink)
-            return await self.complete(tenant, payload)
+                result = await self.complete(tenant, payload, on_status=_status_sink)
+            else:
+                result = await self.complete(tenant, payload)
+            if selected is not None and isinstance(result, dict):
+                result = {**result, "selection_protocol": "ab-task-model-v1",
+                          "selected_model": selected}
+            return result
 
         if request.get("operation") not in (None, "status"):
             return {"status": "ERROR", "code": "invalid_request"}
@@ -1445,12 +1464,23 @@ class LlmPool:
             approved = default_task_models(task)
         if not isinstance(approved, list):
             return []
-        return list(dict.fromkeys((row["model"], row["digest"], minimums, sampling)
-                                  for row in approved[:8]
-                                  if isinstance(row, dict)
-                                  and valid_model(row.get("model"), row.get("digest"))
-                                  and (minimums := model_minimums(row)) is not None
-                                  and (sampling := model_sampling(row)) is not None))
+        artifacts = list(dict.fromkeys((row["model"], row["digest"], minimums, sampling)
+                                       for row in approved[:8]
+                                       if isinstance(row, dict)
+                                       and valid_model(row.get("model"), row.get("digest"))
+                                       and (minimums := model_minimums(row)) is not None
+                                       and (sampling := model_sampling(row)) is not None))
+        selected = data.get("selected_model")
+        if selected is not None:
+            if not isinstance(selected, dict):
+                return []
+            chosen = next((row for row in artifacts
+                           if (row[0], row[1]) == (selected.get("model"), selected.get("digest"))), None)
+            if chosen is None:
+                return []
+            # Aliases are interchangeable only when artifact and execution settings match.
+            artifacts = [row for row in artifacts if row[1:] == chosen[1:]]
+        return artifacts
 
     async def _dispatch(self, tenant, prompt, model, digest, output_format, job, minimums,
                         sampling=(), ticket=None, *, on_status=None, waited_s=0.0):
