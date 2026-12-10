@@ -261,9 +261,13 @@ certificate). In the WebUI, LLM → Dashboard → **AppBuilder work** edits this
 setting, never from the request. The caller is the AppBuilder certificate marked in the LE module (`ab_cert_identities`); an optional `certificate` in the rule narrows it to one SAN. A task outside the list, or a different
 certificate, returns `not_configured`; up to 16 AppBuilder jobs run on the pool at once over AppBuilder's single connection (more get `no_capacity`); a busy pool returns `no_capacity`, and
 AB retries it (or, with `lm_pool_only` off in AB, uses its own providers for eligible non-review tasks).
-Enabled reviews run the configured `review` (Qwen) and `review_deep` (DeepSeek)
-pool filters first; an unavailable filter blocks cloud review. OpenRouter is not a
-reviewer. AB's cloud frontier reviewer's verdict alone passes a ladder panel.
+Enabled reviews run zero-cost filter passes ahead of the cloud frontier
+reviewer: when AB's `openrouter_free_first` setting is on (default),
+available OpenRouter `:free` models (Nemotron priority) run first and fall
+back to the configured `review` (Qwen) and `review_deep` (DeepSeek) pool
+filters when OpenRouter `:free` seats are exhausted or cooling down (with
+`openrouter_free_first` off, reviews go straight to the pool filters). AB's
+cloud frontier reviewer's verdict alone passes a ladder panel.
 Findings go back to the coder and through the same
 ladder until they are fixed or rounds stop making progress.
 
