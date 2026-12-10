@@ -65,6 +65,13 @@ of serving with an unapproved version.
   a task replaces that task's default. The hub tries the next artifact only
   when the preferred one cannot accept the job. A task with neither an
   override nor a default is rejected as `invalid_request`.
+- On the certificate-authorized AppBuilder `LLM_COMPLETE` path, `operation:
+  models` discovers only the mapped task's approved model names and digests.
+  An optional `selected_model` pins a subsequent request to that approved
+  artifact; the response attests the selection. Same-digest aliases are used
+  only when their resource minimums and sampling options also match. Older
+  task-only requests remain supported. Deploy this hub support before the
+  corresponding AppBuilder model-aware retry change.
 - **Routing.** Among the tenant's workers that can take the job, the hub picks
   the one dispatched to least recently (workers never used go first), so idle
   workers win and load spreads. When no worker is free but a connected,

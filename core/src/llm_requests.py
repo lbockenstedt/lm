@@ -110,9 +110,10 @@ class RequestJournal:
         if age > self.TTL:
             return {"status": "ERROR", "code": "request_expired", "request_state": "unknown"}
         key = hashlib.sha256(json.dumps([sorted(identities or []), request_id]).encode()).hexdigest()
-        fingerprint = hashlib.sha256(json.dumps(
-            [request.get("task"), request.get("prompt"), request.get("format", "text")],
-            sort_keys=True).encode()).hexdigest()
+        identity = [request.get("task"), request.get("prompt"), request.get("format", "text")]
+        if "selected_model" in request:
+            identity.append(request["selected_model"])
+        fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         # Serialize admission only; never hold the lock while waiting for inference.
         async with self.lock:
             row = await asyncio.to_thread(self._read, key)
