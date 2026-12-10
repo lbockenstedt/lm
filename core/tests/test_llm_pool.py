@@ -1397,6 +1397,51 @@ def test_ab_complete_requires_certificate_and_allowlisted_task():
     assert deep["status"] == "ERROR" and deep["code"] == "no_capacity"
 
 
+def test_ab_task_model_selection_is_scoped_and_never_falls_through():
+    """AB may select only an approved task model without bypassing placement policy."""
+    pool = make_pool()
+    config = pool.hub.state.system_state["global_config"]
+    first = {"model": "offline:latest", "digest": "b" * 64}
+    second = {"model": JOB["model"], "digest": DIGEST}
+    alias = {"model": "alias:latest", "digest": DIGEST}
+    config.update(llm_ab_work={"tenant": "tenant-a", "certificate": "ab-client", "tasks": ["coding"]},
+                  llm_task_models={"coding": [first, alias, second]}, llm_queue_wait_s=0)
+    pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "ok"}
+
+    discover = {"task": "coding", "operation": "models"}
+    assert asyncio.run(pool.ab_complete(discover, ("foreign",)))["code"] == "not_configured"
+    assert asyncio.run(pool.ab_complete({**discover, "task": "review"}, ("ab-client",)))["code"] == "not_configured"
+    assert asyncio.run(pool.ab_complete(discover, ("ab-client",))) == {
+        "status": "SUCCESS", "protocol": "ab-task-model-v1", "models": [first, alias, second]}
+    base = {"task": "coding", "prompt": "fixture"}
+    assert asyncio.run(pool.ab_complete({**base, "selected_model": first}, ("ab-client",)))["code"] == "no_capacity"
+    result = asyncio.run(pool.ab_complete({**base, "selected_model": second}, ("ab-client",)))
+    assert result["model"] == second["model"]
+    assert result["selection_protocol"] == "ab-task-model-v1"
+    assert result["selected_model"] == second
+    result = asyncio.run(pool.ab_complete({**base, "selected_model": alias}, ("ab-client",)))
+    assert result["model"] == second["model"] and result["selected_model"] == alias
+    assert pool.hub.request_response.await_args.args[0] in ("a", "b")
+    assert asyncio.run(pool.ab_complete({**base, "selected_model": {**second, "digest": "c" * 64}},
+                                        ("ab-client",)))["code"] == "invalid_request"
+    assert asyncio.run(pool.ab_complete({**base, "selected_model": {"model": "unapproved:latest",
+                                                                     "digest": DIGEST}},
+                                        ("ab-client",)))["code"] == "invalid_request"
+    assert asyncio.run(pool.ab_complete({**base, "selected_model": {**second, "extra": 1}},
+                                        ("ab-client",)))["code"] == "invalid_request"
+
+
+def test_selected_alias_never_changes_execution_settings():
+    """Aliases with the same digest but different task settings are not interchangeable."""
+    pool = make_pool()
+    alias = {"model": "alias:latest", "digest": DIGEST, "temperature": 0.7}
+    original = {"model": JOB["model"], "digest": DIGEST}
+    pool.hub.state.system_state["global_config"]["llm_task_models"] = {"coding": [alias, original]}
+    selected = {"model": alias["model"], "digest": DIGEST}
+    artifacts = pool._job_models({"task": "coding", "selected_model": selected})
+    assert [row[0] for row in artifacts] == [alias["model"]]
+
+
 def test_qualification_result_keeps_only_known_done_reasons():
     """A fixture's done_reason ("length" = out of tokens) is kept for diagnosis; other values are dropped."""
     from llm_pool import qualification_result

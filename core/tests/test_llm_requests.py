@@ -8,7 +8,7 @@ import uuid
 import pytest
 
 from llm_requests import RequestJournal
-from test_llm_pool import make_pool
+from test_llm_pool import DIGEST, JOB, make_pool
 
 
 def request():
@@ -56,6 +56,51 @@ def test_duplicate_joins_and_disconnect_does_not_cancel(tmp_path):
                                             tenant, identities, run)
             assert result["request_state"] == "unknown"
         assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_request_identity_binds_the_selected_model(tmp_path):
+    """A completed receipt cannot be replayed as a request for another artifact."""
+    async def scenario():
+        """Check model binding and the existing task-only receipt shape."""
+        journal = RequestJournal(lambda: str(tmp_path))
+        payload = {**request(), "selected_model": {"model": "first", "digest": "a" * 64}}
+        calls = []
+
+        async def run():
+            """Record each admitted job."""
+            calls.append(True)
+            return {"status": "SUCCESS", "text": "done"}
+
+        assert (await journal.request(payload, "shared", ["ab"], run))["status"] == "SUCCESS"
+        changed = {**payload, "selected_model": {"model": "second", "digest": "b" * 64}}
+        assert (await journal.request(changed, "shared", ["ab"], run))["code"] == "request_mismatch"
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_selected_model_receipt_preserves_attestation_on_status(tmp_path):
+    """A recovered result still proves which approved artifact was selected."""
+    async def scenario():
+        """Dispatch once and retrieve its durable result without sending its prompt."""
+        pool = make_pool()
+        pool.hub.state.data_dir = str(tmp_path)
+        pool.hub.state.system_state["global_config"].update({
+            "llm_ab_work": {"tenant": "tenant-a", "certificate": "ab", "tasks": ["coding"]},
+            "llm_task_models": {"coding": [{"model": JOB["model"], "digest": DIGEST}]},
+        })
+        pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "finished"}
+        selected = {"model": JOB["model"], "digest": DIGEST}
+        payload = {**request(), "selected_model": selected}
+        result = await pool.ab_complete(payload, ["ab"])
+        status = await pool.ab_complete({"task": "coding", "request_id": payload["request_id"],
+                                         "operation": "status"}, ["ab"])
+        assert result["selection_protocol"] == status["selection_protocol"] == "ab-task-model-v1"
+        assert result["selected_model"] == status["selected_model"] == selected
+        assert status["request_state"] == "done"
+        assert pool.hub.request_response.await_count == 1
 
     asyncio.run(scenario())
 
