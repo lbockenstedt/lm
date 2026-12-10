@@ -1,6 +1,7 @@
 """Tenant-scoped, live-only routing to approved inference workers."""
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -1110,10 +1111,17 @@ class LlmPool:
 
         async def run():
             """Use the unchanged local-only scheduler for a new authorized request."""
-            return await self.complete(tenant, {
+            payload = {
                 "task": task, "prompt": request.get("prompt"),
                 "format": request.get("format", "text"),
-            }, on_status=_status_sink)
+            }
+            try:
+                accepts_status = "on_status" in inspect.signature(self.complete).parameters
+            except (TypeError, ValueError):
+                accepts_status = False
+            if accepts_status:
+                return await self.complete(tenant, payload, on_status=_status_sink)
+            return await self.complete(tenant, payload)
 
         if request.get("operation") not in (None, "status"):
             return {"status": "ERROR", "code": "invalid_request"}
