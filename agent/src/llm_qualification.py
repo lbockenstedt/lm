@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from agent.src.llm_options import valid_sampling
+from core.src.llm_chat import strip_leading_think
 
 
 MANIFEST = Path("/etc/lm/llm-qualification.json")
@@ -56,7 +57,6 @@ def _artifact(spec):
     return model, digest, version
 
 
-_THINK = re.compile(r"\A\s*<think>.*?</think>\s*", re.DOTALL)
 _FENCE = re.compile(r"\A\s*```[\w+-]*\n(.*?)\n?```\s*\Z", re.DOTALL)
 
 
@@ -64,7 +64,7 @@ def _unwrap(text):
     """Drop a leading reasoning block and one surrounding code fence; the answer itself is untouched."""
     if not isinstance(text, str):
         return text
-    text = _THINK.sub("", text, count=1)
+    text = strip_leading_think(text)
     fenced = _FENCE.match(text)
     return fenced.group(1) if fenced else text
 
