@@ -199,9 +199,22 @@ MAX_METRIC_ROWS = 500
 # A job waits for a busy pool instead of failing: poll this often, hold at most
 # MAX_QUEUED waiters, and give up after llm_queue_wait_s (default and clamp below).
 QUEUE_POLL_S = 2
+QUEUE_NOTIFY_INTERVAL_S = 10
 MAX_QUEUED = 64
 QUEUE_WAIT_DEFAULT = 600
 QUEUE_WAIT_MAX = 3600
+
+
+async def _emit_status(on_status, info):
+    """Deliver a best-effort queue/running status update without ever interrupting inference."""
+    if not callable(on_status):
+        return
+    try:
+        res = on_status(dict(info))
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception:  # noqa: BLE001 — telemetry/notification failure must never break inference
+        logger.debug("LLM status callback failed", exc_info=True)
 # Auto-provisioning: at most this many workers pull models at once hub-wide, a failed
 # model waits 15 min, doubling per failure up to 6 h, and a step is polled this often.
 PROVISION_MAX_WORKERS = 2
@@ -245,6 +258,7 @@ class LlmPool:
         self.qualification_jobs = {}
         self.active_jobs = {}
         self.ab_requests = None
+        self.openai_requests = None
         self.runtime_versions = {}
         self.hardware = {}
         self.worker_options = {}
@@ -1045,7 +1059,24 @@ class LlmPool:
             return await self._public_cloud_summary(tenant, request["prompt"], result)
         return result
 
-    async def ab_complete(self, request, certificate_names):
+    def openai_request_journal(self):
+        """Return the lazy tenant/caller-bound RequestJournal for async OpenAI chat requests."""
+        if self.openai_requests is None:
+            from llm_requests import RequestJournal
+            self.openai_requests = RequestJournal(
+                lambda: os.path.join(self.hub.state.data_dir, "llm_openai_requests"))
+        return self.openai_requests
+
+    def _queue_position(self, ticket):
+        """Return (1-based position, total active waiters) for ``ticket``, or (None, total)."""
+        active = [w for w in self.waiters if w.get("waiting")]
+        total = len(active)
+        for idx, item in enumerate(active, 1):
+            if item is ticket:
+                return idx, total
+        return None, total
+
+    async def ab_complete(self, request, certificate_names, *, on_status=None):
         """Run an allowlisted AppBuilder task on the pool, using the presented certificate.
 
         The tenant, certificate SAN and task allowlist come only from the
@@ -1069,12 +1100,20 @@ class LlmPool:
         if (not isinstance(tenant, str) or not tenant
                 or not (tenant_is_shared(tenant) or self.hub.state.get_tenant(tenant))):
             return {"status": "ERROR", "code": "not_configured"}
+        journal_key = [None]
+
+        async def _status_sink(info):
+            """Mirror live queue status into the RequestJournal and forward to WS progress."""
+            if self.ab_requests is not None and journal_key[0] is not None:
+                self.ab_requests.set_live_status(journal_key[0], info)
+            await _emit_status(on_status, info)
+
         async def run():
             """Use the unchanged local-only scheduler for a new authorized request."""
             return await self.complete(tenant, {
                 "task": task, "prompt": request.get("prompt"),
                 "format": request.get("format", "text"),
-            })
+            }, on_status=_status_sink)
 
         if request.get("operation") not in (None, "status"):
             return {"status": "ERROR", "code": "invalid_request"}
@@ -1084,7 +1123,10 @@ class LlmPool:
                 self.ab_requests = RequestJournal(
                     lambda: os.path.join(self.hub.state.data_dir, "llm_requests"))
             try:
-                result = await self.ab_requests.request(request, tenant, certificate_names, run)
+                result = await self.ab_requests.request(
+                    request, tenant, certificate_names, run,
+                    on_admit=lambda k: journal_key.__setitem__(0, k),
+                )
             except (OSError, ValueError):
                 logger.exception("AppBuilder inference receipt unavailable; dispatch is not replayed")
                 return {"status": "ERROR", "code": "request_journal_unavailable", "request_state": "unknown"}
@@ -1179,8 +1221,10 @@ class LlmPool:
                 shared.append(key)
         return sorted(own or shared)
 
-    async def complete(self, tenant, data):
+    async def complete(self, tenant, data, *, on_status=None, max_wait_s=None):
         """Route a validated job without touching the durable message mailbox."""
+        if not isinstance(data, dict):
+            return {"status": "ERROR", "code": "invalid_request"}
         prompt = data.get("prompt")
         output_format = data.get("format", "text")
         if output_format == "chat":
@@ -1207,23 +1251,30 @@ class LlmPool:
         # could be served by a connected worker that is merely busy. Only then is
         # a miss worth waiting for; otherwise no_capacity is recorded as usual.
         wait = queue_wait(self.hub.state.get_global_config())
-        capable = ([a for a in artifacts if self._could_serve_soon(tenant, [a], output_format == "chat")]
-                   if wait and self.queued < MAX_QUEUED else [])
+        if max_wait_s is not None:
+            wait = max(0, min(wait, int(max_wait_s)))
+        busy_capable = [a for a in artifacts if self._could_serve_soon(tenant, [a], output_format == "chat")]
+        capable = busy_capable if (wait and self.queued < MAX_QUEUED) else []
         result = await self._try_artifacts(
-            tenant, prompt, artifacts, output_format, quiet=bool(capable))
+            tenant, prompt, artifacts, output_format, quiet=bool(capable), on_status=on_status)
         if result is not None:
             return result
         if capable:
-            result = await self._queue(tenant, prompt, artifacts, capable[0], output_format, wait)
+            result = await self._queue(
+                tenant, prompt, artifacts, capable[0], output_format, wait, on_status=on_status)
             if result is not None:
                 return result
         if (output_format == "chat" and not self._could_serve_soon(tenant, artifacts, chat=True)
                 and self._could_serve_soon(tenant, artifacts)):
             return {"status": "ERROR", **diagnostic("unsupported_chat")}
-        return {"status": "ERROR", **diagnostic("no_capacity"), "retryable": True}
+        out = {"status": "ERROR", **diagnostic("no_capacity"), "retryable": True}
+        if busy_capable:
+            out.update(busy=True, queued=self.queued, retry_after_s=15)
+        return out
 
     async def _try_artifacts(self, tenant, prompt, artifacts, output_format,
-                             quiet=False, queued_job=None, ticket=None):
+                             quiet=False, queued_job=None, ticket=None,
+                             on_status=None, waited_s=0.0):
         """Try each artifact once in order; return the first result or None for no capacity.
 
         quiet leaves a no-capacity miss unrecorded, because the caller will queue
@@ -1238,8 +1289,10 @@ class LlmPool:
             job.update(state="running", model=model, digest=digest)
             self.active_jobs[id(job)] = job
             try:
+                dispatch_kw = {"on_status": on_status, "waited_s": waited_s} if on_status is not None else {}
                 result = await self._dispatch(
-                    tenant, prompt, model, digest, output_format, job, minimums, sampling, ticket)
+                    tenant, prompt, model, digest, output_format, job, minimums, sampling, ticket,
+                    **dispatch_kw)
                 if result is not None:
                     job.update(state="passed" if result["status"] == "SUCCESS" else "failed",
                                code=result.get("code"), metrics=result.get("metrics", {}),
@@ -1259,7 +1312,7 @@ class LlmPool:
                     self._finish(job)
         return None
 
-    async def _queue(self, tenant, prompt, artifacts, first, output_format, wait):
+    async def _queue(self, tenant, prompt, artifacts, first, output_format, wait, *, on_status=None):
         """Hold one "queued" row for the first queue-capable artifact; None when the wait expires.
 
         The row becomes "running" when a worker frees up and is finished once,
@@ -1283,20 +1336,38 @@ class LlmPool:
         self.waiters.append(ticket)
         step = min(QUEUE_POLL_S, wait / 4)  # a short wait still gets several polls before its deadline
         waiting = True  # False once a dispatch attempt owns the row's final record
+        last_pos, last_notify = None, started
         try:
+            # Notify the caller immediately upon entering the queue.
+            pos, total = self._queue_position(ticket)
+            last_pos = pos
+            await _emit_status(on_status, {
+                "state": "queued", "position": pos, "queued": total, "waited_s": 0.0,
+            })
+            # Poll until an eligible worker frees up, the wait expires, or the pool empties.
             while time.monotonic() < deadline:
                 # asyncio.sleep keeps the event loop free; cancellation propagates.
                 await asyncio.sleep(max(0, min(step, deadline - time.monotonic())))
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     break  # the wait expired while sleeping; never dispatch after the deadline
                 if not self._could_serve_soon(tenant, artifacts, output_format == "chat"):
                     break  # the pool lost its last capable worker; waiting is pointless
                 idle = [a for a in artifacts if self._has_idle_worker(tenant, a, output_format == "chat")]
                 if not idle:
+                    # Notify whenever queue position shifts or every QUEUE_NOTIFY_INTERVAL_S.
+                    pos, total = self._queue_position(ticket)
+                    if pos != last_pos or (now - last_notify) >= QUEUE_NOTIFY_INTERVAL_S:
+                        last_pos, last_notify = pos, now
+                        await _emit_status(on_status, {
+                            "state": "queued", "position": pos, "queued": total,
+                            "waited_s": round(now - started, 1),
+                        })
                     continue
                 waiting = ticket["waiting"] = False
                 result = await self._try_artifacts(
-                    tenant, prompt, idle, output_format, quiet=True, queued_job=job, ticket=ticket)
+                    tenant, prompt, idle, output_format, quiet=True, queued_job=job, ticket=ticket,
+                    on_status=on_status, waited_s=(now - started))
                 if result is not None:
                     return result  # never replay after a dispatched or ambiguous result
                 waiting = ticket["waiting"] = True
@@ -1374,7 +1445,7 @@ class LlmPool:
                                   and (sampling := model_sampling(row)) is not None))
 
     async def _dispatch(self, tenant, prompt, model, digest, output_format, job, minimums,
-                        sampling=(), ticket=None):
+                        sampling=(), ticket=None, *, on_status=None, waited_s=0.0):
         """Try one artifact across its eligible workers, or return no capacity."""
         chat = output_format == "chat"
         request = {"model": model, "digest": digest}
@@ -1393,6 +1464,9 @@ class LlmPool:
             job["worker"] = self.hub.state.get_module_name(key)
             self.reserved.add(key)
             started = self.last_dispatch[key] = time.monotonic()
+            await _emit_status(on_status, {
+                "state": "running", "model": model, "waited_s": round(waited_s, 1),
+            })
             try:
                 # A lost response is ambiguous. Do not replay on another worker.
                 reply = await asyncio.wait_for(self.hub.request_response(

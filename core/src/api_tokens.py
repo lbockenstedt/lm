@@ -215,7 +215,10 @@ def bearer_session(request):
         scope = getattr(request, "scope", None)
         path = (scope.get("path") if isinstance(scope, dict) and isinstance(scope.get("path"), str)
                 else getattr(getattr(request, "url", None), "path", ""))
-        match = re.fullmatch(r"/api/llm/openai/([^/]+)/v1/(?:models|chat/completions)", path)
+        match = re.fullmatch(
+            r"/api/llm/openai/([^/]+)/v1/(?:models|chat/completions|requests/[0-9]{10}-[a-f0-9]{32})",
+            path,
+        )
         tenant = rec.get("llm_tenant")
         if not match or not isinstance(tenant, str) or not tenant.strip():
             return None

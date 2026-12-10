@@ -209,9 +209,27 @@ TLS still need qualification.
 
 Both nonstreaming responses and SSE are supported, but SSE is **buffered**:
 the worker completes the entire inference before the hub emits the response.
-It is not token-by-token inference streaming. A requested usage record is sent
-only when the worker reports token counts. Update both hub and worker before
-use; existing prompt-only calls remain compatible with older workers.
+It is not token-by-token inference streaming. While a streaming request (`stream: true`)
+is queued behind busy workers or waiting on inference, the hub starts the SSE response
+immediately (with `X-Accel-Buffering: no`) and emits standard SSE comment keepalives
+(`: lm-status {"state": "queued"|"running", "position": N, "queued": M, "waited_s": ...}`)
+on enqueue, whenever queue position changes, and every 15 seconds so reverse proxies and
+OpenAI clients do not time out waiting for headers. Non-streaming clients can opt into
+asynchronous queueing by sending `Prefer: respond-async`, which returns HTTP `202 Accepted`
+with `Retry-After` and a caller- and tenant-bound `poll_url`
+(`/api/llm/openai/<tenant>/v1/requests/<request_id>`, also accepted by LLM-scoped bearer
+tokens); polling returns `202` with live queue/running progress until the final OpenAI
+completion (`200`) or error is stored. Callers can also send `X-LM-Queue-Wait: <seconds>`
+(clamped to `0..llm_queue_wait_s`; `0` for fail-fast) to shorten their wait and receive
+an immediate `503` with `Retry-After` and queue depth when all workers are busy. On the
+Hub WebSocket path (`LLM_COMPLETE`), setting `notify_progress: true` opts into signed
+`HUB_PROGRESS` queue/running updates carrying `correlation_id`, `request_id`, `state`,
+`position`, `queued`, and `waited_s`, and `RequestJournal` `operation="status"` replies
+also include live `queue_state`, `position`, `queued`, and `waited_s` fields. A requested
+usage record is sent only when the worker reports token counts. Update both hub and worker
+before use; existing prompt-only calls remain compatible with older workers.
+A dropped `message.thinking` reasoning trace of up to 2 MiB is accepted on `/api/chat`
+alongside a 256 KiB reply, and malformed unclosed leading `<think>` content is rejected.
 
 On the hub–worker wire, `LLM_WORKER_STATUS` advertises `supports_chat_v1`.
 Only a worker that reports it receives `LLM_CHAT` with `model`, `digest`,
