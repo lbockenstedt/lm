@@ -23,36 +23,56 @@ and test command), reviewing every diff, running the tests and smoke checks,
 commits and pushes, live production actions, and answers the user is waiting
 on. It does not write routine code itself beyond the 5-line exception below.
 
-### Local resources first; cloud ladder is a fallback
+### Free / local resources first; cloud ladder is a fallback (explicit human bypass only)
 
-For interactive sessions, fleet rule 1.10 takes precedence: use suitable local
-or free resources before paid cloud, even when they take longer.
+For every interactive session (Copilot, Claude, Antigravity, Codex) and for
+AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate**: always try free
+/ zero-cost resources first — OpenRouter `:free` (Nemotron priority),
+configured local or remote Ollama GPUs, and the Lab Manager LLM pool — before
+spending any paid cloud tokens, even when they take longer.
+
+- **Mandatory pre-task check:** Before starting any coding, scouting, or
+  review task, verify free-tier availability on the current host/pool and
+  confirm the free tier runs first.
+- **Explicit human bypass only:** Never skip the free tier unless the human
+  operator explicitly instructs a bypass for that task (for example, *"Bypass
+  the free models and use `<model>`"*). Naming a cloud model (such as *"use
+  `<model>` to review"*) only selects which cloud model runs **after** the
+  free pass is clean — it never authorizes skipping the free pass.
+- **Strict per-GPU concurrency = 1:** Send at most **1 request at a time** to
+  any single Ollama GPU host; overflow parallel work to OpenRouter `:free`
+  (Nemotron first) and the Lab Manager LLM pool.
+- **AB parity:** AB follows the same zero-cost-first workflow (`openrouter_free_first`
+  → Lab Manager LLM pool) and never bypasses free models to paid cloud unless
+  a human explicitly overrides it in Settings or the free pass is clean/exhausted.
 
 - `local-coder`: fully scoped mechanical edits and focused tests.
 - `local-docs`: prose and comments from supplied, verified facts.
 - `local-scout`: substantial bounded read-only searches.
 - `local-summarizer`: long logs/JSON and commit/PR intent drafts.
 
-Discover and use the local models available on the current host (for example
-via live `GET /api/tags` on the local Ollama endpoint or configured private
-model pool), rather than hard-coding one machine's host addresses or model
-IDs into shared repos. Keep model thinking disabled for local coding/tool
-loops, and never pin local models with a long or negative `keep_alive`. Keep
-local inputs small and precise; the number of named files alone is not a
-reason to bypass local after the change is fully scoped.
+Discover and use the local/remote GPU models available on the current host
+(for example via live `GET /api/tags` on configured Ollama endpoints or the
+private Lab Manager LLM pool), rather than hard-coding one machine's host
+addresses or model IDs into shared repos. Keep model thinking disabled for
+local coding/tool loops, and never pin local models with a long or negative
+`keep_alive`. Keep local inputs small and precise; the number of named files
+alone is not a reason to bypass local after the change is fully scoped.
 
 Do not offload dense new parsing specifications, security, auth, tenant or
 credential work, design/cross-service diagnosis, live operations, or final
-pre-push reviews to local models. The coordinator keeps its duties above and
-the 5-line exception below.
+frontier pre-push attestation to local models — **except** that free
+local/remote GPU pre-review passes MUST run before paid cloud frontier review
+to catch defects at $0. The coordinator keeps its duties above and the 5-line
+exception below.
 
-Try a suitable local model once. If local work is unsuitable, unavailable on
-the current host or pool, or the attempt is unusable, state the specific
-reason and check the spend gate before cloud dispatch. Do not loop on a
-failed local attempt or start services/install models to make it work. Run
-local work in the background alongside independent work, review every diff,
-and record every result. AB's cloud routing and review thresholds do not
-change.
+Try suitable free/local models until progress stalls or every free endpoint is
+verified unavailable/exhausted. If free/local work is unsuitable, unavailable
+on the current host or pool, or unusable, state the specific reason and check
+the spend gate before cloud dispatch. Do not loop endlessly on a stuck attempt
+or start services/install models to make it work. Run free/local work in the
+background alongside independent work, review every diff, and record every
+result. AB's cloud review thresholds and 3-turn paid cap do not change.
 
 When cloud coding is needed, use the policy's `coding.ladder`, cheapest cloud
 rung first:
