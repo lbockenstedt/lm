@@ -209,9 +209,27 @@ TLS still need qualification.
 
 Both nonstreaming responses and SSE are supported, but SSE is **buffered**:
 the worker completes the entire inference before the hub emits the response.
-It is not token-by-token inference streaming. A requested usage record is sent
-only when the worker reports token counts. Update both hub and worker before
-use; existing prompt-only calls remain compatible with older workers.
+It is not token-by-token inference streaming. While a streaming request (`stream: true`)
+is queued behind busy workers or waiting on inference, the hub starts the SSE response
+immediately (with `X-Accel-Buffering: no`) and emits standard SSE comment keepalives
+(`: lm-status {"state": "queued"|"running", "position": N, "queued": M, "waited_s": ...}`)
+on enqueue, whenever queue position changes, and every 15 seconds so reverse proxies and
+OpenAI clients do not time out waiting for headers. Non-streaming clients can opt into
+asynchronous queueing by sending `Prefer: respond-async`, which returns HTTP `202 Accepted`
+with `Retry-After` and a caller- and tenant-bound `poll_url`
+(`/api/llm/openai/<tenant>/v1/requests/<request_id>`, also accepted by LLM-scoped bearer
+tokens); polling returns `202` with live queue/running progress until the final OpenAI
+completion (`200`) or error is stored. Callers can also send `X-LM-Queue-Wait: <seconds>`
+(clamped to `0..llm_queue_wait_s`; `0` for fail-fast) to shorten their wait and receive
+an immediate `503` with `Retry-After` and queue depth when all workers are busy. On the
+Hub WebSocket path (`LLM_COMPLETE`), setting `notify_progress: true` opts into signed
+`HUB_PROGRESS` queue/running updates carrying `correlation_id`, `request_id`, `state`,
+`position`, `queued`, and `waited_s`, and `RequestJournal` `operation="status"` replies
+also include live `queue_state`, `position`, `queued`, and `waited_s` fields. A requested
+usage record is sent only when the worker reports token counts. Update both hub and worker
+before use; existing prompt-only calls remain compatible with older workers.
+A dropped `message.thinking` reasoning trace of up to 2 MiB is accepted on `/api/chat`
+alongside a 256 KiB reply, and malformed unclosed leading `<think>` content is rejected.
 
 On the hub–worker wire, `LLM_WORKER_STATUS` advertises `supports_chat_v1`.
 Only a worker that reports it receives `LLM_CHAT` with `model`, `digest`,
@@ -242,10 +260,11 @@ certificate). In the WebUI, LLM → Dashboard → **AppBuilder work** edits this
 (for example `scout`, `review`, `review_deep`, `coding`). With no rule saved, AppBuilder uses the shared workers for `scout`, `summary`, `pr_summary`, `coding`, `reasoning`, `review` and `review_deep`; saving a rule (even with no tasks) replaces that default. The tenant comes only from this
 setting, never from the request. The caller is the AppBuilder certificate marked in the LE module (`ab_cert_identities`); an optional `certificate` in the rule narrows it to one SAN. A task outside the list, or a different
 certificate, returns `not_configured`; up to 16 AppBuilder jobs run on the pool at once over AppBuilder's single connection (more get `no_capacity`); a busy pool returns `no_capacity`, and
-AB retries it (or, with `lm_pool_only` off in AB, uses its own providers). The `review` task is a filter
-reviewer; The review ladder is `review` (Qwen), then `review_deep` (DeepSeek, skipped
-when it is not serving), then AB's cloud frontier reviewer, whose verdict
-alone passes a panel. Findings go back to the coder and through the same
+AB retries it (or, with `lm_pool_only` off in AB, uses its own providers for eligible non-review tasks).
+Enabled reviews run the configured `review` (Qwen) and `review_deep` (DeepSeek)
+pool filters first; an unavailable filter blocks cloud review. OpenRouter is not a
+reviewer. AB's cloud frontier reviewer's verdict alone passes a ladder panel.
+Findings go back to the coder and through the same
 ladder until they are fixed or rounds stop making progress.
 
 AB's `LM_REPO_TOOLS` setting (on by default) enables bounded source reads for local fixes/reviews and guarded edits for local feature builds, through JSON `LLM_COMPLETE` turns (`format=json`). Inference stays on the configured pool; AB executes only the offered repository tools, never a shell or worker-side code. The host still runs the existing tests and reviews. Feature proposals save their exact base, binary patch including new files, conversation, total iteration counters, classification and guard stage in processed-issue JSON (8 MiB per checkpoint, never truncated). Busy capacity pauses as `awaiting_local`; a fresh private checkout restores the proposal without regenerating completed stages. Changed request identity refuses a stale checkpoint. Turning the setting off restores prompt-only fixes/reviews and existing nonlocal feature builders.

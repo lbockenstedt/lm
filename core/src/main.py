@@ -6439,7 +6439,34 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 and self._hub_request_authorized(spoke_id, peer_cert_identity)):
             result = {"status": "ERROR", "code": "no_capacity", "retryable": True}
         else:
-            result = await self.handle_hub_request(spoke_id, req, peer_cert_identity)
+            on_status = None
+            if isinstance(req, dict) and req.get("type") == "LLM_COMPLETE" and req.get("notify_progress") is True:
+                async def _send_progress(info):
+                    """Push signed HUB_PROGRESS queue/running updates while LLM_COMPLETE waits."""
+                    if (reply_socket is not None
+                            and self.active_connections.get(self._primary_key(spoke_id)) is not reply_socket):
+                        return
+                    prog_msg = Message(
+                        header=MessageHeader(
+                            message_id=str(uuid.uuid4()),
+                            timestamp=time.time(),
+                            sender_id="hub",
+                            destination_id=spoke_id,
+                        ),
+                        payload=MessagePayload(
+                            type="HUB_PROGRESS",
+                            data={**info, "correlation_id": req_id,
+                                  "request_id": req.get("request_id"),
+                                  "task": req.get("task")},
+                        ),
+                    )
+                    try:
+                        await self.send_to_spoke(prog_msg)
+                    except Exception as e:  # noqa: BLE001 — progress updates are best-effort
+                        logger.debug(f"Failed to send HUB_PROGRESS to {spoke_id}: {e}")
+                on_status = _send_progress
+            result = await self.handle_hub_request(
+                spoke_id, req, peer_cert_identity, on_status=on_status)
         if (reply_socket is not None
                 and self.active_connections.get(self._primary_key(spoke_id)) is not reply_socket):
             return
@@ -9349,7 +9376,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         return any(name in pinned for name in peer_cert_identity)
 
     async def handle_hub_request(self, spoke_id: str, req: Dict[str, Any],
-                                 peer_cert_identity=None) -> Dict[str, Any]:
+                                 peer_cert_identity=None, *, on_status=None) -> Dict[str, Any]:
         """Dispatch a HUB_REQUEST from an approved agent and return a result dict.
 
         This is the reverse of the normal Hub->spoke command direction: an
@@ -9379,7 +9406,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             if req_type == "LLM_PR_SUMMARY":
                 return await self.llm_pool.ab_pr_summary(req, peer_cert_identity)
             if req_type == "LLM_COMPLETE":
-                return await self.llm_pool.ab_complete(req, peer_cert_identity)
+                return await self.llm_pool.ab_complete(req, peer_cert_identity, on_status=on_status)
             # Return all logs, minus security lines (AB files public GitHub issues).
             if req_type == "GET_LOGS":
                 out = await asyncio.to_thread(self.collect_all_logs)
