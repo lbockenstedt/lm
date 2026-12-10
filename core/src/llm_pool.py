@@ -1464,10 +1464,10 @@ class LlmPool:
             job["worker"] = self.hub.state.get_module_name(key)
             self.reserved.add(key)
             started = self.last_dispatch[key] = time.monotonic()
-            await _emit_status(on_status, {
-                "state": "running", "model": model, "waited_s": round(waited_s, 1),
-            })
             try:
+                await _emit_status(on_status, {
+                    "state": "running", "model": model, "waited_s": round(waited_s, 1),
+                })
                 # A lost response is ambiguous. Do not replay on another worker.
                 reply = await asyncio.wait_for(self.hub.request_response(
                     key, "LLM_CHAT" if chat else "LLM_COMPLETE", request, timeout=7230), timeout=7235)

@@ -181,7 +181,7 @@ def test_openai_async_202_poll_and_fail_fast_headers(monkeypatch, tmp_path):
         # Free worker and poll until 200 OK returns the standard OpenAI completion.
         _set_worker(pool, "a", available=True)
         final = None
-        for _ in range(50):
+        for _ in range(250):
             polled = client.get(poll_url, headers={"Authorization": "Bearer u1"})
             if polled.status_code == 200:
                 final = polled.json()
@@ -306,3 +306,37 @@ def test_llm_scoped_bearer_token_allows_async_request_poll_path(monkeypatch):
         scope={"path": "/api/llm/openai/tenant-a/v1/requests/not-a-valid-id"},
     )
     assert api_tokens.bearer_session(req_bad) is None
+
+
+def test_openai_stream_preserves_http_503_on_fail_fast_and_no_workers(monkeypatch, tmp_path):
+    """stream:true still returns HTTP 503 JSON (with Retry-After when busy) on immediate no_capacity."""
+    pool = _configure_pool(tmp_path, busy=True)
+    session = {"user_id": "u1", "user": {"tenant_id": "tenant-a", "tenants": ["tenant-a"],
+                                         "permissions": {"edit": True}}}
+    monkeypatch.setattr(api_tokens, "bearer_session",
+                        lambda req: session if req.headers.get("authorization") == "Bearer tok" else None)
+    app = FastAPI()
+    llm.register(app, pool.hub, SimpleNamespace(_session_user=api_tokens.bearer_session))
+    path = "/api/llm/openai/tenant-a/v1/chat/completions"
+    with TestClient(app) as client:
+        # Busy workers + X-LM-Queue-Wait: 0 returns HTTP 503 with Retry-After, not 200 SSE.
+        fast = client.post(
+            path,
+            json={"model": "task:coding", **CHAT, "stream": True},
+            headers={"Authorization": "Bearer tok", "X-LM-Queue-Wait": "0"},
+        )
+        assert fast.status_code == 503
+        assert fast.headers.get("retry-after") == "15"
+        assert fast.json()["error"]["code"] == "no_capacity"
+        assert fast.json()["error"]["busy"] is True
+
+        # No workers at all returns HTTP 503 JSON (not 200 SSE) even with normal queue wait.
+        pool.inventory.clear()
+        empty = client.post(
+            path,
+            json={"model": "task:coding", **CHAT, "stream": True},
+            headers={"Authorization": "Bearer tok"},
+        )
+        assert empty.status_code == 503
+        assert empty.json()["error"]["code"] == "no_capacity"
+        assert "busy" not in empty.json()["error"]

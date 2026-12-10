@@ -335,6 +335,7 @@ def register(app, hub, ctx):
 
     def _format_openai_result(result, model, options):
         """Convert one pool completion result into (http_status, body_dict, headers_dict, usage, message, finish)."""
+        # Map pool errors (including fail-fast busy capacity) to OpenAI error payloads + Retry-After.
         if result.get("status") != "SUCCESS":
             code = result.get("code", "inference_failed")
             status = 503 if code in ("no_capacity", "schema_validator_unavailable") else 400
@@ -348,6 +349,7 @@ def register(app, hub, ctx):
             body = {"error": {"message": "Local inference failed: " + str(code),
                               "type": "invalid_request_error", "code": str(code), **extra}}
             return status, body, hdrs, None, None, None
+        # Compute optional token usage and enforce stream_options.include_usage.
         metrics = result.get("metrics", {})
         if "prompt_eval_count" in metrics and "eval_count" in metrics:
             usage = {"prompt_tokens": metrics["prompt_eval_count"], "completion_tokens": metrics["eval_count"],
@@ -358,6 +360,7 @@ def register(app, hub, ctx):
             body = {"error": {"message": "Worker did not report token usage",
                               "type": "invalid_request_error", "code": "invalid_response"}}
             return 400, body, {}, None, None, None
+        # Wrap the normalized assistant message in an OpenAI chat.completion envelope.
         ident, created, message = "chatcmpl-" + uuid.uuid4().hex, int(time.time()), result["message"]
         finish = "tool_calls" if message.get("tool_calls") else "stop"
         common = {"id": ident, "created": created, "model": model}
@@ -427,26 +430,83 @@ def register(app, hub, ctx):
             "Cache-Control": "no-store", "Location": poll_url, "Retry-After": "5",
         })
 
-    def _stream_openai_chat(effective, task_name, model, chat, options, max_wait):
-        """Start SSE immediately with : lm-status keepalives while queued/running, then emit chunks."""
+    async def _stream_openai_chat(effective, task_name, model, chat, options, max_wait):
+        """Wait for either an immediate pre-dispatch failure (HTTP 4xx/5xx) or the first status event, then stream SSE."""
+        status_q = asyncio.Queue()
+        last_status = {"state": "queued", "waited_s": 0.0}
+        running_started = [False]
+
+        def _push_status(info):
+            """Record latest status, track dispatch transition, and wake the SSE loop immediately."""
+            if info.get("state") == "running":
+                running_started[0] = True
+            last_status.clear()
+            last_status.update(info)
+            status_q.put_nowait(dict(info))
+
+        def _consume_detached(task):
+            """Consume exceptions from an in-flight task shielded past client disconnect."""
+            if not task.cancelled():
+                task.exception()
+
+        def _emit_completion_chunks(body, usage, message, finish):
+            """Yield standard OpenAI chat.completion.chunk frames for a completed response."""
+            common = {"id": body["id"], "created": body["created"], "model": model}
+            delta = dict(message)
+            if "tool_calls" in delta:
+                delta["tool_calls"] = [{**call, "index": index}
+                                       for index, call in enumerate(delta["tool_calls"])]
+            for choice in ({"index": 0, "delta": delta, "finish_reason": None},
+                           {"index": 0, "delta": {}, "finish_reason": finish}):
+                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
+                                              "choices": [choice], "usage": None}) + "\n\n"
+            if options.get("include_usage"):
+                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
+                                              "choices": [], "usage": usage}) + "\n\n"
+            yield "data: [DONE]\n\n"
+
+        # Race completion against the first queue/running event so pre-dispatch failures
+        # (no_capacity, X-LM-Queue-Wait: 0, invalid_request) still return HTTP 503/400 JSON.
+        started = time.monotonic()
+        comp_task = asyncio.create_task(hub.llm_pool.complete(
+            effective, {"task": task_name, "format": "chat", "chat": chat},
+            on_status=_push_status, max_wait_s=max_wait))
+        first_waiter = asyncio.create_task(status_q.get())
+        try:
+            done, _ = await asyncio.wait(
+                {comp_task, first_waiter}, return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            first_waiter.cancel()
+            if not comp_task.done():
+                comp_task.cancel()
+            raise
+        if comp_task in done and first_waiter not in done:
+            first_waiter.cancel()
+            try:
+                await first_waiter
+            except asyncio.CancelledError:
+                pass
+            result = await comp_task
+            status, body, hdrs, usage, message, finish = _format_openai_result(result, model, options)
+            if status != 200:
+                return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store", **hdrs})
+
+            async def _immediate_chunks():
+                """Emit SSE chunks for a completion that finished before any queue event."""
+                for chunk in _emit_completion_chunks(body, usage, message, finish):
+                    yield chunk
+
+            return StreamingResponse(_immediate_chunks(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+        initial_event = first_waiter.result()
+
         async def chunks():
             """Emit SSE queue-status keepalives while waiting, then the completed OpenAI chunks."""
-            status_q = asyncio.Queue()
-            last_status = {"state": "queued", "waited_s": 0.0}
-
-            def _push_status(info):
-                """Record latest status and wake the SSE loop immediately."""
-                last_status.clear()
-                last_status.update(info)
-                status_q.put_nowait(dict(info))
-
-            # Start inference in a task so SSE headers flush immediately and keepalives flow.
-            comp_task = asyncio.create_task(hub.llm_pool.complete(
-                effective, {"task": task_name, "format": "chat", "chat": chat},
-                on_status=_push_status, max_wait_s=max_wait))
-            started = time.monotonic()
             waiter = None
             try:
+                yield ": lm-status " + json.dumps(initial_event, sort_keys=True) + "\n\n"
                 while not comp_task.done():
                     waiter = asyncio.create_task(status_q.get())
                     done, _ = await asyncio.wait(
@@ -471,7 +531,11 @@ def register(app, hub, ctx):
                 if waiter is not None and not waiter.done():
                     waiter.cancel()
                 if not comp_task.done():
-                    comp_task.cancel()
+                    if running_started[0]:
+                        # Once dispatched to a worker, let the worker reservation finish cleanly.
+                        comp_task.add_done_callback(_consume_detached)
+                    else:
+                        comp_task.cancel()
 
             # Drain any status updates queued right before completion, then emit the final reply.
             while not status_q.empty():
@@ -481,19 +545,8 @@ def register(app, hub, ctx):
                 yield "data: " + json.dumps(body) + "\n\n"
                 yield "data: [DONE]\n\n"
                 return
-            common = {"id": body["id"], "created": body["created"], "model": model}
-            delta = dict(message)
-            if "tool_calls" in delta:
-                delta["tool_calls"] = [{**call, "index": index}
-                                       for index, call in enumerate(delta["tool_calls"])]
-            for choice in ({"index": 0, "delta": delta, "finish_reason": None},
-                           {"index": 0, "delta": {}, "finish_reason": finish}):
-                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
-                                              "choices": [choice], "usage": None}) + "\n\n"
-            if options.get("include_usage"):
-                yield "data: " + json.dumps({**common, "object": "chat.completion.chunk",
-                                              "choices": [], "usage": usage}) + "\n\n"
-            yield "data: [DONE]\n\n"
+            for chunk in _emit_completion_chunks(body, usage, message, finish):
+                yield chunk
 
         return StreamingResponse(chunks(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
@@ -542,20 +595,23 @@ def register(app, hub, ctx):
                 effective, {"task": task_name, "format": "chat", "chat": chat}, max_wait_s=max_wait)
             status, body, hdrs, _u, _m, _f = _format_openai_result(result, model, options)
             return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store", **hdrs})
-        return _stream_openai_chat(effective, task_name, model, chat, options, max_wait)
+        return await _stream_openai_chat(effective, task_name, model, chat, options, max_wait)
 
     @app.get("/api/llm/openai/{tenant}/v1/requests/{request_id}")
     async def openai_request_status(request: Request, tenant: str, request_id: str):
         """Poll a tenant- and caller-scoped async OpenAI chat request."""
+        # Authenticate caller and require both tenant edit scope and a caller identity.
         effective, session = _openai_auth_session(request, tenant, run=True)
         identities = _openai_actor_identities(effective, session)
         if not identities:
             return openai_error("Caller identity required for async chat requests", 403, "forbidden")
+        # Query the caller-bound OpenAI RequestJournal.
         journal = hub.llm_pool.openai_request_journal()
         try:
             outcome = await journal.poll(request_id, effective, identities)
         except (OSError, ValueError):
             return openai_error("Async chat receipt storage unavailable", 503, "request_journal_unavailable")
+        # Return completed response, live 202 queue progress, or 404/410 terminal miss.
         if outcome.get("status") == "DONE":
             stored = outcome["result"]
             hdrs = {"Cache-Control": "no-store", **(stored.get("headers") or {})}

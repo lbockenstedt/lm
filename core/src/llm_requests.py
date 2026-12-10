@@ -1,8 +1,9 @@
-"""Certificate-bound local-inference receipts, persisted before dispatch and after completion.
+"""Identity-bound local-inference receipts, persisted before dispatch and after completion.
 
 An AB disconnect does not cancel inference. A hub restart cannot prove an old
 worker stopped, so a recorded running request without its task is UNKNOWN,
-never permission to replay. Receipts expire; expired IDs cannot dispatch again.
+never permission to replay. Receipts store only the terminal result envelope
+(never prompts or credentials) and expire after TTL; expired IDs cannot dispatch again.
 """
 import asyncio
 import hashlib
