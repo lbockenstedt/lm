@@ -1,8 +1,9 @@
-"""Certificate-bound local-inference receipts, persisted before dispatch and after completion.
+"""Identity-bound local-inference receipts, persisted before dispatch and after completion.
 
 An AB disconnect does not cancel inference. A hub restart cannot prove an old
 worker stopped, so a recorded running request without its task is UNKNOWN,
-never permission to replay. Receipts expire; expired IDs cannot dispatch again.
+never permission to replay. Receipts store only the terminal result envelope
+(never prompts or credentials) and expire after TTL; expired IDs cannot dispatch again.
 """
 import asyncio
 import hashlib
@@ -25,9 +26,28 @@ class RequestJournal:
         """Resolve the state path lazily and retain live tasks independently of sockets."""
         self.path = path
         self.running = {}
+        self.live_status = {}
         self.lock = asyncio.Lock()
         self.pruned_at = 0
         self.receipts = 0
+
+    def set_live_status(self, key, info):
+        """Record volatile queue/running progress for an active request (never written to disk)."""
+        if key in self.running and isinstance(info, dict):
+            self.live_status[key] = dict(info)
+
+    def _status_payload(self, key):
+        """Extract bounded additive queue-progress fields for a live request."""
+        live = self.live_status.get(key)
+        if not isinstance(live, dict):
+            return {}
+        out = {}
+        if isinstance(live.get("state"), str):
+            out["queue_state"] = live["state"]
+        for field in ("position", "queued", "waited_s"):
+            if live.get(field) is not None:
+                out[field] = live[field]
+        return out
 
     def _file(self, key):
         """Map an internally hashed identity to an owner-only receipt path."""
@@ -78,7 +98,7 @@ class RequestJournal:
                     count += 1
         return count
 
-    async def request(self, request, tenant, identities, run):
+    async def request(self, request, tenant, identities, run, *, on_admit=None):
         """Check the current certificate/task/tenant before disclosing or starting a job."""
         request_id = request.get("request_id", "")
         match = re.fullmatch(r"([0-9]{10})-[a-f0-9]{32}", request_id) if isinstance(request_id, str) else None
@@ -108,8 +128,9 @@ class RequestJournal:
                     return {**row["result"], "request_id": request_id, "request_state": "done"}
                 state = "running" if key in self.running else "unknown"
                 if request.get("operation") == "status" or state == "unknown":
+                    extra = self._status_payload(key) if state == "running" else {}
                     return {"status": "ERROR", "code": "request_" + state,
-                            "request_id": request_id, "request_state": state}
+                            "request_id": request_id, "request_state": state, **extra}
             elif request.get("operation") == "status":
                 return {"status": "ERROR", "code": "request_unknown",
                         "request_id": request_id, "request_state": "unknown"}
@@ -122,12 +143,65 @@ class RequestJournal:
                 row = {"tenant": tenant, "task": request["task"], "fingerprint": fingerprint, "state": "running"}
                 await asyncio.to_thread(self._write, key, row)
                 self.receipts += 1
+                if callable(on_admit):
+                    on_admit(key)
                 task = asyncio.create_task(self._run(key, row, run))
                 task.add_done_callback(self._observe)
                 self.running[key] = task
             task = self.running[key]
         # Losing AB's response socket does not cancel the underlying task or its receipt.
         return {**await asyncio.shield(task), "request_id": request_id, "request_state": "done"}
+
+    async def submit(self, request_id, task_name, tenant, identities, run, initial_status=None, *, on_admit=None):
+        """Start a detached, identity-bound async request and return immediately without awaiting completion."""
+        # Validate request_id syntax and caller identities before touching disk.
+        match = re.fullmatch(r"([0-9]{10})-[a-f0-9]{32}", request_id) if isinstance(request_id, str) else None
+        if not match or not identities:
+            return {"status": "ERROR", "code": "invalid_request"}
+        key = hashlib.sha256(json.dumps([sorted(identities), request_id]).encode()).hexdigest()
+        # Admit the new receipt under the lock and launch the detached inference task.
+        async with self.lock:
+            if time.time() - self.pruned_at > 3600:
+                self.receipts = await asyncio.to_thread(self._prune)
+                self.pruned_at = time.time()
+            if self.receipts >= 5000 or len(self.running) >= 128:
+                return {"status": "ERROR", "code": "no_capacity", "reason": "request_journal_full"}
+            row = {"tenant": tenant, "task": task_name, "state": "running"}
+            await asyncio.to_thread(self._write, key, row)
+            self.receipts += 1
+            if isinstance(initial_status, dict):
+                self.live_status[key] = dict(initial_status)
+            if callable(on_admit):
+                on_admit(key)
+            task = asyncio.create_task(self._run(key, row, run))
+            task.add_done_callback(self._observe)
+            self.running[key] = task
+        return {"status": "ACCEPTED", "request_id": request_id, "request_state": "running",
+                **self._status_payload(key)}
+
+    async def poll(self, request_id, tenant, identities):
+        """Return live queue/running progress or the completed result for one identity-bound async request."""
+        # Validate request_id format, caller identities, and expiry before touching disk.
+        match = re.fullmatch(r"([0-9]{10})-[a-f0-9]{32}", request_id) if isinstance(request_id, str) else None
+        if not match or not identities:
+            return {"status": "ERROR", "code": "invalid_request"}
+        age = time.time() - int(match[1])
+        if age < -300:
+            return {"status": "ERROR", "code": "invalid_request"}
+        if age > self.TTL:
+            return {"status": "ERROR", "code": "request_expired", "request_state": "unknown"}
+        key = hashlib.sha256(json.dumps([sorted(identities), request_id]).encode()).hexdigest()
+        # Read the receipt and enforce tenant ownership before disclosing any state.
+        async with self.lock:
+            row = await asyncio.to_thread(self._read, key)
+            if row is None or not same_tenant(row.get("tenant"), tenant):
+                return {"status": "ERROR", "code": "request_unknown", "request_state": "unknown"}
+            if row.get("state") == "done" and isinstance(row.get("result"), dict):
+                return {"status": "DONE", "request_id": request_id, "result": row["result"]}
+            if key in self.running:
+                return {"status": "PENDING", "request_id": request_id, "request_state": "running",
+                        **self._status_payload(key)}
+            return {"status": "ERROR", "code": "request_unknown", "request_state": "unknown"}
 
     @staticmethod
     def _observe(task):
@@ -151,3 +225,4 @@ class RequestJournal:
         finally:
             async with self.lock:
                 self.running.pop(key, None)
+                self.live_status.pop(key, None)
