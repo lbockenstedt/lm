@@ -1172,12 +1172,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Key-clone probe state (surface G). When a spoke's CURRENT and a BACKUP
         # key are seen in simultaneous use from two DIFFERENT source IPs, we
         # cannot yet tell a real clone from a legitimate DHCP move that left a
-        # stale/unclosed session behind. First sighting ARMS a watch here and
-        # kills both sessions; if the exact same cross-IP current+backup
-        # conflict recurs within _CLONE_WATCH_WINDOW (both clients came back and
-        # are actively reusing the keys) it is CONFIRMED as a compromise. A DHCP
-        # move never reappears from the old IP, so it never confirms and the
-        # watch simply ages out. pk -> {"since": ts, "ips": {ip_a, ip_b}}.
+        # stale/unclosed session behind. The watch closes both sockets and waits
+        # through a grace period; only a fresh recurrence after grace escalates.
         self._clone_watch: Dict[str, dict] = {}
         # NAC (CPPM) spokes that are CONNECTED but UNCONFIGURED — i.e. no
         # nac_instances entry is bound to this spoke (or the bound instance has
@@ -1922,13 +1918,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         """
         The low-level send function used by the Mailbox.
 
-        ``signing_secret`` overrides the key used to sign THIS one message. It
-        is used ONLY for ``SPOKE_UPDATE_SESSION_KEY`` delivery, which must be
-        signed with the PRE-rotation secret the spoke still holds — the spoke
-        cannot verify a frame signed with the new secret it has not installed
-        yet, so signing the key-delivery push with the new key makes it drop the
-        push and permanently desync. When None, sign with the spoke's current
-        key as usual.
+        ``signing_secret`` overrides the key used to sign THIS one message.
+        Rotation delivery and liveness probes can require the previous key a
+        spoke still holds. When None, use the current key.
         """
         # Find the destination and its live connection.
         spoke_id = message.header.destination_id
@@ -2053,7 +2045,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 await self._send_liveness_ping(spoke_id, nonce)
             # Install the sender; failures are only logged.
             try:
-                websocket.set_probe_sender(_sender)
+                websocket.set_probe_sender(
+                    _sender, on_complete=self._pending_liveness_nonces.discard)
             except Exception:  # noqa: BLE001 — never break install over probe wiring
                 logger.debug("could not arm liveness probe for %s", spoke_id)
 
@@ -2076,9 +2069,22 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         )
         # Remember the nonce so the reply can be matched.
         self._pending_liveness_nonces.add(nonce)
-        # Send it; on failure forget the nonce and re-raise.
+        # A history-key connection cannot verify a probe signed by the current
+        # key. Use the key that authenticated this active socket.
         try:
-            await self.send_to_spoke(msg)
+            pk = self._primary_key(spoke_id)
+            ws = self.active_connections.get(pk)
+            key_id = (getattr(ws, "verified_current_key_id", None)
+                      or self.active_connection_key_ids.get(pk))
+            current = self.key_manager.keys.get(pk)
+            signing_secret = None
+            if key_id and (not current or key_id != current.key_id):
+                key = next((k for k in self.key_manager.history.get(pk, [])
+                            if k.key_id == key_id), None)
+                if key is None:
+                    raise ConnectionError("liveness probe key is no longer available")
+                signing_secret = key.secret
+            await self.send_to_spoke(msg, signing_secret=signing_secret)
         except Exception:
             self._pending_liveness_nonces.discard(nonce)
             raise
@@ -5107,53 +5113,71 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 "message": f"revoked; old secret invalidated, approval dropped — "
                            f"re-onboard + re-approve to return"}
 
-    # Seconds a key-clone watch stays armed after strike 1. A legit DHCP move
-    # reconnects within seconds from its new IP and never re-creates the
-    # cross-IP conflict; a live clone's two boxes both retry and do. Long enough
-    # to catch a retry storm, short enough that a real clone is caught promptly.
+    # Allow old and new egress paths time to settle before escalating.
     _CLONE_WATCH_WINDOW = 120.0
+    _CLONE_WATCH_IDLE = 600.0
 
     def _arm_clone_watch(self, pk: str, current_ip: str, backup_ip: str) -> None:
-        """Record strike 1 of a cross-IP current+backup key reuse (surface G).
-
-        Stores the offending IP pair + timestamp so a recurrence within
-        ``_CLONE_WATCH_WINDOW`` (``_clone_watch_confirms``) escalates to a
-        confirmed compromise. Re-arming refreshes the timestamp/pair."""
-        # Record when the watch started and which two IPs were involved.
+        """Start the grace period for a cross-IP current/backup key overlap."""
+        now = time.monotonic()
         self._clone_watch[pk] = {
-            "since": time.time(),
+            "since": now,
+            "last_conflict": now,
             "ips": {current_ip, backup_ip},
+            "historical_ip": self._known_ip(pk),
         }
 
     def _clone_watch_confirms(self, pk: str, current_ip: str,
                               backup_ip: str) -> bool:
-        """Strike 2: True iff a watch armed by ``_arm_clone_watch`` is still live
-        and the SAME cross-IP pair is reusing the keys again.
-
-        A recurrence means both clients came back and are actively reusing the
-        keys — a real clone. A legit DHCP move never reappears from the old IP so
-        the pair never matches and the (expired) watch is dropped. Consumes the
-        watch on a confirmed match; refreshes it for a different IP pair (still
-        strike 1)."""
-        # No watch: not confirmed.
+        """Confirm a recurring pair only after its grace period has elapsed."""
         w = self._clone_watch.get(pk)
         if not w:
+            self._arm_clone_watch(pk, current_ip, backup_ip)
             return False
-        # Expired watch: drop it and treat this as a new first strike.
-        if time.time() - w.get("since", 0.0) > self._CLONE_WATCH_WINDOW:
-            self._clone_watch.pop(pk, None)  # aged out — treat as a fresh strike 1
+        now = time.monotonic()
+        if (now - w["last_conflict"] > self._CLONE_WATCH_IDLE
+                or {current_ip, backup_ip} != w["ips"]):
+            self._arm_clone_watch(pk, current_ip, backup_ip)
             return False
-        # Same IP pair again: confirmed clone.
-        if {current_ip, backup_ip} == w.get("ips"):
-            self._clone_watch.pop(pk, None)
+        w["last_conflict"] = now
+        return now - w["since"] >= self._CLONE_WATCH_WINDOW
+
+    async def _close_key_reuse_socket(self, spoke_id: str, websocket) -> bool:
+        """Bound a probe close and verify adapters did not swallow a close error."""
+        try:
+            await asyncio.wait_for(
+                websocket.close(1008, "Key reuse from a new IP — rechecking"),
+                timeout=5.0,
+            )
+            state = getattr(websocket, "state", None)
+            if state is not None and getattr(state, "name", state) != "CLOSED":
+                logger.warning("Key-reuse probe could not close socket for %s: state=%s",
+                               spoke_id, state)
+                return False
             return True
-        # Different offending pair — re-arm on the new pair, still strike 1.
-        self._arm_clone_watch(pk, current_ip, backup_ip)
-        return False
+        except Exception:  # noqa: BLE001
+            logger.warning("Key-reuse probe could not close socket for %s",
+                           spoke_id, exc_info=True)
+            return False
+
+    async def _clone_socket_is_live(self, websocket) -> bool:
+        """Require a fresh application-level pong before treating overlap as live."""
+        try:
+            waiter = await asyncio.wait_for(websocket.ping(), timeout=3.0)
+            await asyncio.wait_for(waiter, timeout=3.0)
+            return True
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return False
+        except Exception:  # noqa: BLE001
+            logger.info("Key-reuse liveness probe did not receive a pong", exc_info=True)
+            return False
 
     async def _handle_key_clone_compromise(self, spoke_id: str, pk: str,
                                            current_ip: str, backup_ip: str,
-                                           ws_current, ws_backup) -> None:
+                                           ws_current, ws_backup,
+                                           historical_ip: Optional[str] = None) -> None:
         """Fail-closed response to a key-clone compromise (surface G).
 
         Two sessions for the SAME spoke identity are live from DIFFERENT source
@@ -5164,25 +5188,15 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
           * KILL BOTH sessions and invalidate EVERY credential the identity holds
             (session keys + mTLS cert + approval/PSK binding) so neither side can
             reconnect. This is scoped to the ONE compromised identity.
-          * NSG-block only the *new* IP — the source that reused the keys from a
-            location other than the spoke's HISTORICAL (known-good) IP. We must
-            NOT block the historical IP: a shared NAT/egress may host OTHER
-            legitimate spokes and blocking it would kill them all. The known-good
-            IP is the persisted ``known_ip`` (recorded while the spoke ran on its
-            current key); if unknown we fall back to sparing the current-key
-            session's IP (a harvested BACKUP key is the intruder), which is the
-            same conclusion in the common case.
+          * NSG-block the backup source only if the current key remains at the
+            known-good IP captured at the first conflict. Otherwise attribution
+            is ambiguous and no IP is blocked. In particular, never block a
+            moved site or an unknown historical IP based on an assumption.
         """
-        # The IP this spoke normally connects from.
-        historical_ip = self._known_ip(pk) or current_ip
-        # Block every offending IP that is NOT the historical/known-good one.
-        to_block = sorted({ip for ip in (current_ip, backup_ip)
-                           if ip and ip != historical_ip})
-        # Safety net: never end up blocking the historical IP, but if for some
-        # reason nothing differs from it, block the backup-key IP (the reused
-        # key) as long as it isn't the historical one.
-        if not to_block and backup_ip and backup_ip != historical_ip:
-            to_block = [backup_ip]
+        # A move can change known_ip during the watch. Only attribute the backup
+        # source when the current key is still at the original known-good IP.
+        to_block = ([backup_ip] if historical_ip and current_ip == historical_ip
+                    and backup_ip and backup_ip != historical_ip else [])
 
         # 1. FLAG immediately — CRITICAL audit line + spoke event + a persisted
         #    marker the WebUI surfaces so the operator acts now.
@@ -6537,6 +6551,35 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         self._forget_console_creds_seed(spoke_id)
         # Another socket already holds the slot.
         existing = self.active_connections.get(pk)
+        watch = self._clone_watch.get(pk)
+        if watch and (watch.get("confirmed") or watch.get("confirm_in_progress")):
+            await self._close_key_reuse_socket(spoke_id, websocket)
+            return False
+        if (existing is not None and existing is not websocket and watch
+                and watch.get("closing_socket") is existing):
+            # A socket closed by the probe is not a second connection, even if
+            # its handler has not yet released the slot.
+            if not watch.get("close_complete"):
+                if watch.get("close_in_progress"):
+                    await self._close_key_reuse_socket(spoke_id, websocket)
+                    return False
+                watch["close_in_progress"] = True
+                try:
+                    watch["close_complete"] = await self._close_key_reuse_socket(
+                        spoke_id, existing)
+                finally:
+                    watch["close_in_progress"] = False
+                if self.active_connections.get(pk) is not existing:
+                    return await self._install_active_connection(spoke_id, websocket, key_id)
+                if not watch["close_complete"]:
+                    await self._close_key_reuse_socket(spoke_id, websocket)
+                    return False
+            watch.pop("closing_socket", None)
+            mark_nac_push_unknown(self, spoke_id)
+            self.active_connections[pk] = websocket
+            self.active_connection_key_ids[pk] = key_id
+            self._arm_liveness_probe(spoke_id, websocket)
+            return True
         if existing is not None and existing is not websocket:
             # Which key each side authenticated with.
             current = self.key_manager.keys.get(pk)
@@ -6558,15 +6601,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             # graceful close — leaving a stale/unclosed session on the OLD IP.
             # That looks identical to a clone (same keys, two IPs) at the instant
             # of detection. So we PROBE, per the operator's disambiguation rule:
-            #   * Strike 1 (first sighting): ARM a watch and KILL BOTH sessions.
-            #     A DHCP-moved spoke reconnects only from its new IP; the old
-            #     (stale) IP never comes back, so the exact conflict does not
-            #     recur → the watch ages out and no credentials are touched.
-            #   * Strike 2 (same cross-IP current+backup conflict recurs within
-            #     the window): BOTH clients came back and are actively reusing
-            #     the keys → CONFIRMED clone → fail-closed nuke (kill both,
-            #     invalidate keys + mTLS cert + approval/PSK, NSG-block the
-            #     non-historical IP only).
+            #   * Close both and watch the pair during a grace period.
+            #   * Escalate only if fresh sockets recreate the conflict after
+            #     grace, not if the previously closed socket is still in the slot.
             # One side on the current key and the other on a backup key looks like a clone.
             old_kid = self.active_connection_key_ids.get(pk)
             hist_kids = {k.key_id for k in self.key_manager.history.get(pk, [])}
@@ -6587,37 +6624,50 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                     else:
                         current_ip, backup_ip = old_ip, new_ip
                         ws_current, ws_backup = existing, websocket
-                    # Second strike: handle the compromise and reject.
-                    if self._clone_watch_confirms(pk, current_ip, backup_ip):
-                        # Strike 2 — both clients returned reusing the keys.
-                        await self._handle_key_clone_compromise(
-                            spoke_id, pk, current_ip, backup_ip,
-                            ws_current, ws_backup)
+                    confirmed = self._clone_watch_confirms(pk, current_ip, backup_ip)
+                    watch = self._clone_watch[pk]
+                    if confirmed:
+                        watch["confirm_in_progress"] = True
+                        try:
+                            alive = await self._clone_socket_is_live(existing)
+                        finally:
+                            watch["confirm_in_progress"] = False
+                        if self.active_connections.get(pk) is not existing:
+                            return await self._install_active_connection(
+                                spoke_id, websocket, key_id)
+                        if not alive:
+                            self._arm_clone_watch(pk, current_ip, backup_ip)
+                            watch = self._clone_watch[pk]
+                            confirmed = False
+                    watch["closing_socket"] = existing
+                    watch["close_complete"] = False
+                    watch["close_in_progress"] = True
+                    if confirmed:
+                        watch["confirmed"] = True
+                        try:
+                            await self._handle_key_clone_compromise(
+                                spoke_id, pk, current_ip, backup_ip,
+                                ws_current, ws_backup,
+                                historical_ip=watch["historical_ip"])
+                        finally:
+                            if self._clone_watch.get(pk) is watch:
+                                self._clone_watch.pop(pk, None)
                         return False
-                    # Strike 1 — could be a real clone OR a legit DHCP move that
-                    # left a stale unclosed session. Arm the watch, kill both,
-                    # and recheck: only a clone re-creates this exact conflict.
-                    # First strike: arm the watch, log, record and close both.
-                    self._arm_clone_watch(pk, current_ip, backup_ip)
                     logger.warning(
                         "KEY-REUSE PROBE: spoke %s used its CURRENT key from %s "
-                        "and a BACKUP key from %s (two IPs). Killing both and "
-                        "rechecking — a legit DHCP move will not reappear from "
-                        "the old IP, a clone will.",
+                        "and a BACKUP key from %s (two IPs). Closing both; "
+                        "watching for a fresh conflict after the grace period.",
                         spoke_id, current_ip, backup_ip)
                     self.record_spoke_event(
                         spoke_id, "key_reuse_probe",
                         f"current-key@{current_ip} + backup-key@{backup_ip} from "
-                        f"two IPs — killed both, watching for reappearance "
-                        f"(DHCP-move vs clone)")
-                    # Close both sockets, ignoring errors.
-                    for ws in (ws_backup, ws_current):
-                        try:
-                            await ws.close(
-                                1008,
-                                "Key reuse from a new IP — rechecking")
-                        except Exception:  # noqa: BLE001
-                            pass
+                        f"two IPs — closed both, watching after grace")
+                    try:
+                        watch["close_complete"] = await self._close_key_reuse_socket(
+                            spoke_id, existing)
+                    finally:
+                        watch["close_in_progress"] = False
+                    await self._close_key_reuse_socket(spoke_id, websocket)
                     return False
             if old_is_current and not new_is_current:
                 # Live current-key connection already active; this socket auth'd
@@ -6698,18 +6748,21 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                     alive = False
             # Existing is alive: log, record and reject the new one.
             if alive:
+                old_ip, new_ip = self._peer_ip(existing), self._peer_ip(websocket)
+                ip_detail = (f" (existing={old_ip}, incoming={new_ip})"
+                             if old_ip and new_ip and old_ip != new_ip else "")
                 logger.warning(
                     f"Spoke {spoke_id} connected but an existing live connection "
                     f"is already active; rejecting the duplicate to prevent a "
                     f"mutual-eviction reconnect flap. This usually means a second "
                     f"spoke process or a cloned LXC is sharing {spoke_id}'s "
                     f"secret — find and remove it on the spoke host "
-                    f"(pgrep -af control_plane; systemctl status lm-cs)."
+                    f"(pgrep -af control_plane; systemctl status lm-cs).{ip_detail}"
                 )
                 self.record_spoke_event(
                     spoke_id, "duplicate_rejected",
                     "existing connection is live — rejecting duplicate connect "
-                    "(likely a second spoke process / clone sharing the secret)",
+                    f"(likely a second spoke process / clone sharing the secret){ip_detail}",
                 )
                 # Close the new socket, ignoring errors.
                 try:
@@ -7152,12 +7205,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             return False
         # Record the connection.
         self.record_spoke_event(spoke_id, "connected", "authenticated with secret")
-        # Persist this source IP as the spoke's HISTORICAL (known-good)
-        # location — but ONLY when it authenticated on its CURRENT key
-        # while approved. A harvested BACKUP key can never move it, so
-        # the key-clone response can trust known_ip to spare the real
-        # spoke's IP (and follow it across a legit DHCP move) while
-        # NSG-blocking the intruder's IP. See _handle_key_clone_compromise.
+        # Record the observed IP only for an approved current-key connection.
+        # A watched conflict retains its earlier snapshot for safer attribution.
         # Remember this IP when the spoke used its current key and is approved.
         try:
             _cur = self.key_manager.keys.get(pk)
@@ -7931,6 +7980,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Unpack the connection and verify the signature against current or previous keys.
         spoke_id, pk = conn.spoke_id, conn.pk
         src = self.key_manager.verify_signature_source(pk, body_str.encode(), sig)
+        current = self.key_manager.keys.get(pk) if src == "current" else None
+        verified_current_key_id = current.key_id if current else None
         # Invalid signature: drop.
         if src is None:
             logger.warning(f"Invalid signature from spoke {spoke_id}")
@@ -7972,6 +8023,11 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         dec_secret = await self._decrypt_inbound_payload(pk, src, msg_data)
         if dec_secret is _H4_DROP:
             return False, None
+        # A connection can adopt a rotated key without reconnecting. Remember
+        # that verified key on this socket so its next liveness probe can be
+        # signed with the key it actually has, without changing its auth origin.
+        if verified_current_key_id and hasattr(conn.websocket, "verified_current_key_id"):
+            conn.websocket.verified_current_key_id = verified_current_key_id
         # Accepted.
         return True, dec_secret
 
@@ -8642,6 +8698,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 self._mtls_enrollment_done(self._primary_key(spoke_id), websocket)
             except Exception:  # noqa: BLE001
                 pass
+            watch = getattr(self, "_clone_watch", {}).get(self._primary_key(spoke_id))
+            if watch and watch.get("closing_socket") is websocket:
+                watch.pop("closing_socket", None)
         # Nothing to clean if another socket holds the slot.
         if not self._owns_spoke_slot(spoke_id, websocket):
             return
@@ -12463,13 +12522,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
     def _known_ip(self, pk: str) -> Optional[str]:
         """The spoke's persisted HISTORICAL (known-good) source IP, or None.
 
-        Recorded (via ``_note_known_ip``) whenever the spoke authenticates on its
-        CURRENT session key while approved — i.e. the location the real spoke
-        legitimately operates from. Used by the key-clone response to decide
-        which IP is the intruder (the one that is NOT this) so we never NSG-block
-        the known-good IP, which may front other legitimate spokes on a shared
-        NAT/egress. These systems are not portable, so this IP is stable in
-        normal operation."""
+        Recorded by ``_note_known_ip`` when an approved spoke authenticates
+        using its current key. This is a prior observation, not proof of
+        physical location; an egress address can change or be shared."""
         try:
             # Read known_ip from module metadata.
             md = self.state.system_state.get("module_metadata", {}) or {}
