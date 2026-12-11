@@ -108,6 +108,12 @@ Two caveats worth knowing:
 The agent process is healthy and retrying, which is exactly why the box looks
 fine while the hub says offline. Confirm from the agent's journal:
 
+After a WebSocket opening timeout, `Hub opening diagnostics` logs a separate,
+direct DNS, TCP and TLS probe, at most once per control plane every five minutes.
+It tests only the first resolved address, reuses the configured TLS context and
+does not test the WebSocket upgrade; its result may differ from the failed
+attempt, including when a proxy is configured.
+
 ```bash
 journalctl -u lm-agent -n 100 --no-pager | grep -i "hub identity"
 ```

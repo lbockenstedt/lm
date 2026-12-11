@@ -165,6 +165,215 @@ def test_connect_and_serve_no_ssl_for_ws(monkeypatch):
     assert recorded["ssl"] is None
 
 
+@pytest.mark.parametrize("failure,expected", [
+    ("dns", "DNS failed"),
+    ("empty_dns", "DNS returned no addresses"),
+    ("tcp", "TCP failed"),
+    ("tls", "TLS failed"),
+    ("missing_ctx", "TLS context unavailable"),
+    ("plaintext", "plaintext connection"),
+    (None, "TLS handshake completed"),
+])
+def test_opening_diagnostics_reports_stage_without_exception_details(monkeypatch, caplog, failure, expected):
+    """A separate bounded probe identifies DNS, TCP and TLS failures without logging secrets."""
+    bc = _stub_cp()
+    bc._opening_diagnostics_ssl_ctx = object()
+    state = {"closed": 0}
+
+    class FakeSocket:
+        def setblocking(self, value):
+            pass
+
+        def close(self):
+            state["closed"] += 1
+
+    class FakeWriter:
+        def close(self):
+            state["closed"] += 1
+
+    async def probe():
+        loop = asyncio.get_running_loop()
+
+        async def resolve(*args, **kwargs):
+            if failure == "dns":
+                raise TimeoutError("do-not-log-this")
+            if failure == "empty_dns":
+                return []
+            return [(cp.socket.AF_INET, cp.socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443))]
+
+        async def connect(sock, address):
+            if failure == "tcp":
+                raise TimeoutError("do-not-log-this")
+
+        async def tls(**kwargs):
+            assert kwargs["ssl"] is bc._opening_diagnostics_ssl_ctx
+            assert kwargs["server_hostname"] == "hub.example"
+            if failure == "tls":
+                raise TimeoutError("do-not-log-this")
+            return None, FakeWriter()
+
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+        monkeypatch.setattr(loop, "sock_connect", connect)
+        monkeypatch.setattr(cp.socket, "socket", lambda *args: FakeSocket())
+        monkeypatch.setattr(asyncio, "open_connection", tls)
+        url = "ws://hub.example:443" if failure == "plaintext" else bc.hub_url
+        ctx = None if failure == "missing_ctx" else bc._opening_diagnostics_ssl_ctx
+        await bc._diagnose_opening_handshake(url, ctx)
+
+    with caplog.at_level("INFO", logger="BaseControlPlane"):
+        asyncio.run(probe())
+    assert expected in caplog.text
+    assert "do-not-log-this" not in caplog.text
+    assert state["closed"] == (0 if failure in ("dns", "empty_dns") else 1)
+    if failure not in ("dns", "empty_dns"):
+        assert "separate direct probe" in caplog.text
+
+
+def test_opening_diagnostics_is_rate_limited_and_does_not_overlap(monkeypatch):
+    """Repeated opening timeouts do not create concurrent or frequent probes."""
+    bc = _stub_cp()
+    state = []
+
+    async def probe(hub_url, ssl_ctx):
+        state.append("started")
+        await asyncio.sleep(0)
+
+    async def run():
+        monkeypatch.setattr(bc, "_diagnose_opening_handshake", probe)
+        monkeypatch.setattr(cp.time, "monotonic", lambda: 1000)
+        bc._schedule_opening_diagnostics()
+        task = bc._opening_diagnostics_task
+        bc._schedule_opening_diagnostics()
+        assert bc._opening_diagnostics_task is task
+        await task
+        bc._schedule_opening_diagnostics()
+        assert bc._opening_diagnostics_task is task
+        monkeypatch.setattr(cp.time, "monotonic", lambda: 1301)
+        bc._schedule_opening_diagnostics()
+        await bc._opening_diagnostics_task
+
+    asyncio.run(run())
+    assert state == ["started", "started"]
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_opening_diagnostics_uses_verified_tls_on_real_socket(tmp_path, caplog, trusted):
+    """The probe completes trusted TLS and reports an untrusted certificate as a TLS failure."""
+    import subprocess
+
+    cert, key = tmp_path / "hub.crt", tmp_path / "hub.key"
+    result = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        pytest.skip("openssl cannot generate a test certificate")
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(cert, key)
+    client_ctx = ssl.create_default_context(cafile=str(cert) if trusted else None)
+
+    async def run():
+        async def handler(reader, writer):
+            writer.close()
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0, ssl=server_ctx)
+        try:
+            port = server.sockets[0].getsockname()[1]
+            bc = _stub_cp()
+            await bc._diagnose_opening_handshake(f"wss://127.0.0.1:{port}/ws/spoke", client_ctx)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    with caplog.at_level("INFO", logger="BaseControlPlane"):
+        asyncio.run(run())
+    assert "TCP connected" in caplog.text
+    assert ("TLS handshake completed" if trusted else "TLS failed") in caplog.text
+    assert client_ctx.verify_mode == ssl.CERT_REQUIRED
+
+
+@pytest.mark.parametrize("error,expected", [
+    (TimeoutError("timed out during opening handshake"), True),
+    (TimeoutError("timed out waiting for response"), False),
+])
+def test_only_opening_timeout_schedules_diagnostics(monkeypatch, error, expected):
+    """Timeouts after opening do not trigger the opening-handshake probe."""
+    bc = _stub_cp()
+    scheduled = []
+
+    async def resolve():
+        pass
+
+    async def connect():
+        raise error
+
+    async def stop(_):
+        raise _BreakConnect()
+
+    monkeypatch.setattr(bc, "_clear_healthy_marker", lambda: None)
+    monkeypatch.setattr(bc, "_resolve_hub_url", resolve)
+    monkeypatch.setattr(bc, "_connect_and_serve", connect)
+    monkeypatch.setattr(bc, "_schedule_opening_diagnostics", lambda: scheduled.append(True))
+    monkeypatch.setenv("LM_DISABLE_DRIFT_WATCHDOG", "1")
+    monkeypatch.setenv("LM_DISABLE_HUB_CONTACT_WATCHDOG", "1")
+    monkeypatch.setenv("LM_SPOKE_SELF_UPDATE", "0")
+
+    async def run():
+        monkeypatch.setattr(asyncio, "sleep", stop)
+        await bc.run()
+
+    with pytest.raises(_BreakConnect):
+        asyncio.run(run())
+    assert bool(scheduled) is expected
+
+
+def test_real_websocket_opening_timeout_schedules_diagnostics(monkeypatch):
+    """A stalled HTTP upgrade triggers diagnostics through the real reconnect loop."""
+    connect = cp.websockets.connect
+    monkeypatch.setenv("LM_DISABLE_DRIFT_WATCHDOG", "1")
+    monkeypatch.setenv("LM_DISABLE_HUB_CONTACT_WATCHDOG", "1")
+    monkeypatch.setenv("LM_SPOKE_SELF_UPDATE", "0")
+
+    def short_connect(*args, **kwargs):
+        return connect(*args, open_timeout=0.25, **kwargs)
+
+    monkeypatch.setattr(cp.websockets, "connect", short_connect)
+
+    async def run():
+        async def stall_upgrade(reader, writer):
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(stall_upgrade, "127.0.0.1", 0)
+        task = None
+        try:
+            port = server.sockets[0].getsockname()[1]
+            bc = _stub_cp(hub_url=f"ws://127.0.0.1:{port}/ws/spoke")
+            scheduled = asyncio.Event()
+
+            async def resolve():
+                pass
+
+            monkeypatch.setattr(bc, "_clear_healthy_marker", lambda: None)
+            monkeypatch.setattr(bc, "_resolve_hub_url", resolve)
+            monkeypatch.setattr(bc, "_schedule_opening_diagnostics", scheduled.set)
+            task = asyncio.create_task(bc.run())
+            await asyncio.wait_for(scheduled.wait(), timeout=5)
+        finally:
+            if task is not None:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
 # ── _build_hub_service_info TXT ──────────────────────────────────────────────
 # A fake zeroconf is injected into sys.modules so no real mDNS stack is needed
 # (mirrors test_mdns_broadcast).
