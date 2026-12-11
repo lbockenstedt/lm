@@ -42,4 +42,16 @@ DEFAULT_TASK_MODELS = {
     "reasoning": ["deepseek-r1-70b", "qwen4-coding"],
     "review": ["qwen4-coding"],  # review pass 1: Qwen 4 (reliable, detailed)
     "review_deep": ["deepseek-r1-70b"],  # review pass 2: DeepSeek (third-party cross-check)
+    "orchestrator": ["qwen4-coding"],  # coordinator work: triage, diagnose, dispatch decisions
 }
+
+
+def default_task_models(task):
+    """Return the default ordered rows for a task, shaped like operator profile rows.
+
+    The candidate's sampling options use the same key names model_sampling()
+    reads, so the pool validates them with its one rule set. No hardware minima.
+    """
+    return [{"model": CANDIDATES[key]["model"], "digest": CANDIDATES[key]["digest"],
+             **CANDIDATES[key]["options"]}
+            for key in DEFAULT_TASK_MODELS.get(task, ())]
