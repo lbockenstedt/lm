@@ -171,7 +171,9 @@ class StarletteWSAdapter:
         # is cancelled on close). Mirrors the ``websockets``-lib ``ping()``
         # contract the test fakes already model: ``pong_waiter = await ws.ping()``.
         self._probe_sender = None  # async (nonce) -> None, set by hub._arm_liveness_probe
+        self._probe_complete = None
         self._pending_pongs: Dict[str, asyncio.Future] = {}
+        self.verified_current_key_id = None
         # H1: the verified peer (client) cert identity for this connection, as a
         # tuple of SAN DNS names (subject-CN fallback) — populated by the
         # ``/ws/spoke`` route from the peer-cert injected into scope by
@@ -236,13 +238,14 @@ class StarletteWSAdapter:
         except Exception:
             pass
 
-    def set_probe_sender(self, sender) -> None:
+    def set_probe_sender(self, sender, on_complete=None) -> None:
         """Arm the app-layer liveness probe. ``sender`` is an awaitable
         ``(nonce) -> None`` that signs + sends a HUB_PING to this spoke; set by
         ``LabManagerHub._arm_liveness_probe`` once the connection is installed
         and the spoke's signing key is known. Without it ``ping()`` raises
         (treated as dead) — e.g. a pending/unauthenticated connection."""
         self._probe_sender = sender
+        self._probe_complete = on_complete
 
     async def ping(self):
         """Send a signed HUB_PING and return a pong-waiter future (the
@@ -258,10 +261,20 @@ class StarletteWSAdapter:
         # Fresh nonce and a future for the matching pong.
         nonce = uuid.uuid4().hex
         fut = asyncio.get_running_loop().create_future()
-        # Send BEFORE registering: a reply can't predate a successful send, and
-        # a send failure (socket already gone) should raise, not strand a future.
-        await self._probe_sender(nonce)
         self._pending_pongs[nonce] = fut
+        def finish(_):
+            """Release the adapter and hub nonce on reply, timeout, or close."""
+            self._pending_pongs.pop(nonce, None)
+            if self._probe_complete is not None:
+                self._probe_complete(nonce)
+        fut.add_done_callback(finish)
+        # A pong can arrive while the send yields, so register before sending.
+        try:
+            await self._probe_sender(nonce)
+        except BaseException:
+            self._pending_pongs.pop(nonce, None)
+            fut.cancel()
+            raise
         return fut
 
     def resolve_pong(self, nonce: str) -> None:
