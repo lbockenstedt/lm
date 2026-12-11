@@ -18,6 +18,10 @@ failed:
 import asyncio
 import os
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 import main  # noqa: E402  (core/src on sys.path via conftest)
 from security.key_manager import KeyManager, ManagedKey  # noqa: E402
@@ -59,12 +63,13 @@ class _FakeWS:
     doesn't (ping() raises). Defaults to dead (the zombie-reconnect case).
     ``ping_count`` lets a test assert whether the probe ran at all."""
 
-    def __init__(self, alive=False):
+    def __init__(self, alive=False, ip=None):
         self.closed = False
         self.close_code = None
         self.close_reason = None
         self._alive = alive
         self.ping_count = 0
+        self.remote_address = (ip, 12345) if ip else None
 
     async def close(self, code, reason):
         self.closed = True
@@ -111,11 +116,25 @@ class _ConnHub:
         # rules / threat response, out of scope for a unit fake).
         self._clone_watch = {}
         self.clone_compromises = []
+        self.known_ip = None
 
+    _CLONE_WATCH_WINDOW = main.LabManagerHub._CLONE_WATCH_WINDOW
+    _CLONE_WATCH_IDLE = main.LabManagerHub._CLONE_WATCH_IDLE
     _forget_console_creds_seed = main.LabManagerHub._forget_console_creds_seed
     _peer_ip = main.LabManagerHub.__dict__["_peer_ip"]
     _arm_clone_watch = main.LabManagerHub._arm_clone_watch
     _clone_watch_confirms = main.LabManagerHub._clone_watch_confirms
+    _close_key_reuse_socket = main.LabManagerHub._close_key_reuse_socket
+    _clone_socket_is_live = main.LabManagerHub._clone_socket_is_live
+    _install_active_connection = main.LabManagerHub._install_active_connection
+    _owns_spoke_slot = main.LabManagerHub._owns_spoke_slot
+    _release_spoke_slot = main.LabManagerHub._release_spoke_slot
+
+    def _known_ip(self, pk):
+        return self.known_ip
+
+    def _mtls_enrollment_done(self, pk, websocket):
+        pass
 
     async def _handle_key_clone_compromise(self, *a, **kw):
         self.clone_compromises.append((a, kw))
@@ -135,6 +154,227 @@ class _ConnHub:
 
 def _install(hub, spoke_id, ws, key_id):
     return main.LabManagerHub._install_active_connection(hub, spoke_id, ws, key_id)
+
+
+def _clone_hub():
+    """Provide current and retained keys without creating persistent state."""
+    km = SimpleNamespace(
+        keys={"s1": _key("cur", "current-secret")},
+        history={"s1": [_key("old", "previous-secret")]},
+    )
+    hub = _ConnHub(km)
+    hub.known_ip = "192.0.2.1"
+    return hub
+
+
+@pytest.mark.parametrize("old_key,new_key", [("cur", "old"), ("old", "cur")])
+async def test_clone_ip_move_does_not_count_the_closed_old_socket(old_key, new_key):
+    """Even after hours offline and delayed cleanup, one new IP cannot revoke."""
+    hub = _clone_hub()
+    old = _FakeWS(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = old_key
+    hub.heartbeat.last_seen["s1"] = time.time() - 3 * 3600
+    first = _FakeWS(ip="192.0.2.2")
+    assert not await _install(hub, "s1", first, new_key)
+    assert old.closed and first.closed
+    hub._clone_watch["s1"]["since"] -= 121
+
+    retry = _FakeWS(ip="192.0.2.2")
+    assert await _install(hub, "s1", retry, new_key)
+    assert not hub.clone_compromises
+    assert "closing_socket" not in hub._clone_watch["s1"]
+    hub._release_spoke_slot("s1", old)
+    assert hub.active_connections["s1"] is retry
+
+
+@pytest.mark.parametrize("old_key,new_key", [("cur", "old"), ("old", "cur")])
+async def test_clone_recurring_fresh_sessions_confirm_only_after_grace(old_key, new_key):
+    """Actual recurring overlaps stay under watch before the grace expires."""
+    hub = _clone_hub()
+    old = _FakeWS(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = old_key
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), new_key)
+    assert await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), new_key)
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.1"), old_key)
+    assert not hub.clone_compromises
+    assert await _install(hub, "s1", _FakeWS(alive=True, ip="192.0.2.2"), new_key)
+
+    hub._clone_watch["s1"]["since"] -= 121
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.1"), old_key)
+    assert len(hub.clone_compromises) == 1
+    assert hub.clone_compromises[0][1]["historical_ip"] == "192.0.2.1"
+
+
+async def test_clone_closing_socket_is_not_counted_while_close_is_in_progress():
+    """Concurrent reconnects cannot confirm or replace an unclosed old socket."""
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowClose(_FakeWS):
+        async def close(self, code, reason):
+            started.set()
+            await finish.wait()
+            await super().close(code, reason)
+
+    hub = _clone_hub()
+    old = SlowClose(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = "cur"
+    first = asyncio.create_task(_install(hub, "s1", _FakeWS(ip="192.0.2.2"), "old"))
+    await started.wait()
+    hub._clone_watch["s1"]["since"] -= 121
+    retry = _FakeWS(ip="192.0.2.2")
+    assert not await _install(hub, "s1", retry, "old")
+    assert retry.closed and not hub.clone_compromises
+    assert hub.active_connections["s1"] is old
+    finish.set()
+    assert not await first
+    replacement = _FakeWS(ip="192.0.2.2")
+    assert await _install(hub, "s1", replacement, "old")
+    assert hub.active_connections["s1"] is replacement
+
+
+async def test_clone_failed_close_is_retried_before_replacement():
+    """A swallowed adapter close error cannot make an open socket look closed."""
+    class RetryClose(_FakeWS):
+        state = "OPEN"
+
+        async def close(self, code, reason):
+            if self.state == "OPEN":
+                self.state = "CLOSING"
+                return
+            self.state = "CLOSED"
+            await super().close(code, reason)
+
+    hub = _clone_hub()
+    old = RetryClose(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = "cur"
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), "old")
+    assert not old.closed
+    retry = _FakeWS(ip="192.0.2.2")
+    assert await _install(hub, "s1", retry, "old")
+    assert old.closed and hub.active_connections["s1"] is retry
+    assert not hub.clone_compromises
+
+
+async def test_clone_compromise_blocks_concurrent_reconnect_until_response_finishes():
+    """Do not install an already-authenticated retry while revocation is running."""
+    started, finish = asyncio.Event(), asyncio.Event()
+    hub = _clone_hub()
+    old = _FakeWS(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = "cur"
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), "old")
+    assert await _install(hub, "s1", _FakeWS(alive=True, ip="192.0.2.2"), "old")
+    hub._clone_watch["s1"]["since"] -= 121
+
+    async def hold_response(*args, **kwargs):
+        started.set()
+        await finish.wait()
+
+    hub._handle_key_clone_compromise = hold_response
+    task = asyncio.create_task(_install(hub, "s1", _FakeWS(ip="192.0.2.1"), "cur"))
+    await started.wait()
+    retry = _FakeWS(ip="192.0.2.2")
+    assert not await _install(hub, "s1", retry, "old")
+    assert retry.closed
+    finish.set()
+    assert not await task
+
+
+async def test_clone_does_not_confirm_a_newly_stale_socket_after_grace():
+    """A later WAN outage cannot turn the next IP move into a compromise."""
+    hub = _clone_hub()
+    old = _FakeWS(ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = "cur"
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), "old")
+    later_stale = _FakeWS(ip="192.0.2.2")
+    assert await _install(hub, "s1", later_stale, "old")
+    hub._clone_watch["s1"]["since"] -= 121
+    incoming = _FakeWS(ip="192.0.2.1")
+    assert not await _install(hub, "s1", incoming, "cur")
+    assert later_stale.closed and incoming.closed
+    assert not hub.clone_compromises
+    assert await _install(hub, "s1", _FakeWS(ip="192.0.2.1"), "cur")
+
+
+async def test_clone_blocks_parallel_reconnect_during_liveness_confirmation():
+    """A competing reconnect cannot replace the socket while it is probed."""
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    class SlowPing(_FakeWS):
+        async def ping(self):
+            started.set()
+            await finish.wait()
+            return await super().ping()
+
+    hub = _clone_hub()
+    hub.active_connections["s1"] = _FakeWS(ip="192.0.2.1")
+    hub.active_connection_key_ids["s1"] = "cur"
+    assert not await _install(hub, "s1", _FakeWS(ip="192.0.2.2"), "old")
+    existing = SlowPing(alive=True, ip="192.0.2.2")
+    assert await _install(hub, "s1", existing, "old")
+    hub._clone_watch["s1"]["since"] -= 121
+    task = asyncio.create_task(_install(hub, "s1", _FakeWS(ip="192.0.2.1"), "cur"))
+    await started.wait()
+    retry = _FakeWS(ip="192.0.2.2")
+    assert not await _install(hub, "s1", retry, "old")
+    assert retry.closed and hub.active_connections["s1"] is existing
+    finish.set()
+    assert not await task
+    assert len(hub.clone_compromises) == 1
+
+
+def test_clone_watch_resets_for_different_pair_or_idle():
+    """A different pair or a long gap must start a new grace period."""
+    hub = _clone_hub()
+    assert not hub._clone_watch_confirms("s1", "192.0.2.1", "192.0.2.2")
+    hub._clone_watch["s1"]["since"] -= 121
+    assert not hub._clone_watch_confirms("s1", "192.0.2.1", "192.0.2.3")
+    hub._clone_watch["s1"]["since"] -= 121
+    hub._clone_watch["s1"]["last_conflict"] -= 601
+    assert not hub._clone_watch_confirms("s1", "192.0.2.1", "192.0.2.3")
+
+
+async def test_clone_same_key_different_ip_is_reported_and_duplicate_rejected():
+    """Same-key overlaps remain non-destructive and report both source IPs."""
+    hub = _clone_hub()
+    old = _FakeWS(alive=True, ip="192.0.2.1")
+    hub.active_connections["s1"] = old
+    hub.active_connection_key_ids["s1"] = "cur"
+    new = _FakeWS(ip="192.0.2.2")
+    assert not await _install(hub, "s1", new, "cur")
+    assert new.closed and not old.closed and not hub.clone_compromises
+    assert any(event == "duplicate_rejected" and "192.0.2.1" in detail
+               and "192.0.2.2" in detail for _, event, detail in hub.events)
+
+
+@pytest.mark.parametrize(
+    "historical,current,backup,blocked",
+    [("192.0.2.1", "192.0.2.1", "192.0.2.2", ["192.0.2.2"]),
+     ("192.0.2.1", "192.0.2.2", "192.0.2.1", []),
+     (None, "192.0.2.1", "192.0.2.2", [])],
+)
+async def test_clone_response_does_not_block_ambiguous_ip(historical, current, backup, blocked):
+    """Do not block an entire site when the current-key location has moved."""
+    hub = _clone_hub()
+    hub.state = SimpleNamespace(system_state={})
+    hub.revoke_spoke = AsyncMock()
+    hub._revoke_spoke_mtls_cert = AsyncMock()
+    blocks = []
+    hub.threat_monitor = SimpleNamespace(
+        block_manual=lambda ip, reason: blocks.append(ip),
+        reconcile_nsg=AsyncMock(),
+    )
+    await main.LabManagerHub._handle_key_clone_compromise(
+        hub, "s1", "s1", current, backup, _FakeWS(), _FakeWS(),
+        historical_ip=historical)
+    assert blocks == blocked
+    hub.revoke_spoke.assert_awaited_once_with("s1")
+    hub._revoke_spoke_mtls_cert.assert_awaited_once_with("s1")
 
 
 # ── KeyManager.verify_signature: rotation history window ─────────────────────
