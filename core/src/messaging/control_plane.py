@@ -954,6 +954,8 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
             except (websockets.exceptions.ConnectionClosedError, OSError) as e:
                 # Note how long the session lasted.
                 _lasted = time.time() - _sess_start
+                if isinstance(e, TimeoutError) and "opening handshake" in str(e).lower():
+                    self._schedule_opening_diagnostics()
                 # A session that stayed up a while then dropped (e.g. ONE
                 # keepalive-ping timeout after minutes of health) is NOT a
                 # fast-failure — reset the backoff so a lone blip reconnects in
@@ -1397,6 +1399,78 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
             "nodename nor servname", "getaddrinfo failed", "no address associated",
             "name does not resolve", "could not resolve host"))
 
+    def _schedule_opening_diagnostics(self):
+        """Run at most one bounded probe per control plane every five minutes."""
+        now = time.monotonic()
+        task = getattr(self, "_opening_diagnostics_task", None)
+        if (task is not None and not task.done()) or (
+                now - getattr(self, "_opening_diagnostics_last", float("-inf")) < 300):
+            return
+        self._opening_diagnostics_last = now
+        self._opening_diagnostics_task = asyncio.create_task(self._diagnose_opening_handshake(
+            self.hub_url, getattr(self, "_opening_diagnostics_ssl_ctx", None)))
+
+    async def _diagnose_opening_handshake(self, hub_url, ssl_ctx):
+        """Probe DNS, TCP and TLS separately after an opening timeout.
+
+        This is a new connection, not a trace of the failed attempt. It may
+        present the configured TLS client certificate, but sends no application
+        credentials and never changes the TLS verification policy.
+        """
+        from urllib.parse import urlsplit
+
+        stage = "DNS"
+        sock = None
+        writer = None
+        try:
+            # Resolve asynchronously, then probe only the first returned address.
+            url = urlsplit(hub_url)
+            host = url.hostname
+            port = url.port or (443 if url.scheme.lower() == "wss" else 80)
+            if not host or url.scheme.lower() not in ("ws", "wss"):
+                logger.warning("Hub opening diagnostics: invalid hub URL; probe skipped")
+                return
+            loop = asyncio.get_running_loop()
+            addresses = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
+            if not addresses:
+                logger.warning("Hub opening diagnostics: DNS returned no addresses for %s", host)
+                return
+            family, kind, protocol, _, address = addresses[0]
+            logger.info("Hub opening diagnostics (separate direct probe): DNS %s resolved to %s; "
+                        "testing first address %s:%s", host,
+                        list(dict.fromkeys(row[4][0] for row in addresses))[:8], address[0], port)
+            # A separate TCP connect reveals whether the selected address responds.
+            stage = "TCP"
+            sock = socket.socket(family, kind, protocol)
+            sock.setblocking(False)
+            await asyncio.wait_for(loop.sock_connect(sock, address), timeout=3)
+            logger.info("Hub opening diagnostics: TCP connected to %s:%s", address[0], port)
+            if url.scheme.lower() == "ws":
+                logger.info("Hub opening diagnostics: plaintext connection; WebSocket upgrade not tested")
+                return
+            # Reuse the exact verification and client-certificate context of the failed attempt.
+            stage = "TLS"
+            if ssl_ctx is None:
+                logger.warning("Hub opening diagnostics: TLS context unavailable; probe skipped")
+                return
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(sock=sock, ssl=ssl_ctx, server_hostname=host), timeout=3)
+            sock = None
+            logger.info("Hub opening diagnostics: TLS handshake completed for %s; "
+                        "WebSocket upgrade not tested", host)
+        except (OSError, TimeoutError) as exc:
+            logger.warning("Hub opening diagnostics: %s failed (%s, errno=%s) on separate direct probe",
+                           stage, type(exc).__name__, getattr(exc, "errno", None))
+        except Exception as exc:  # noqa: BLE001 — diagnostics must not stop reconnects
+            logger.error("Hub opening diagnostics: %s probe failed unexpectedly (%s)",
+                         stage, type(exc).__name__)
+        finally:
+            if writer is not None:
+                writer.close()
+            if sock is not None:
+                sock.close()
+
     def _hub_host(self) -> str:
         """Bare hostname of the pinned hub URL (scheme/port/path stripped), for
         DNS diagnostics."""
@@ -1632,6 +1706,7 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
                 and getattr(self, "_tls_verify_mode", "") == "auto"):
             await self._resolve_auto_tls_verify()
         ssl_ctx = self._client_ssl_ctx() if self.hub_url.lower().startswith("wss://") else None
+        self._opening_diagnostics_ssl_ctx = ssl_ctx
         # Surface the connect attempt + TLS mode at INFO so it reaches the hub
         # via the log relay. This pairs with the "Connection lost (...)" warning
         # below to form a troubleshooting trail: "Connecting wss://hub:443 [TLS
