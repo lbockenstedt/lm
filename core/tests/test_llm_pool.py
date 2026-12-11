@@ -1399,6 +1399,31 @@ def test_ab_complete_requires_certificate_and_allowlisted_task():
     assert deep["status"] == "ERROR" and deep["code"] == "no_capacity"
 
 
+def test_ab_complete_forwards_chat_format_jobs_verbatim():
+    """A chat-format AB job keeps its messages + tool schemas end to end."""
+    qwen = CANDIDATES["qwen4-coding"]
+    pool = make_pool()
+    # Chat jobs only run on workers that advertise supports_chat_v1.
+    for key in ("a", "b", "c", "d"):
+        pool.report(key, pool.hub.active_connections[key], {
+            "status": "SUCCESS", "models": {qwen["model"]: qwen["digest"]}, "available": True,
+            "supported_options": list(llm_pool.SAMPLING_LIMITS), "supports_chat_v1": True})
+    pool.hub.state.system_state["global_config"].update(
+        llm_ab_work={"tenant": "tenant-a", "certificate": "ab-client", "tasks": ["coding"]})
+    chat = {"messages": [{"role": "user", "content": "list the files"}],
+            "tools": [{"type": "function", "function": {
+                "name": "ls", "description": "list a directory",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]}
+    pool.hub.request_response.return_value = {
+        "status": "SUCCESS", "message": {"role": "assistant", "content": "done"}}
+    result = asyncio.run(pool.ab_complete(
+        {"task": "coding", "format": "chat", "chat": chat}, ("ab-client",)))
+    assert result["status"] == "SUCCESS"
+    # The dispatched job was an LLM_CHAT carrying the chat payload verbatim.
+    call = pool.hub.request_response.call_args
+    assert call.args[1] == "LLM_CHAT" and call.args[2]["chat"] == chat
+
+
 def test_ab_task_model_selection_is_scoped_and_never_falls_through():
     """AB may select only an approved task model without bypassing placement policy."""
     pool = make_pool()

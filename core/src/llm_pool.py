@@ -1127,6 +1127,10 @@ class LlmPool:
                 "task": task, "prompt": request.get("prompt"),
                 "format": request.get("format", "text"),
             }
+            # Chat-format jobs carry their messages + tool schemas in "chat";
+            # complete() validates them, so forward verbatim when present.
+            if payload["format"] == "chat" and isinstance(request.get("chat"), dict):
+                payload["chat"] = request["chat"]
             if selected is not None:
                 payload["selected_model"] = selected
             try:
