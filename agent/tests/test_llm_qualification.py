@@ -14,7 +14,7 @@ from core.src.llm_candidates import CANDIDATES
 
 
 @pytest.mark.parametrize(("pin", "running", "expected"), [
-    (None, "0.40.16", "SUCCESS"),
+    (None, "0.40.21", "SUCCESS"),
     ("0.41.0", "0.41.0", "SUCCESS"),
     ("0.41.0", "0.40.16", "ERROR"),
     ("", "0.40.16", "ERROR"),
@@ -327,19 +327,19 @@ def test_prepare_uses_only_pinned_cpu_candidate_and_reports_install_failure(monk
     monkeypatch.setattr(llm_provisioning, "stage_public_runtime", lambda path: staged.append(path))
     monkeypatch.setattr(llm_provisioning, "_run_with_service",
                         lambda key, request, approved, spec, progress: specs.append(spec) or {"status": "SUCCESS"})
-    assert asyncio.run(llm_provisioning.prepare("missing", "0.40.16", None))["status"] == "ERROR"
+    assert asyncio.run(llm_provisioning.prepare("missing", "0.40.21", None))["status"] == "ERROR"
     assert asyncio.run(llm_provisioning.prepare("gemma4-12b", "0.41.0", None))["code"] == "runtime_version_mismatch"
     assert not staged
-    assert asyncio.run(llm_provisioning.prepare("gemma4-12b", "0.40.16", None))["status"] == "SUCCESS"
+    assert asyncio.run(llm_provisioning.prepare("gemma4-12b", "0.40.21", None))["status"] == "SUCCESS"
     candidate = CANDIDATES["gemma4-12b"]
-    assert specs == [((candidate["model"], candidate["digest"], "0.40.16"), None, candidate["options"], True)]
+    assert specs == [((candidate["model"], candidate["digest"], "0.40.21"), None, candidate["options"], True)]
 
     def failed(_path):
         """Model an unavailable or untrusted release."""
         raise ValueError("download failed")
 
     monkeypatch.setattr(llm_provisioning, "stage_public_runtime", failed)
-    assert asyncio.run(llm_provisioning.prepare("gemma4-12b", "0.40.16", None))["code"] == "candidate_runtime_install_failed"
+    assert asyncio.run(llm_provisioning.prepare("gemma4-12b", "0.40.21", None))["code"] == "candidate_runtime_install_failed"
 
 
 def test_preparation_is_durable_and_duplicate_requests_join_the_same_job(tmp_path, monkeypatch):
@@ -437,7 +437,7 @@ def test_activation_requires_worker_smoke_pass_and_rolls_back_on_failure(tmp_pat
     monkeypatch.setattr(llm_activation, "rollback", lambda record: calls.append("rollback"))
     monkeypatch.setattr(llm_spoke.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(llm_spoke, "runtime_service", lambda action: calls.append(action) or True)
-    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_args, **_kw: {"version": "0.40.16"})
+    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_args, **_kw: {"version": "0.40.21"})
     monkeypatch.setattr(qualification, "_installed", lambda *_args: True)
     worker = llm_spoke.LlmSpoke("test-worker", {})
 
@@ -534,7 +534,7 @@ def test_activation_prunes_the_candidate_only_after_success(tmp_path, monkeypatc
     monkeypatch.setattr(llm_activation, "prune_candidate", prune)
     monkeypatch.setattr(llm_spoke.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(llm_spoke, "runtime_service", lambda action: True)
-    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_a, **_kw: {"version": "0.40.16"})
+    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_a, **_kw: {"version": "0.40.21"})
     monkeypatch.setattr(qualification, "_installed", lambda *_a: True)
     worker = llm_spoke.LlmSpoke("test-worker", {})
 
@@ -573,7 +573,7 @@ def test_activation_reply_survives_a_malformed_candidate_store(tmp_path, monkeyp
     monkeypatch.setattr(llm_activation, "finalize", lambda record: None)
     monkeypatch.setattr(llm_spoke.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(llm_spoke, "runtime_service", lambda action: True)
-    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_a, **_kw: {"version": "0.40.16"})
+    monkeypatch.setattr(llm_spoke, "ollama_request", lambda *_a, **_kw: {"version": "0.40.21"})
     monkeypatch.setattr(qualification, "_installed", lambda *_a: True)
     worker = llm_spoke.LlmSpoke("test-worker", {})
 
@@ -611,7 +611,7 @@ def test_activation_waits_for_a_runtime_that_answers_errors_while_starting(tmp_p
         if failures["left"] > 0:
             failures["left"] -= 1
             raise ValueError("Ollama returned an error status: 503 for /api/version")
-        return {"version": "0.40.16"}
+        return {"version": "0.40.21"}
 
     async def no_sleep(_seconds):
         """Skip the real wait between polls."""

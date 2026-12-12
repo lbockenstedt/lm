@@ -598,3 +598,71 @@ def test_additive_publish_failure_leaves_no_new_manifest(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="manifest conflicts"):
         llm_activation.publish({"model": "second:cpu", "digest": hashlib.sha256(manifest).hexdigest()}, "a" * 64)
     assert not (serving / "manifests/registry.ollama.ai/library/second/cpu").exists()
+
+
+def test_public_runtime_upgrade_supersedes_stale_runtime(tmp_path, monkeypatch):
+    """A runtime from a different release is moved aside so the pinned release can be staged."""
+    destination = tmp_path / "candidate"
+    destination.mkdir()
+    (destination / "bundle.json").write_text(json.dumps({"sha256": "a" * 64}) + "\n")
+    monkeypatch.setattr(llm_install.platform, "machine", lambda: "x86_64")
+
+    def stop_after_supersede():
+        """Halt after the supersede so the move is observable without a real archive."""
+        raise ValueError("stop after supersede")
+
+    monkeypatch.setattr(llm_install, "_ensure_zstd", stop_after_supersede)
+    with pytest.raises(ValueError, match="stop after supersede"):
+        llm_install.stage_public_runtime(destination)
+    # The stale runtime was moved aside (reversibly); the destination is now clear.
+    assert not destination.exists()
+    superseded = tmp_path / "candidate.superseded-aaaaaaaaaaaa"
+    assert superseded.is_dir()
+    assert json.loads((superseded / "bundle.json").read_text()) == {"sha256": "a" * 64}
+
+
+def test_public_runtime_refuses_unmanaged_existing_runtime(tmp_path, monkeypatch):
+    """A runtime with no valid pinned marker is neither moved nor replaced."""
+    monkeypatch.setattr(llm_install.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(llm_install, "_ensure_zstd", lambda: None)
+    monkeypatch.setattr(llm_install.urllib.request, "build_opener",
+                        lambda *_: pytest.fail("must not download for an unmanaged runtime"))
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    with pytest.raises(ValueError, match="will not replace it"):
+        llm_install.stage_public_runtime(bare)
+    assert bare.is_dir()  # untouched
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "bundle.json").write_text("{not json")
+    with pytest.raises(ValueError, match="will not replace it"):
+        llm_install.stage_public_runtime(corrupt)
+    assert (corrupt / "bundle.json").read_text() == "{not json"
+
+
+def test_serving_runtime_is_stale(tmp_path, monkeypatch):
+    """The upgrade trigger fires only for a provisioner-managed tree of a different release."""
+    monkeypatch.setattr(llm_activation, "SERVING_RUNTIME", tmp_path / "serving")
+    serving = llm_activation.SERVING_RUNTIME
+    assert llm_activation.serving_runtime_is_stale("a" * 64) is False  # fresh worker
+    serving.mkdir()
+    (serving / "bundle.json").write_text(json.dumps({"sha256": "a" * 64}) + "\n")
+    assert llm_activation.serving_runtime_is_stale("a" * 64) is False  # matching release
+    assert llm_activation.serving_runtime_is_stale("b" * 64) is True   # different release
+    (serving / "bundle.json").unlink()
+    assert llm_activation.serving_runtime_is_stale("b" * 64) is False  # unmanaged
+
+
+def test_publish_supersedes_stale_serving_runtime(tmp_path, monkeypatch):
+    """An upgrade moves the old serving runtime aside and creates the new one."""
+    candidate = _activation_fixture(tmp_path, monkeypatch)  # candidate marker = "a" * 64
+    serving = tmp_path / "serving"
+    serving.mkdir()
+    (serving / "bundle.json").write_text(json.dumps({"sha256": "b" * 64}) + "\n")  # old release
+    (serving / "bundle.env").write_text("OLLAMA_MODELS=/old\n")
+    record = llm_activation.publish(candidate, "a" * 64)
+    assert record["created"] is True
+    superseded = tmp_path / "serving.superseded-bbbbbbbbbbbb"
+    assert superseded.is_dir()
+    assert json.loads((superseded / "bundle.json").read_text()) == {"sha256": "b" * 64}
+    assert json.loads((serving / "bundle.json").read_text()) == {"sha256": "a" * 64}
