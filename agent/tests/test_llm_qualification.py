@@ -124,6 +124,7 @@ def test_worker_status_reclassifies_repaired_runtime_preconditions(monkeypatch):
 
 @pytest.mark.parametrize(("fault", "expected"), [
     (None, "qualified"),
+    ("reasoning", "qualified"),
     ("indentation", "fixture_mismatch"),
     ("baseline_indentation", "baseline_fixture_mismatch"),
     ("digest", "candidate_digest_mismatch"),
@@ -161,6 +162,9 @@ def test_cpu_candidate_uses_separate_store_and_fixed_fixtures(tmp_path, monkeypa
                 else qualification.PYTHON_EXPECTED)
         if (new and fault == "indentation" or not new and fault == "baseline_indentation") and not body.get("format"):
             text = text.replace("        return 1", "    return 1")
+        if new and fault == "reasoning" and not body.get("format"):
+            # A reasoning model can deliberate in plain text before the requested code.
+            text = "Let me consider what is being asked. " + text
         return {"done": True, "done_reason": "stop", "model": active["model"],
                 "response": text, "eval_duration": 180_000_000_000}
 
@@ -168,7 +172,7 @@ def test_cpu_candidate_uses_separate_store_and_fixed_fixtures(tmp_path, monkeypa
     assert result["code"] == expected
     # An artifact already in the store is never pulled again; a missing one is.
     assert bool(pulls) is (fault in ("pull", "digest"))
-    if fault in (None, "indentation", "baseline_indentation"):
+    if fault in (None, "reasoning", "indentation", "baseline_indentation"):
         assert len(generations) == 4 and generations[0][1] == generations[2][1]
         assert all(fixture["passed"] for fixture in result["baseline"]["fixtures"]) is (fault != "baseline_indentation")
         assert result["fixtures"][1]["passed"] is (fault != "indentation")
