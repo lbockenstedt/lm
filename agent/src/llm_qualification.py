@@ -86,8 +86,9 @@ def _matches_python(text):
     """True when the reply is the expected code, or that exact code after reasoning prose.
 
     A reasoning model can deliberate in plain text before the requested artifact even with
-    think disabled; the qualification target is the code, so compare it rather than reject
-    the whole reply. Wrong code never matches."""
+    think disabled, and may fence the code despite being asked not to; the qualification
+    target is the code, so extract it rather than reject the whole reply. Wrong code never
+    matches."""
     if not isinstance(text, str):
         return False
     expected = ast.dump(ast.parse(PYTHON_EXPECTED))
@@ -98,8 +99,12 @@ def _matches_python(text):
     start = text.find(PYTHON_EXPECTED.split("\n", 1)[0])
     if start < 0:
         return False
+    code = text[start:]
+    close = code.find("\n```")  # a fenced block ends the artifact; drop the fence and any tail
+    if close >= 0:
+        code = code[:close]
     try:
-        return ast.dump(ast.parse(text[start:])) == expected
+        return ast.dump(ast.parse(code)) == expected
     except (SyntaxError, ValueError, RecursionError):
         return False
 
