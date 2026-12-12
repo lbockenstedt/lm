@@ -100,7 +100,8 @@ RUNTIME_STOP_CAUSES = {
 # inventory; the provisioner treats it as serving nothing and installs it.
 # runtime_not_started is deliberately absent: the runtime is installed and the hub is already
 # restarting it (after an update or reboot), and treating that as "serves nothing" re-bootstrapped
-# every model and kept the worker out of inference.
+# every model and kept the worker out of inference. runtime_version_mismatch is handled alongside
+# these in _provision_plan: the runtime is installed but stale, and only a bootstrap can upgrade it.
 NO_RUNTIME_CODES = {"runtime_unit_missing", "runtime_unit_symlink", "runtime_binary_missing"}
 WORKER_ISSUE_CODES = {
     "runtime_version_mismatch", "runtime_unavailable", "runtime_not_started",
@@ -392,7 +393,13 @@ class LlmPool:
         if (socket is None or not hardware or hardware[1] is not socket or now - hardware[0] >= 75):
             return []
         fresh_report = bool(report and report[1] is socket and now - report[0] < 75)
-        no_runtime = (self.worker_issues.get(pk) or {}).get("code") in NO_RUNTIME_CODES
+        issue = (self.worker_issues.get(pk) or {}).get("code")
+        # A version-mismatched worker sends no inventory either (the /api/version check
+        # fails before the catalog is read), and only a bootstrap can stage the pinned
+        # runtime — plan it like a worker with no runtime, or the mismatch deadlocks
+        # provisioning: the report that would unlock the plan can never arrive while
+        # the serving runtime stands at the old version.
+        no_runtime = issue in NO_RUNTIME_CODES or issue == "runtime_version_mismatch"
         if not fresh_report and not no_runtime:
             return []
         ram = hardware[2].get("ram_bytes")
