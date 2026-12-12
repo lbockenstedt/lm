@@ -16,7 +16,7 @@ CANDIDATES = {
         "min_ram_bytes": 40 * 2**30,
         "label": "Qwen 4 35B — coding and review (CPU-optimized)",
         "model": "qwen4:35b-a3b",
-        "digest": "13ade7be030c6523a71a0ccff962195aba61aff0f9dd4d07e3869eec3643e190",
+        "digest": "2590105c1e3ff8b0af8a47323af2ad954b1d4d547ff93b56ec765f9967d397cd",
         "options": {"num_ctx": 65536, "num_predict": 8192, "temperature": 0.6, "top_p": 0.95,
                     "top_k": 20, "repeat_penalty": 1.0},
     },
