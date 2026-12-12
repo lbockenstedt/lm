@@ -365,8 +365,8 @@ def test_activation_is_scoped_to_selected_llm_worker():
     async def exercise():
         """A non-LLM module or a mismatched key is rejected; a tenant-owned worker is not."""
         assert not pool.start_activation("d", "gemma4-12b")
-        assert not pool.start_activation("a", "qwen38-scout")
-        assert not pool.start_activation("c", "qwen38-scout")
+        assert not pool.start_activation("a", "qwen4-coding")
+        assert not pool.start_activation("c", "qwen4-coding")
         assert pool.start_activation("c", "gemma4-12b")
         task = next(t for t in asyncio.all_tasks() if t.get_coro().__name__ == "_activate")
         await task
@@ -1099,7 +1099,9 @@ def test_default_task_map_is_used_and_operator_entry_overrides_it():
     assert pool.hub.request_response.call_args.args[2]["options"] == {
         "num_ctx": 65536, "num_predict": 2048, "temperature": 0.7, "top_p": 0.8, "top_k": 64}
     assert [row["model"] for row in default_task_models("coding")] == [
-        CANDIDATES["qwen36-coding"]["model"], CANDIDATES["qwen38-scout"]["model"]]
+        CANDIDATES["qwen4-coding"]["model"]]
+    assert [row["model"] for row in default_task_models("orchestrator")] == [
+        CANDIDATES["qwen4-coding"]["model"]]
     assert default_task_models("nope") == []
     pool.hub.state.system_state["global_config"]["llm_task_models"] = {
         "docs": [{"model": JOB["model"], "digest": DIGEST}]}
@@ -1359,7 +1361,7 @@ def test_inference_jobs_record_the_worker_and_spread_across_workers():
 
 def test_ab_complete_requires_certificate_and_allowlisted_task():
     """AB work runs only for the pinned certificate, an allowed task and the configured tenant."""
-    qwen = CANDIDATES["qwen38-scout"]
+    qwen = CANDIDATES["qwen4-coding"]
     pool = make_pool()
     report_all(pool, qwen["model"], qwen["digest"])
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "[]"}
@@ -1395,6 +1397,31 @@ def test_ab_complete_requires_certificate_and_allowlisted_task():
     pool.hub.state.system_state["global_config"]["llm_ab_work"]["tasks"].append("review_deep")
     deep = asyncio.run(pool.ab_complete({**request, "task": "review_deep"}, ("ab-client",)))
     assert deep["status"] == "ERROR" and deep["code"] == "no_capacity"
+
+
+def test_ab_complete_forwards_chat_format_jobs_verbatim():
+    """A chat-format AB job keeps its messages + tool schemas end to end."""
+    qwen = CANDIDATES["qwen4-coding"]
+    pool = make_pool()
+    # Chat jobs only run on workers that advertise supports_chat_v1.
+    for key in ("a", "b", "c", "d"):
+        pool.report(key, pool.hub.active_connections[key], {
+            "status": "SUCCESS", "models": {qwen["model"]: qwen["digest"]}, "available": True,
+            "supported_options": list(llm_pool.SAMPLING_LIMITS), "supports_chat_v1": True})
+    pool.hub.state.system_state["global_config"].update(
+        llm_ab_work={"tenant": "tenant-a", "certificate": "ab-client", "tasks": ["coding"]})
+    chat = {"messages": [{"role": "user", "content": "list the files"}],
+            "tools": [{"type": "function", "function": {
+                "name": "ls", "description": "list a directory",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]}
+    pool.hub.request_response.return_value = {
+        "status": "SUCCESS", "message": {"role": "assistant", "content": "done"}}
+    result = asyncio.run(pool.ab_complete(
+        {"task": "coding", "format": "chat", "chat": chat}, ("ab-client",)))
+    assert result["status"] == "SUCCESS"
+    # The dispatched job was an LLM_CHAT carrying the chat payload verbatim.
+    call = pool.hub.request_response.call_args
+    assert call.args[1] == "LLM_CHAT" and call.args[2]["chat"] == chat
 
 
 def test_ab_task_model_selection_is_scoped_and_never_falls_through():
@@ -1538,7 +1565,7 @@ def test_no_capable_worker_still_records_no_capacity_per_artifact(monkeypatch):
 # --- automatic provisioning ---------------------------------------------------
 
 GIB = 2**30
-ORDER = ["gemma4-12b", "qwen38-scout", "qwen36-coding", "deepseek-r1-70b"]
+ORDER = ["gemma4-12b", "qwen4-coding", "deepseek-r1-70b"]
 
 
 def prov_pool(monkeypatch, ram=128 * GIB, served=(), workers="a"):
@@ -1632,7 +1659,7 @@ def test_finished_jobs_older_than_seven_days_are_dropped_but_metrics_stay(monkey
 def test_catalog_has_ram_minimums_in_gib():
     """Each catalog entry carries the owner-chosen minimum RAM."""
     assert {k: v["min_ram_bytes"] // GIB for k, v in CANDIDATES.items()} == {
-        "gemma4-12b": 16, "qwen36-coding": 40, "qwen38-scout": 32, "deepseek-r1-70b": 64}
+        "gemma4-12b": 16, "qwen4-coding": 40, "deepseek-r1-70b": 64}
 
 
 def test_provisioner_installs_missing_models_smallest_first_on_a_non_shared_worker(monkeypatch):
@@ -1651,20 +1678,20 @@ def test_provisioner_installs_missing_models_smallest_first_on_a_non_shared_work
 
 def test_provisioner_skips_models_already_served(monkeypatch):
     """A model the worker reports with the pinned digest is never pulled again."""
-    pool = prov_pool(monkeypatch, served=("gemma4-12b", "qwen36-coding"))
+    pool = prov_pool(monkeypatch, served=("gemma4-12b", "qwen4-coding"))
     order = []
     fake_agent(pool, order)
     run_provision(pool)
-    assert order == ["qwen38-scout", "deepseek-r1-70b"]
+    assert order == ["deepseek-r1-70b"]
 
 
 def test_provisioner_skips_models_too_big_for_the_worker(monkeypatch):
-    """A 36 GiB worker gets Gemma and Qwen 3.8 only, and the dashboard says why."""
+    """A 36 GiB worker gets Gemma only, and the dashboard says why."""
     pool = prov_pool(monkeypatch, ram=36 * GIB)
     order = []
     fake_agent(pool, order)
     run_provision(pool)
-    assert order == ["gemma4-12b", "qwen38-scout"]
+    assert order == ["gemma4-12b"]
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
     assert len(row["skipped"]) == 2 and "Too small for" in row["detail"]
 
@@ -1693,9 +1720,9 @@ def test_failure_sets_backoff_and_attention_and_is_not_retried_early(monkeypatch
     """A failed pull stops the worker's pass, shows attention, and waits out the backoff."""
     pool = prov_pool(monkeypatch)
     order = []
-    fake_agent(pool, order, fail="qwen38-scout")
+    fake_agent(pool, order, fail="qwen4-coding")
     run_provision(pool)
-    assert order == ["gemma4-12b", "qwen38-scout"]
+    assert order == ["gemma4-12b", "qwen4-coding"]
     assert list(pool.provision_failures["a"].values()) == ["candidate_pull_failed"]
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
     assert row["state"] == "attention" and "candidate_pull_failed" in row["detail"]
@@ -1708,13 +1735,13 @@ def test_failure_sets_backoff_and_attention_and_is_not_retried_early(monkeypatch
     order.clear()
     pool.hub.state.get_global_config()["llm_worker_preparations"] = {}
     run_provision(pool)
-    assert order == ["qwen36-coding", "deepseek-r1-70b"] or order == []
-    assert "qwen38-scout" not in order
+    assert order == ["deepseek-r1-70b"] or order == []
+    assert "qwen4-coding" not in order
     # Once the backoff elapses the failed model is retried first.
-    pool.provision_retry_at[("a", "qwen38-scout")] = 0
+    pool.provision_retry_at[("a", "qwen4-coding")] = 0
     order.clear()
     run_provision(pool)
-    assert order[0] == "qwen38-scout"
+    assert order[0] == "qwen4-coding"
 
 
 def test_backoff_doubles_and_is_capped(monkeypatch):
@@ -1876,21 +1903,21 @@ def test_dashboard_catalog_states_survive_without_job_history(monkeypatch):
     pool = prov_pool(monkeypatch)
     label = CANDIDATES["deepseek-r1-70b"]["label"]
     pool.provision_failures["a"] = {label: "fixture_mismatch"}
-    pool.provision_skipped["a"] = [CANDIDATES["qwen36-coding"]["label"]]
+    pool.provision_skipped["a"] = [CANDIDATES["qwen4-coding"]["label"]]
     pool.jobs.clear()
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
     got = {c["key"]: (c["state"], c.get("code")) for c in row["catalog"]}
     assert got["deepseek-r1-70b"] == ("failed", "fixture_mismatch")
-    assert got["qwen36-coding"] == ("too_small", None)
+    assert got["qwen4-coding"] == ("too_small", None)
     assert got["gemma4-12b"][0] in ("not_loaded", "serving")
 
 
 def test_unfit_model_is_not_retried_after_a_hub_restart(monkeypatch):
     """A fixture_mismatch is remembered across a restart, so the CPU bootstrap does not run again."""
-    pool = prov_pool(monkeypatch, served=("gemma4-12b", "qwen36-coding", "qwen38-scout"))
+    pool = prov_pool(monkeypatch, served=("gemma4-12b", "qwen4-coding"))
     pool._provision_failed("a", "deepseek-r1-70b", "fixture_mismatch")
     # A new pool object stands in for the restarted hub; only the saved config survives.
-    fresh = prov_pool(monkeypatch, served=("gemma4-12b", "qwen36-coding", "qwen38-scout"))
+    fresh = prov_pool(monkeypatch, served=("gemma4-12b", "qwen4-coding"))
     fresh.hub.state = pool.hub.state
     assert fresh._provision_plan("a") == []
     row = next(w for w in fresh.dashboard()["workers"] if w["name"] == "Worker a")

@@ -30,10 +30,9 @@ Set `/etc/lm/llm-models.json` to a JSON object mapping exact installed model
 names, including the tag, to their approved 64-character lowercase digests.
 An explicit role `config.models` object overrides the file. Only stage
 CPU-compatible artifacts whose licenses and provenance you have checked.
-The prior CLI benchmarks are a starting shortlist: `gemma4-12b-64k` for
-summaries and docs, `qwen3.6-35b-coding-64k` for small coding drafts, and
-`qwen3.8-27b-64k` for read-only scouting. These are CLI aliases, not
-automatically approved Ollama artifacts.
+The current shortlist (updated 2026-12-11): `gemma4-12b-64k` for summaries and
+docs, `qwen4-35b-a3b-64k` for coding, review, and scouting. These are CLI
+aliases, not automatically approved Ollama artifacts.
 GPU results do not qualify those same weights or context sizes for a CPU VM.
 The role does not automatically upgrade an existing runtime.
 After Linux CPU qualification and review of open regressions, VM provisioning
@@ -56,10 +55,14 @@ of serving with an unapproved version.
   64k-token context); a larger one is `invalid_request`. See [llm-sizing-and-context-rules.md](llm-sizing-and-context-rules.md)
   for empirical fleet slice sizing distributions (p10–p95), PR review panel diff budgets, and local context window headroom rules.
 - Alternatively, supply `task` instead of `model` and `digest`. With no
-  configuration the hub uses a built-in task map: `summary` and `docs` →
-  Gemma 4 12B; `pr_summary` → Gemma 4 12B, then Qwen 3.8 scout; `coding` → Qwen 3.6 coding, then Qwen 3.8 scout; `scout` →
-  Qwen 3.8 scout; `reasoning` → DeepSeek R1 70B, then Qwen 3.8 scout; `review` → Qwen 3.8 scout (review pass 1); `review_deep` → DeepSeek R1 70B only (review pass 2). Each
-  entry carries the candidate's pinned digest and sampling options. The
+  configuration the hub uses a built-in task map (updated 2026-12-11):
+  `summary` and `docs` → Gemma 4 12B; `pr_summary` → Gemma 4 12B, then Qwen 4;
+  `coding` → Qwen 4 35B (best performer: 26.44s avg, 100% success rate);
+  `scout` → Qwen 4 35B; `reasoning` → DeepSeek R1 70B, then Qwen 4;
+  `review` → Qwen 4 35B (review pass 1: reliable, detailed responses);
+  `review_deep` → DeepSeek R1 70B only (review pass 2: third-party cross-check);
+  `orchestrator` → Qwen 4 35B (coordinator work: triage, diagnose, dispatch).
+  Each entry carries the candidate's pinned digest and sampling options. The
   optional `llm_task_models` setting in `POST /setup/config` overrides it per
   task with ordered lists of `{model, digest}` records; an operator entry for
   a task replaces that task's default. The hub tries the next artifact only
@@ -264,7 +267,7 @@ Other AB work uses the `LLM_COMPLETE` hub request (same AppBuilder client
 certificate). In the WebUI, LLM → Dashboard → **AppBuilder work** edits this rule
 (tenant and ticked tasks; tenant groups are not offered). The API equivalent is setting `llm_ab_work` in `POST /api/llm/admin/settings` to
 `{tenant, tasks}`: the tenant may be the shared tenant (AppBuilder is shared; it then uses the shared workers), and `tasks` is the allowlist of task names AB may run
-(for example `scout`, `review`, `review_deep`, `coding`). With no rule saved, AppBuilder uses the shared workers for `scout`, `summary`, `pr_summary`, `coding`, `reasoning`, `review` and `review_deep`; saving a rule (even with no tasks) replaces that default. The tenant comes only from this
+(for example `scout`, `review`, `review_deep`, `coding`). With no rule saved, AppBuilder uses the shared workers for `scout`, `summary`, `pr_summary`, `coding`, `reasoning`, `review`, `review_deep` and `orchestrator`; saving a rule (even with no tasks) replaces that default. The tenant comes only from this
 setting, never from the request. The caller is the AppBuilder certificate marked in the LE module (`ab_cert_identities`); an optional `certificate` in the rule narrows it to one SAN. A task outside the list, or a different
 certificate, returns `not_configured`; up to 16 AppBuilder jobs run on the pool at once over AppBuilder's single connection (more get `no_capacity`); a busy pool returns `no_capacity`, and
 AB retries it (or, with `lm_pool_only` off in AB, uses its own providers for eligible non-review tasks).
