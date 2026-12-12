@@ -82,6 +82,28 @@ def _shape(text):
     return "plain"
 
 
+def _matches_python(text):
+    """True when the reply is the expected code, or that exact code after reasoning prose.
+
+    A reasoning model can deliberate in plain text before the requested artifact even with
+    think disabled; the qualification target is the code, so compare it rather than reject
+    the whole reply. Wrong code never matches."""
+    if not isinstance(text, str):
+        return False
+    expected = ast.dump(ast.parse(PYTHON_EXPECTED))
+    try:
+        return ast.dump(ast.parse(text)) == expected
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+    start = text.find(PYTHON_EXPECTED.split("\n", 1)[0])
+    if start < 0:
+        return False
+    try:
+        return ast.dump(ast.parse(text[start:])) == expected
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+
 def _run_case(request, port, model, fixture, prompt, options=None):
     """Score exact semantics and capture timing without retaining generated text."""
     profile = {"num_predict": 1024, **options} if options is not None else {
@@ -100,7 +122,7 @@ def _run_case(request, port, model, fixture, prompt, options=None):
     try:
         passed = valid and isinstance(text, str) and (
             json.loads(text) == JSON_EXPECTED if fixture == "json"
-            else ast.dump(ast.parse(text)) == ast.dump(ast.parse(PYTHON_EXPECTED))
+            else _matches_python(text)
         )
     except (SyntaxError, ValueError, RecursionError):
         passed = False
