@@ -1938,6 +1938,14 @@ def test_stopped_runtime_is_not_reprovisioned_but_missing_install_is(monkeypatch
     assert pool._provision_plan("a")
 
 
+def test_version_mismatch_worker_is_planned_so_the_pinned_runtime_is_staged(monkeypatch):
+    """A worker serving an old runtime reports no inventory; only a bootstrap can upgrade it, so plan it."""
+    pool = prov_pool(monkeypatch)
+    pool.inventory.pop("a")
+    pool.worker_issues["a"] = {"code": "runtime_version_mismatch"}
+    assert pool._provision_plan("a") == ORDER
+
+
 def test_prompt_size_limit_is_192_kib():
     """A 100 KiB prompt is accepted; one past 192 KiB is an invalid_request."""
     pool = make_pool()
