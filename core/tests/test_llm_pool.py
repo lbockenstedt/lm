@@ -654,7 +654,7 @@ def test_task_profile_sampling_is_validated_forwarded_and_applied(monkeypatch):
     def fake_request(path, body=None, timeout=3):
         """Record the generate options a Gemma-named artifact receives."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": "gemma-test:cpu", "digest": DIGEST}]}
         sent.append(body["options"])
@@ -706,7 +706,7 @@ def test_context_and_sampling_require_support_and_reach_the_worker(monkeypatch):
     def request(path, body=None, timeout=None):
         """Return synthetic runtime status and record the completion options."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         sent.append(body)
@@ -919,7 +919,7 @@ def test_worker_validates_cpu_output(monkeypatch, response, code):
     def fake_request(path, body=None, timeout=3):
         """Provide synthetic native Ollama replies and inspect its options."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         assert path == "/api/generate"
@@ -950,7 +950,7 @@ def test_worker_completion_diagnostics(monkeypatch, done_reason, expected_code):
     def fake_request(path, body=None, timeout=3):
         """Provide synthetic native Ollama replies and inspect its options."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         assert path == "/api/generate"
@@ -989,7 +989,7 @@ def test_worker_diagnostics_reach_hub_on_success_and_limit(monkeypatch, reason):
     def fake_request(path, body=None, timeout=3):
         """Return synthetic runtime metadata."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         return {"done": True, "done_reason": reason, "model": JOB["model"],
@@ -1019,7 +1019,7 @@ def test_worker_detects_corrupted_indentation_and_version_drift(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from agent.src import llm_spoke
 
-    version = "0.40.16"
+    version = "0.40.21"
     text = "def f():\nreturn 1\n"
     calls = []
 
