@@ -257,7 +257,7 @@ def test_chat_worker_pinned_model_tools_and_old_completion(monkeypatch):
     def request(path, body=None, timeout=None):
         """Return synthetic runtime responses and capture only the fixture."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         sent.append((path, body))
@@ -597,7 +597,7 @@ def test_worker_classifies_known_runtime_errors_without_exposing_body(monkeypatc
     def request(path, body=None, timeout=None):
         """Return synthetic inventory then a runtime failure."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         raise ValueError(detail)
@@ -807,7 +807,7 @@ def test_real_cli_round_trip_through_pool(monkeypatch, tmp_path, stream):
     def runtime(path, body=None, timeout=None):
         """Emulate an installed local model and one tool-call conversation."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         received.append(body)
@@ -890,7 +890,7 @@ def test_default_cli_tools_round_trip_through_adapter(monkeypatch, tmp_path):
     def runtime(path, body=None, timeout=None):
         """Return synthetic runtime metadata and a view tool round trip."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{ "name": JOB["model"], "digest": DIGEST}]}
         received.append(body)
@@ -1112,7 +1112,7 @@ def test_chat_worker_accepts_reasoning_model_thinking_field(monkeypatch):
     def request(path, body=None, timeout=None):
         """Return pinned inventory and a deepseek-r1 style reply with thinking."""
         if path == "/api/version":
-            return {"version": "0.40.16"}
+            return {"version": "0.40.21"}
         if path == "/api/tags":
             return {"models": [{"name": JOB["model"], "digest": DIGEST}]}
         return {"done": True, "done_reason": "stop", "model": JOB["model"],
@@ -1206,7 +1206,7 @@ def test_chat_worker_reads_long_thinking_trace_end_to_end(monkeypatch):
         "message": {"role": "assistant", "content": "OK", "thinking": long_thinking},
     }).encode("utf-8")
     tags_body = json.dumps({"models": [{"name": JOB["model"], "digest": DIGEST}]}).encode("utf-8")
-    ver_body = json.dumps({"version": "0.40.16"}).encode("utf-8")
+    ver_body = json.dumps({"version": "0.40.21"}).encode("utf-8")
 
     class _FakeReply:
         def __init__(self, payload):

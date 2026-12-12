@@ -10,7 +10,7 @@ does not itself install the Ollama bundle or download models.
 
 ## Provision a worker VM
 
-Provision the approved Ollama 0.40.16 runtime at `/opt/lm-llm/bin/ollama` and
+Provision the approved Ollama 0.40.21 runtime at `/opt/lm-llm/bin/ollama` and
 stage approved, CPU-compatible weights in `/var/lib/lm-llm/models`. The agent
 installer stages the dedicated unit without enabling it independently. It binds
 loopback port 11438, disables cloud, and uses one slot with no artificial CPU
@@ -34,7 +34,11 @@ The current shortlist (updated 2026-12-11): `gemma4-12b-64k` for summaries and
 docs, `qwen4-35b-a3b-64k` for coding, review, and scouting. These are CLI
 aliases, not automatically approved Ollama artifacts.
 GPU results do not qualify those same weights or context sizes for a CPU VM.
-The role does not automatically upgrade an existing runtime.
+The role never tracks new Ollama releases on its own. When the owner-pinned
+release changes, preparation supersedes an older provisioner-managed runtime:
+the previous tree is renamed aside (keeping its old release digest in the name)
+for rollback instead of being deleted, and a symlinked or unmanaged tree is
+still never touched.
 After Linux CPU qualification and review of open regressions, VM provisioning
 can set `LM_LLM_OLLAMA_VERSION` in the `lm-agent` service environment to pin
 the vetted replacement. The role rejects mismatched or invalid pins instead
@@ -249,7 +253,7 @@ runtime output. An eligible old worker is reported as `unsupported_chat`;
 an unsupported command from a purportedly capable worker also requests an
 update. `LLM_CHAT` uses the live request/reply path and full payload
 redaction, not the durable mailbox.
-Chat capability is currently limited to the pinned Ollama 0.40.16 release;
+Chat capability is currently limited to the pinned Ollama 0.40.21 release;
 an operator-pinned replacement continues to serve prompt completions but cannot
 serve chat until its no-truncation and tool behavior is qualified and the
 capability pin is updated.
@@ -363,19 +367,24 @@ schema. Model choices must come from reporting workers, and repository bindings
 accept only non-Shared tenants.
 
 For a first Shared worker, **Prepare and test** selects an owner-approved public
-CPU candidate and downloads the pinned x86_64 Ollama 0.40.16 release and model
+CPU candidate and downloads the pinned x86_64 Ollama 0.40.21 release and model
 on the worker, not through the hub. The worker needs access to GitHub's release
-assets and the Ollama registry, plus disk space for the 1.55 GB runtime archive,
+assets and the Ollama registry, plus disk space for the 1.68 GB runtime archive,
 model download, and a second model copy during activation. On a Debian-family
 worker missing `zstd`, preparation installs it through apt before downloading
 the runtime; the package manager and configured repositories must be usable.
 Other architectures,
-changed model tags, or an incompatible existing runtime fail instead of being
-silently substituted. The dashboard shows runtime, pull and fixture phases, not
+changed model tags, or a symlinked or unmanaged existing runtime fail instead
+of being silently substituted; a provisioner-managed runtime of a different
+release is superseded aside (kept for rollback) and the pinned release is
+staged in its place. The dashboard shows runtime, pull and fixture phases, not
 byte-level download progress. An interrupted preparation is retried after an
 authorized hub reconnect. It runs two synthetic fixtures with thinking disabled;
 passing them is **not certification**. After inspecting the result, use
-**Activate** to publish that exact artifact. An operator-managed catalog or
+**Activate** to publish that exact artifact. If the pinned runtime release
+differs from the installed serving tree, activation first stops the serving
+service, supersedes the older managed tree aside for rollback, and publishes
+the new release before verifying readiness. An operator-managed catalog or
 role catalog override blocks automatic activation. Activation does not configure
 or enable a task profile. Once the serving catalog confirms the model, the worker
 removes that model's copy from the candidate store to avoid doubling disk use

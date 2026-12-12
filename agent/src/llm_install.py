@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -14,16 +15,57 @@ import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-# The owner approved this tested release as the starting Linux CPU runtime.
+# The owner approved this tested release as the Linux CPU runtime. Upgraded
+# 0.40.16 -> 0.40.21 because qwen4:35b-a3b declares "requires 0.40.21"; the
+# 0.40.16 runtime rejects its pull with an instant HTTP 500 (candidate_pull_failed).
 PUBLIC_RUNTIME = {
     "x86_64": {
-        "url": "https://github.com/ollama/ollama/releases/download/v0.40.16/ollama-linux-amd64.tar.zst",
-        "sha256": "87bfafb2acbc89b2e6a1be0a9043de6aa75fb450696f86bc426e65fc448f788d",
-        "max_bytes": 1_600_000_000,
+        "url": "https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
+        "sha256": "cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b",
+        "max_bytes": 1_800_000_000,
     },
 }
 _RELEASE_HOSTS = {"github.com", "release-assets.githubusercontent.com"}
-PUBLIC_RUNTIME_VERSION = "0.40.16"
+PUBLIC_RUNTIME_VERSION = "0.40.21"
+
+logger = logging.getLogger("lm.llm_install")
+
+
+def _read_runtime_marker(marker):
+    """Return the parsed bundle.json marker as {"sha256": <hex>}, or None.
+
+    None means the marker is absent, unreadable, or not a well-formed pinned
+    release digest — i.e. the tree is NOT a provisioner-managed runtime of any
+    release, so it must never be moved or replaced automatically.
+    """
+    try:
+        if not marker.is_file():
+            return None
+        value = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(value, dict) and isinstance(value.get("sha256"), str)
+            and re.fullmatch(r"[a-f0-9]{64}", value["sha256"])):
+        return {"sha256": value["sha256"]}
+    return None
+
+
+def _supersede_runtime(destination, old_sha):
+    """Move a stale provisioner runtime aside so an upgrade can restage it.
+
+    The old tree is renamed (never deleted) to a name carrying its release
+    digest, so the previous runtime stays available for rollback and each
+    superseded release is distinguishable. A collision (that exact name already
+    exists) is refused rather than overwritten.
+    """
+    superseded = destination.with_name(f"{destination.name}.superseded-{old_sha[:12]}")
+    if superseded.exists() or superseded.is_symlink():
+        raise ValueError(
+            f"A superseded runtime already exists at {superseded}; "
+            "resolve it before provisioning a different release")
+    destination.rename(superseded)
+    logger.info("Superseded Ollama runtime %s -> %s (release %s)",
+                destination, superseded, old_sha[:12])
 
 
 class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
@@ -101,16 +143,25 @@ def _ensure_zstd():
 
 
 def stage_public_runtime(destination):
-    """Download and verify the owner-pinned Linux release without replacing a runtime."""
+    """Download and verify the owner-pinned Linux release, superseding a stale runtime.
+
+    A runtime already at the pinned release is a no-op. A provisioner-managed
+    runtime of a *different* release is an upgrade: the old tree is moved aside
+    (reversibly) and the pinned release is staged in its place. A symlinked or
+    unmanaged tree is never touched.
+    """
     spec = PUBLIC_RUNTIME.get(platform.machine())
     if spec is None:
         raise ValueError("No approved Ollama release for this CPU architecture")
     if destination.is_symlink() or destination.exists():
-        marker = destination / "bundle.json"
-        if (not destination.is_symlink() and marker.is_file()
-                and json.loads(marker.read_text(encoding="utf-8")) == {"sha256": spec["sha256"]}):
-            return
-        raise ValueError("An Ollama runtime already exists; provisioning will not replace it")
+        if not destination.is_symlink():
+            existing = _read_runtime_marker(destination / "bundle.json")
+            if existing == {"sha256": spec["sha256"]}:
+                return
+            if existing is not None:
+                _supersede_runtime(destination, existing["sha256"])
+        if destination.is_symlink() or destination.exists():
+            raise ValueError("An Ollama runtime already exists; provisioning will not replace it")
     _ensure_zstd()
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp)
@@ -149,7 +200,8 @@ def stage_public_runtime(destination):
         for directory in tree.rglob("*"):
             if directory.is_dir():
                 directory.chmod(0o755)
-        # Rename cannot replace a non-empty existing runtime; refuse all existing paths.
+        # The superseded prior tree was moved aside above, so the destination is
+        # clear; refuse only if a runtime reappeared while we were downloading.
         if destination.exists() or destination.is_symlink():
             raise ValueError("An Ollama runtime appeared while provisioning")
         tree.rename(destination)
