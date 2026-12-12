@@ -37,8 +37,10 @@ DEFAULT_NUM_PREDICT = 1024  # reply cap when the task profile sets no num_predic
 INFERENCE_TIMEOUT = 7200  # slow CPU models may take hours; speed does not matter
 # Start from the owner's CLI pin; Linux CPU artifacts still need qualification.
 DEFAULT_OLLAMA_VERSION = PUBLIC_RUNTIME_VERSION
-# The owner-pinned runtime supports chat's no-truncation/shift flags.
-CHAT_RUNTIME_VERSION = "0.40.16"
+# The owner-pinned runtime supports chat's no-truncation/shift flags. Moved in
+# lockstep with PUBLIC_RUNTIME_VERSION (0.40.16 -> 0.40.21) so supports_chat_v1
+# keeps matching the runtime that is actually deployed; qwen4 requires 0.40.21.
+CHAT_RUNTIME_VERSION = "0.40.21"
 SERVICE = "lm-llm-ollama.service"
 SERVICE_UNIT_PATH = Path("/etc/systemd/system") / SERVICE
 RUNTIME_BINARY_PATH = Path("/opt/lm-llm/bin/ollama")
@@ -207,7 +209,8 @@ class LlmSpoke(BaseSpoke):
 
     async def _activate_candidate(self, candidate):
         """Publish a smoke-tested candidate and verify the serving inventory."""
-        from agent.src.llm_activation import finalize, prune_candidate, publish, rollback
+        from agent.src.llm_activation import (finalize, prune_candidate, publish,
+                                              rollback, serving_runtime_is_stale)
         from agent.src.llm_install import PUBLIC_RUNTIME
         from agent.src.llm_qualification import _installed
         release = PUBLIC_RUNTIME.get(platform.machine())
@@ -215,6 +218,14 @@ class LlmSpoke(BaseSpoke):
             return {"status": "ERROR", "code": "runtime_version_mismatch"}
         if self.config.get("models") is not None:
             return {"status": "ERROR", "code": "operator_catalog_override"}
+        # Runtime upgrade: the serving tree is from a different release and its
+        # service may still be running the previous binary. Stop it so the new
+        # release is what loads; stopping an inactive service is a no-op. The
+        # tree itself is superseded inside publish().
+        if serving_runtime_is_stale(release["sha256"]):
+            if not await asyncio.to_thread(runtime_service, "stop"):
+                return {"status": "ERROR", "code": "serving_stop_failed"}
+            self._service_started = False
         record, start_attempted = None, False
         try:
             record = await asyncio.to_thread(publish, candidate, release["sha256"])

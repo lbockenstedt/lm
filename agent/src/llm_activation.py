@@ -299,6 +299,38 @@ def _remove_added_blobs(added):
         path.unlink()
 
 
+def _read_serving_marker(serving):
+    """Return the serving bundle.json marker as a dict, or None.
+
+    None means the tree is absent, unreadable, or not a well-formed pinned
+    release digest — i.e. it is NOT a provisioner-managed runtime of any
+    release, so an upgrade must never move or replace it.
+    """
+    try:
+        value = json.loads(_read_regular(serving / "bundle.json", 1024))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(value, dict) and isinstance(value.get("sha256"), str)
+            and re.fullmatch(r"[a-f0-9]{64}", value["sha256"])):
+        return value
+    return None
+
+
+def serving_runtime_is_stale(expected_runtime_digest):
+    """True when a provisioner-managed serving runtime of a different release is installed.
+
+    This is the runtime-upgrade case: publish() will supersede the tree, so the
+    serving service must be stopped first because it is running the previous
+    release's binary. False for a fresh worker (no serving tree), a matching
+    release (ordinary add-model), or a symlinked/unmanaged tree.
+    """
+    serving = SERVING_RUNTIME
+    if serving.is_symlink() or not serving.exists():
+        return False
+    served = _read_serving_marker(serving)
+    return served is not None and served != {"sha256": expected_runtime_digest}
+
+
 def publish(candidate, expected_runtime_digest):
     """Stage verified model data and return an exact rollback record."""
     if EXTERNAL_CATALOG.exists() or EXTERNAL_CATALOG.is_symlink():
@@ -308,6 +340,23 @@ def publish(candidate, expected_runtime_digest):
         raise ValueError("Candidate runtime is not the pinned public release")
     parts, manifest, blobs = _manifest(candidate)
     serving = SERVING_RUNTIME
+    # Runtime upgrade: a provisioner-managed serving tree from a different
+    # release is moved aside (reversibly, named by its old release digest) so
+    # the pinned candidate can take its place. Only a well-formed-but-different
+    # marker is moved; symlinked, missing, or malformed trees are the operator's
+    # and are refused below.
+    if serving.exists() and not serving.is_symlink():
+        served = _read_serving_marker(serving)
+        if served is not None and served != json.loads(marker):
+            old_sha = served["sha256"]
+            superseded = serving.with_name(f"{serving.name}.superseded-{old_sha[:12]}")
+            if superseded.exists() or superseded.is_symlink():
+                raise ValueError(
+                    f"A superseded serving runtime already exists at {superseded}; "
+                    "resolve it before upgrading the runtime")
+            serving.rename(superseded)
+            logger.info("Superseded serving runtime %s -> %s (release %s)",
+                        serving, superseded, old_sha[:12])
     created = not serving.exists() and not serving.is_symlink()
     if not created:
         if serving.is_symlink() or _read_regular(serving / "bundle.json", 1024) != marker:
