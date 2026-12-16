@@ -153,6 +153,16 @@ and its own children are stopped before DHCP is restored, also on INT/TERM/exit,
 and the script never kills processes of its own kind. If `dig` is missing the
 Linux client logs it and runs without the burst.
 
+With the updated client scripts, the scheduler defers SSID scans, gateway
+probes, Wi-Fi recovery and scheduled offline windows while the burst worker
+runs. Status heartbeats retain the last observed SSID (blank if unknown) and
+gateway result rather than probing;
+hardware-presence guards, stop/disable handling and rapid updates remain active.
+End-of-cycle browser cleanup and OS patch launches also wait for worker exit.
+The burst's DNS ceiling and gateway safety breaker remain in effect and can
+still pause queries. Normal network maintenance resumes when the worker exits;
+a stale state file alone does not pause the scheduler.
+
 ---
 
 ## The two levers in detail
