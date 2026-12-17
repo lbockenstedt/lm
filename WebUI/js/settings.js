@@ -3754,6 +3754,15 @@ function _renderSetupGeneralTile(content) {
                 Enable Cert Expiry Monitor
             </label>
         </div>` : '';
+    const budgetCard = (currentView === 'settings' && isAdmin()) ? `
+        <div class="${card}">
+            <h3 class="text-sm font-bold text-slate-500">Budget Module ${helpIcon('lm-hub', null, 'Hub help')}</h3>
+            <p class="text-xs text-slate-500">Enable or disable the Budget feature. When disabled, the Budget navigation item is hidden and all <code>/api/budget/*</code> endpoints return 403. The module tracks purchase requests, catalog, stock, and spend for reporting only—there are no over-budget warnings or blocking thresholds.</p>
+            <label class="flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
+                <input type="checkbox" id="budget-enabled" onchange="saveBudgetEnabled(this)" class="rounded border-slate-300 text-primary-text focus:ring-green-500">
+                Enable Budget Module
+            </label>
+        </div>` : '';
     const monitoringCard = (currentView === 'settings' && isAdmin()) ? `
         <div class="${card}">
             <h3 class="text-sm font-bold text-slate-500">Monitoring Server</h3>
@@ -3769,6 +3778,7 @@ function _renderSetupGeneralTile(content) {
         ${commonVrfsCard}
         <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
             ${monitoringCard}
+            ${budgetCard}
             ${certMonCard}
             <div class="${card}">
                 <h3 class="text-sm font-bold text-slate-500">Toast Messages ${helpIcon('lm-hub', null, 'Hub help')}</h3>
@@ -3861,6 +3871,7 @@ function _renderSetupGeneralTile(content) {
     loadRepoSyncConfig();
     if (currentView === 'settings') loadSubnetFilterToggles();
     if (commonVrfsCard) lmViews.commonVrfs?.('common-vrfs-card');
+    if (budgetCard) loadBudgetToggle();
     if (certMonCard) loadCertMonToggle();
     if (monitoringCard) loadMonitoringServerField();
     // Auto-save on change (no per-card Save buttons). The Data Cache card is

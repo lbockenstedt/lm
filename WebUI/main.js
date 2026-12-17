@@ -465,7 +465,7 @@ for (const _cls of Object.keys(MODULE_CLASSES)) {
 }
 const VIEW_LABEL = {
     llm: 'LLM',
-    dashboard: 'Dashboard', setup: 'Setup', settings: 'System', logs: 'Logs', ldap: 'Directory', bugs: 'Bug Report', features: 'Feature Request', templates: 'Template Repo',
+    dashboard: 'Dashboard', setup: 'Setup', settings: 'System', logs: 'Logs', ldap: 'Directory', bugs: 'Bug Report', features: 'Feature Request', templates: 'Template Repo', budget: 'Budget',
 };
 function updateHeaderModule() {
     const sep = document.getElementById('header-module-sep');
@@ -2307,6 +2307,7 @@ const VIEW_SUBMENUS = {
     truenas: ['Overview', 'Appliances', 'Pools', 'Datasets', 'Shares', 'Disks', 'Alerts', 'Capacity'],
     zabbix: ['Overview'],
     syslog: ['Search', 'Live Tail', 'Sources', 'Drop Rules', 'Collectors & Archive', 'Settings', 'Diagnostics'],
+    budget: ['Requests', 'Catalog', 'Stock', 'Spend', 'APOC Tracker', 'Messages'],
 };
 
 // Diagnostics tabs are Global Admin only, except Syslog's: nobody has shell
@@ -4961,6 +4962,7 @@ const VIEW_LOADERS = {
     truenas:  (subMenu) => loadTruenasData(subMenu),
     zabbix:   () => loadMonitoringData(),
     syslog:   (subMenu) => lmViews.syslog(document.getElementById('syslog-content'), subMenu),
+    budget:   (subMenu) => lmViews.budget(document.getElementById('budget-content'), subMenu),
     cs:       (subMenu) => loadCSData(subMenu, currentSubChild),
     setup:    (subMenu) => _renderSetupSection(subMenu),
     settings: (subMenu) => _renderSettingsSection(subMenu),
@@ -5456,6 +5458,9 @@ function _viewTemplate(viewId) {
 
         case 'syslog':
             return `<div id="syslog-content" class="space-y-4"></div>`;
+
+        case 'budget':
+            return `<div id="budget-content" class="space-y-4"></div>`;
 
         case 'security':
             return `<div class="space-y-4">

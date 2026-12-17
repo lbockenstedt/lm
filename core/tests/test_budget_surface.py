@@ -1816,3 +1816,122 @@ class TestBudgetSurfaceIntegration:
         tenant_budget = _load_tenant_budget("test-tenant")
         messages = tenant_budget.get(_MESSAGES_KEY, [])
         assert any(m["template_key"] == "state_change" for m in messages)
+
+
+# ── WebUI & Docs Verification ───────────────────────────────────────────────────
+
+
+_LM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def _repo_path(*parts: str) -> str:
+    return os.path.join(_LM_ROOT, *parts)
+
+
+class TestBudgetWebUIAndDocs:
+    """Verify Budget Phase 3B WebUI integration and docs alignment."""
+
+    def test_budget_js_exists(self):
+        """WebUI/js/views/budget.js exists."""
+        assert os.path.exists(_repo_path("WebUI", "js", "views", "budget.js")), "budget.js not found"
+
+    def test_budget_js_exports_lmViews_budget(self):
+        """budget.js exports lmViews.budget function."""
+        path = _repo_path("WebUI", "js", "views", "budget.js")
+        assert os.path.exists(path), "budget.js not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "lmViews.budget" in content, "lmViews.budget not exported"
+        assert "function renderBudget" in content, "renderBudget function not found"
+
+    def test_budget_js_syntax_valid(self):
+        """budget.js passes node --check."""
+        import subprocess
+        result = subprocess.run(
+            ["node", "--check", _repo_path("WebUI", "js", "views", "budget.js")],
+            capture_output=True,
+            text=True
+        )
+        assert result.returncode == 0, f"budget.js syntax error: {result.stderr}"
+
+    def test_main_js_registers_budget(self):
+        """main.js registers budget in VIEW_LABEL, VIEW_SUBMENUS, VIEW_LOADERS."""
+        path = _repo_path("WebUI", "main.js")
+        assert os.path.exists(path), "main.js not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "budget:" in content and "'Budget'" in content, "budget not in VIEW_LABEL"
+        assert "'budget':" in content and "Requests" in content, "budget submenus not in VIEW_SUBMENUS"
+        assert "budget:" in content and "lmViews.budget" in content, "budget not in VIEW_LOADERS"
+
+    def test_index_html_includes_budget_js(self):
+        """index.html includes budget.js script tag."""
+        path = _repo_path("WebUI", "index.html")
+        assert os.path.exists(path), "index.html not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "js/views/budget.js" in content, "budget.js script tag not found in index.html"
+
+    def test_settings_js_has_budget_toggle(self):
+        """settings.js contains Budget module toggle in _renderSetupGeneralTile."""
+        path = _repo_path("WebUI", "js", "settings.js")
+        assert os.path.exists(path), "settings.js not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "budget-enabled" in content, "budget-enabled checkbox not found"
+        assert "loadBudgetToggle" in content, "loadBudgetToggle function call not found"
+        assert "saveBudgetEnabled" in content, "saveBudgetEnabled function call not found"
+
+    def test_reports_alerts_security_has_budget_funcs(self):
+        """reports-alerts-security.js has loadBudgetToggle and saveBudgetEnabled."""
+        path = _repo_path("WebUI", "js", "reports-alerts-security.js")
+        assert os.path.exists(path), "reports-alerts-security.js not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "function loadBudgetToggle" in content, "loadBudgetToggle not defined"
+        assert "function saveBudgetEnabled" in content, "saveBudgetEnabled not defined"
+        assert "/api/budget/toggle" in content, "budget toggle endpoint not used"
+
+    def test_docs_budget_exists(self):
+        """docs/budget.md exists."""
+        assert os.path.exists(_repo_path("docs", "budget.md")), "docs/budget.md not found"
+
+    def test_docs_budget_documentes_api_endpoints(self):
+        """docs/budget.md documents /api/budget/* endpoints."""
+        path = _repo_path("docs", "budget.md")
+        assert os.path.exists(path), "docs/budget.md not found"
+        with open(path, "r") as f:
+            content = f.read()
+        assert "/api/budget/" in content or "/api/budget" in content, "API endpoints not documented"
+        assert "purchase" in content.lower() or "request" in content.lower(), "Budget feature not described"
+
+    def test_budget_routes_exist(self):
+        """Budget routes module exists and registers endpoints."""
+        p = _repo_path("core", "src", "routes", "budget.py")
+        assert os.path.exists(p), "budget.py not found"
+        with open(p, "r") as f:
+            content = f.read()
+        assert "def register" in content, "budget.py missing register function"
+        assert "/api/budget/settings" in content, "budget settings endpoint not registered"
+        assert "/api/budget/requests" in content, "budget requests endpoint not registered"
+        assert "budget_catalog.register" in content, "budget_catalog.register not wired"
+        assert "surface_register(app, hub, ctx)" in content, "budget_surface not wired"
+
+    def test_catalog_stock_routes_exist(self):
+        """budget_catalog.py and budget_surface.py exist with routes."""
+        p_cat = _repo_path("core", "src", "routes", "budget_catalog.py")
+        p_surf = _repo_path("core", "src", "routes", "budget_surface.py")
+        assert os.path.exists(p_cat), "budget_catalog.py not found"
+        assert os.path.exists(p_surf), "budget_surface.py not found"
+        with open(p_cat, "r") as f:
+            content = f.read()
+        assert "/api/budget/catalog" in content, "catalog endpoints not in budget_catalog.py"
+        assert "/api/budget/stock" in content, "stock endpoints not in budget_catalog.py"
+        with open(p_surf, "r") as f:
+            content = f.read()
+        assert "/api/budget/export" in content, "export endpoints not in budget_surface.py"
+        assert "/api/budget/import" in content, "import endpoints not in budget_surface.py"
+        assert "/api/budget/spend-summary" in content, "spend-summary not in budget_surface.py"
+        assert "/api/budget/apoc-tracker" in content, "apoc-tracker not in budget_surface.py"
+        assert "/api/budget/messages" in content, "messages not in budget_surface.py"
+        assert "/api/budget/email-templates" in content, "email-templates not in budget_surface.py"
