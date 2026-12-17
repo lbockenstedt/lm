@@ -609,6 +609,10 @@ def register(app, hub, ctx):
             if hasattr(hub, "warm_drop"):
                 hub.warm_drop("nw_topology", (clean,), exact=False)
             await hub.state.save_state_now()
+            # Invoke the budget module's purge hook (wired via register())
+            on_tenant_delete = getattr(hub, "on_tenant_delete", None)
+            if callable(on_tenant_delete):
+                on_tenant_delete(clean)
             _after_tenant_write(hub, before)
         return {"status": "ok", "message": f"Tenant {clean} deleted."}
 
