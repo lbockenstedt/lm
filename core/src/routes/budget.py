@@ -1944,3 +1944,9 @@ def register(app, hub, ctx):
     # Wire up the catalog integration for the existing routes below
     # These routes are defined here (in budget.py) to avoid duplicate registration
     # The actual handler logic uses helpers from budget_catalog.py
+
+    # ── Phase 3A Surface Routes Registration ───────────────────────────────────
+    # Register budget surface routes (notifications, CSV export/import, attachments,
+    # APOC tracker, spend summary, budget tracking) after catalog routes
+    from routes.budget_surface import register as surface_register
+    surface_register(app, hub, ctx)
