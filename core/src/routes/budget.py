@@ -7,10 +7,29 @@ Phase 1 foundation:
 - Per-tenant encrypted JSON storage (isolated from system.json/tenants.json)
 - No WebUI views in this phase
 
+Phase 2 additions (catalog & stock/inventory):
+- Global parts catalog stored in system.json under "catalog" dict (item_id keyed)
+- Per-site stock/inventory in system.json under "stock" dict (item_id::location keyed)
+- Catalog CRUD routes: GET /api/budget/catalog, GET /api/budget/catalog/{item_id},
+  POST /api/budget/catalog (budget_admin), PUT /api/budget/catalog/{item_id} (budget_admin),
+  DELETE /api/budget/catalog/{item_id} (budget_admin, with active-request guard)
+- Stock routes: GET /api/budget/stock, POST /api/budget/stock/correct,
+  POST /api/budget/stock/confirm-all, GET /api/budget/stock/overdue
+- Request integration: POST /api/budget/requests accepts catalog_item_id
+- Auto-cost computation: when catalog_item_id provided and unit_cost exists,
+  cost = round(quantity * unit_cost, 2)
+- Live cost recompute: changing catalog item unit_cost updates ALL active requests
+  across tenants; archived/closed requests preserve their snapshot
+- Delete guard: blocked with 409 while active requests reference the item
+- Receipt integration: if catalog_item_id set AND stock_item=True, ADD quantity
+  to stock count for (item_id, receipt_location)
+- Encrypted storage: system.json and tenant_*.json written encrypted with hub_encryption
+
 Roles:
 - budget_admin: GLOBAL role (not tenant-scoped), acts across ALL tenants
 - Can approve their own requests
 - Can override any request at any time
+- tenant_admin: Can ONLY access tenants in their tenant list (unless also budget_admin)
 
 States: submitted -> approved | rejected -> ordered -> received -> closed
 - cancelled: requester-only, only while submitted
@@ -65,6 +84,9 @@ _REQUEST_ID_MAX = 9999999
 # Fiscal year defaults
 _DEFAULT_FISCAL_YEAR_START_MONTH = 11  # November
 _DEFAULT_AUTO_CLOSE_DAYS = 90
+
+# Inventory cadence defaults (Phase 2)
+_DEFAULT_INVENTORY_CADENCE_DAYS = 90
 
 # State machine
 _STATES = ("submitted", "approved", "rejected", "ordered", "received", "closed")
@@ -163,6 +185,9 @@ def _get_quarter_from_approval_date(approval_date: float, fiscal_year_start_mont
     return _derive_fiscal_year(fiscal_year_start_month, date)
 
 
+# Import encryption for Phase 2
+from security.encryption import hub_encryption, plaintext_fallback_allowed
+
 # ── Budget File Helpers ───────────────────────────────────────────────────────
 
 
@@ -188,7 +213,7 @@ def _get_tenant_budget_path(tenant_id: str) -> str:
 
 
 def _load_system_budget() -> Dict:
-    """Load the system-level budget configuration.
+    """Load the system-level budget configuration with encryption support.
 
     Returns:
         Dict with system budget settings (apoc_url_template, fiscal_year_start_month,
@@ -202,21 +227,38 @@ def _load_system_budget() -> Dict:
             "fiscal_year_start_month": _DEFAULT_FISCAL_YEAR_START_MONTH,
             "module_enabled": True,
             "auto_close_period_days": _DEFAULT_AUTO_CLOSE_DAYS,
+            "inventory_cadence_days": _DEFAULT_INVENTORY_CADENCE_DAYS,
             "_initialized": True,
         }
         _save_system_budget(default)
         return default
 
     try:
-        with open(path, "r") as f:
-            data = json.load(f)
-        # Ensure defaults for missing fields
-        data.setdefault("apoc_url_template", "")
-        data.setdefault("fiscal_year_start_month", _DEFAULT_FISCAL_YEAR_START_MONTH)
-        data.setdefault("module_enabled", True)
-        data.setdefault("auto_close_period_days", _DEFAULT_AUTO_CLOSE_DAYS)
-        data.setdefault("_initialized", True)
-        return data
+        with open(path, "rb") as f:
+            raw_data = f.read()
+
+        # Try to decrypt with hub_encryption
+        try:
+            decrypted = hub_encryption.decrypt(raw_data)
+            data = json.loads(decrypted)
+        except Exception:
+            # Fallback to plaintext if allowed (for migration)
+            if plaintext_fallback_allowed():
+                try:
+                    with open(path, "r") as f:
+                        data = json.load(f)
+                except (json.JSONDecodeError, IOError) as e:
+                    logger.error(f"Failed to load system budget (plaintext fallback): {e}")
+                    return {
+                        "apoc_url_template": "",
+                        "fiscal_year_start_month": _DEFAULT_FISCAL_YEAR_START_MONTH,
+                        "module_enabled": True,
+                        "auto_close_period_days": _DEFAULT_AUTO_CLOSE_DAYS,
+                        "inventory_cadence_days": _DEFAULT_INVENTORY_CADENCE_DAYS,
+                        "_initialized": True,
+                    }
+            else:
+                raise
     except (json.JSONDecodeError, IOError) as e:
         logger.error(f"Failed to load system budget: {e}")
         return {
@@ -224,19 +266,38 @@ def _load_system_budget() -> Dict:
             "fiscal_year_start_month": _DEFAULT_FISCAL_YEAR_START_MONTH,
             "module_enabled": True,
             "auto_close_period_days": _DEFAULT_AUTO_CLOSE_DAYS,
+            "inventory_cadence_days": _DEFAULT_INVENTORY_CADENCE_DAYS,
             "_initialized": True,
         }
 
+    # Ensure defaults for missing fields
+    data.setdefault("apoc_url_template", "")
+    data.setdefault("fiscal_year_start_month", _DEFAULT_FISCAL_YEAR_START_MONTH)
+    data.setdefault("module_enabled", True)
+    data.setdefault("auto_close_period_days", _DEFAULT_AUTO_CLOSE_DAYS)
+    data.setdefault("inventory_cadence_days", _DEFAULT_INVENTORY_CADENCE_DAYS)
+    data.setdefault("_initialized", True)
+    return data
+
 
 def _save_system_budget(data: Dict) -> None:
-    """Save the system-level budget configuration."""
+    """Save the system-level budget configuration with encryption.
+
+    Writes encrypted JSON to disk using hub_encryption.encrypt().
+    """
     path = _get_system_budget_path()
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    encrypted_data = hub_encryption.encrypt(json.dumps(data, indent=2))
+    with open(path, "wb") as f:
+        f.write(encrypted_data)
+    # Set restrictive permissions
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _load_tenant_budget(tenant_id: str) -> Dict:
-    """Load a tenant's budget data.
+    """Load a tenant's budget data with encryption support.
 
     Returns:
         Dict with tenant budget data (requests, audit_log, etc.)
@@ -253,13 +314,28 @@ def _load_tenant_budget(tenant_id: str) -> Dict:
         return default
 
     try:
-        with open(path, "r") as f:
-            data = json.load(f)
-        # Ensure structure
-        data.setdefault("requests", {})
-        data.setdefault("audit_log", [])
-        data.setdefault("_initialized", True)
-        return data
+        with open(path, "rb") as f:
+            raw_data = f.read()
+
+        # Try to decrypt with hub_encryption
+        try:
+            decrypted = hub_encryption.decrypt(raw_data)
+            data = json.loads(decrypted)
+        except Exception:
+            # Fallback to plaintext if allowed (for migration)
+            if plaintext_fallback_allowed():
+                try:
+                    with open(path, "r") as f:
+                        data = json.load(f)
+                except (json.JSONDecodeError, IOError) as e:
+                    logger.error(f"Failed to load tenant budget for {tenant_id} (plaintext fallback): {e}")
+                    return {
+                        "requests": {},
+                        "audit_log": [],
+                        "_initialized": True,
+                    }
+            else:
+                raise
     except (json.JSONDecodeError, IOError) as e:
         logger.error(f"Failed to load tenant budget for {tenant_id}: {e}")
         return {
@@ -268,12 +344,27 @@ def _load_tenant_budget(tenant_id: str) -> Dict:
             "_initialized": True,
         }
 
+    # Ensure structure
+    data.setdefault("requests", {})
+    data.setdefault("audit_log", [])
+    data.setdefault("_initialized", True)
+    return data
+
 
 def _save_tenant_budget(tenant_id: str, data: Dict) -> None:
-    """Save a tenant's budget data."""
+    """Save a tenant's budget data with encryption.
+
+    Writes encrypted JSON to disk using hub_encryption.encrypt().
+    """
     path = _get_tenant_budget_path(tenant_id)
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    encrypted_data = hub_encryption.encrypt(json.dumps(data, indent=2))
+    with open(path, "wb") as f:
+        f.write(encrypted_data)
+    # Set restrictive permissions
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _get_next_request_id(tenant_id: str) -> int:
@@ -521,9 +612,18 @@ def register(app, hub, ctx):
         if perms.get("admin"):
             return True
 
-        # Tenant admin always passes for any tenant they have access to
-        if perms.get("role") == "tenant_admin":
+        # budget_admin can access any tenant
+        if perms.get("budget_admin"):
             return True
+
+        # Tenant admin MUST ONLY pass for tenants in their tenant list
+        # (unless they ALSO hold budget_admin or global admin)
+        if perms.get("role") == "tenant_admin":
+            user_tenants = user.get("tenants", [])
+            if tenant_id in user_tenants:
+                return True
+            # tenant_admin without budget_admin cannot cross into another tenant
+            raise HTTPException(status_code=403, detail=f"tenant_admin role restricted to own tenants: {tenant_id}")
 
         # Regular user: must be a member of the tenant
         user_tenants = user.get("tenants", [])
@@ -583,6 +683,7 @@ def register(app, hub, ctx):
                 "fiscal_year_start_month": int,
                 "module_enabled": bool,
                 "auto_close_period_days": int,
+                "inventory_cadence_days": int,
             }
         """
         _check_budget_module_enabled()
@@ -600,6 +701,8 @@ def register(app, hub, ctx):
                 "module_enabled": system_budget.get("module_enabled", True),
                 "auto_close_period_days": system_budget.get("auto_close_period_days",
                                                              _DEFAULT_AUTO_CLOSE_DAYS),
+                "inventory_cadence_days": system_budget.get("inventory_cadence_days",
+                                                             _DEFAULT_INVENTORY_CADENCE_DAYS),
             }
         except HTTPException:
             if "budget_admin" in str(sys.exc_info()[1]):
@@ -621,6 +724,7 @@ def register(app, hub, ctx):
                 "apoc_url_template": str (optional),
                 "fiscal_year_start_month": int (optional),
                 "auto_close_period_days": int (optional),
+                "inventory_cadence_days": int (optional),
             }
 
         Returns:
@@ -652,7 +756,7 @@ def register(app, hub, ctx):
             system_budget["apoc_url_template"] = str(data["apoc_url_template"])
 
         if "fiscal_year_start_month" in data:
-            month = data["apoc_url_template"]
+            month = data["fiscal_year_start_month"]
             if not isinstance(month, int) or month < 1 or month > 12:
                 raise HTTPException(
                     status_code=400,
@@ -668,6 +772,15 @@ def register(app, hub, ctx):
                     detail="auto_close_period_days must be a positive integer"
                 )
             system_budget["auto_close_period_days"] = days
+
+        if "inventory_cadence_days" in data:
+            days = data["inventory_cadence_days"]
+            if not isinstance(days, int) or days < 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="inventory_cadence_days must be a positive integer (>= 1)"
+                )
+            system_budget["inventory_cadence_days"] = days
 
         _save_system_budget(system_budget)
         _audit_log("default", user.get("user_id", "system"), "settings_updated",
@@ -864,13 +977,40 @@ def register(app, hub, ctx):
         description = data.get("description")
         quantity = data.get("quantity", 1)
         site = data.get("site", "")
-        cost = data.get("cost", 0.0)
+        cost = data.get("cost")  # Allow None for auto-compute from catalog
+        catalog_item_id = data.get("catalog_item_id")  # Optional catalog reference
 
         if not description:
             raise HTTPException(status_code=400, detail="description is required")
         if not isinstance(quantity, int) or quantity < 1:
             raise HTTPException(status_code=400, detail="quantity must be a positive integer")
-        if not isinstance(cost, (int, float)) or cost < 0:
+
+        # If catalog_item_id is provided, validate it exists and get catalog item data
+        catalog_item_name = None
+        catalog_item_stock_item = None
+        catalog_item_serial = None
+        catalog_unit_cost = None
+
+        if catalog_item_id:
+            system_budget = _load_system_budget()
+            catalog = system_budget.get("catalog", {})
+            if catalog_item_id not in catalog:
+                raise HTTPException(status_code=404, detail=f"Catalog item {catalog_item_id} not found")
+
+            catalog_item = catalog[catalog_item_id]
+            catalog_item_name = catalog_item.get("name")
+            catalog_item_stock_item = catalog_item.get("stock_item", True)
+            catalog_item_serial = catalog_item.get("serial")
+            catalog_unit_cost = catalog_item.get("unit_cost")
+
+            # Auto-compute cost if not explicitly provided and catalog has unit_cost
+            if cost is None and catalog_unit_cost is not None:
+                cost = round(float(quantity) * float(catalog_unit_cost), 2)
+            elif cost is None:
+                cost = 0.0  # No unit_cost on catalog item, default to 0
+
+        # Validate cost (if provided)
+        if cost is not None and (not isinstance(cost, (int, float)) or cost < 0):
             raise HTTPException(status_code=400, detail="cost must be a non-negative number")
 
         # Get next request ID
@@ -891,7 +1031,7 @@ def register(app, hub, ctx):
             "description": description,
             "quantity": quantity,
             "site": site,
-            "cost": float(cost),
+            "cost": float(cost) if cost is not None else 0.0,
             "requester_user_id": user_id,
             "requester_name": user.get("name", user_id),
             "fiscal_year_tag": fiscal_year_tag,
@@ -910,6 +1050,12 @@ def register(app, hub, ctx):
             "received_at": None,
             "receiver_user_id": None,
             "received_location": None,
+            # Catalog fields (Phase 2)
+            "catalog_item_id": catalog_item_id,
+            "catalog_item_name": catalog_item_name,
+            "stock_item": catalog_item_stock_item,
+            "serial": catalog_item_serial,
+            "unit_cost": catalog_unit_cost,
             # Closure fields
             "closed_at": None,
             "closed_by_user_id": None,
@@ -967,12 +1113,7 @@ def register(app, hub, ctx):
         before = copy.deepcopy(req)
 
         # Check permissions
-        perms = resolve_effective_permissions(hub, user)
-        is_budget_admin = (
-            perms.get("admin") or
-            perms.get("role") == "budget_admin" or
-            user.get("permissions", {}).get("budget_admin")
-        )
+        is_budget_admin = _is_budget_admin(request)
 
         # budget_admin can override anything
         if is_budget_admin:
@@ -1025,6 +1166,31 @@ def register(app, hub, ctx):
                 req["site"] = data["site"]
             if "cost" in data:
                 req["cost"] = float(data["cost"])
+            # Support catalog_item_id updates
+            if "catalog_item_id" in data:
+                new_catalog_id = data["catalog_item_id"]
+                # Validate new catalog item exists
+                system_budget = _load_system_budget()
+                catalog = system_budget.get("catalog", {})
+                if new_catalog_id and new_catalog_id not in catalog:
+                    raise HTTPException(status_code=404, detail=f"Catalog item {new_catalog_id} not found")
+
+                # Update catalog fields
+                req["catalog_item_id"] = new_catalog_id
+                if new_catalog_id in catalog:
+                    catalog_item = catalog[new_catalog_id]
+                    req["catalog_item_name"] = catalog_item.get("name")
+                    req["stock_item"] = catalog_item.get("stock_item", True)
+                    req["serial"] = catalog_item.get("serial")
+                    req["unit_cost"] = catalog_item.get("unit_cost")
+
+                    # Auto-compute cost if not manually pinned
+                    if "cost" not in data:
+                        unit_cost = catalog_item.get("unit_cost")
+                        if unit_cost is not None:
+                            req["cost"] = round(float(req["quantity"]) * float(unit_cost), 2)
+                        else:
+                            req["cost"] = 0.0
 
         req["updated_at"] = time.time()
         requests[request_id] = req
@@ -1067,8 +1233,7 @@ def register(app, hub, ctx):
         req = requests[request_id]
 
         # Check permissions
-        perms = resolve_effective_permissions(hub, user)
-        is_budget_admin = perms.get("admin") or perms.get("role") == "budget_admin"
+        is_budget_admin = _is_budget_admin(request)
 
         if is_budget_admin:
             # budget_admin can purge archived requests
@@ -1344,6 +1509,7 @@ def register(app, hub, ctx):
         Any tenant member may complete a receipt.
         Requires receiver user ID and location.
         One receipt completes an order (no partial deliveries).
+        If catalog_item_id is set AND stock_item=True, ADD quantity to stock.
 
         Expects:
             {
@@ -1408,6 +1574,60 @@ def register(app, hub, ctx):
                 detail=f"Receiver must be a member of tenant {tenant_id}"
             )
 
+        # Use the catalog helper for stock update logic
+        stock_update = None
+        catalog_item_id = req.get("catalog_item_id")
+        stock_item = req.get("stock_item", False)
+
+        if catalog_item_id and stock_item:
+            # Call the catalog helper to handle stock update
+            system_budget = _load_system_budget()
+            catalog = system_budget.get("catalog", {})
+            catalog_item = catalog.get(catalog_item_id)
+
+            if catalog_item:
+                stock_key = f"{catalog_item_id}::{location}"
+                stock = system_budget.get("stock", {})
+
+                old_quantity = stock.get(stock_key, {}).get("quantity", 0)
+                new_quantity = old_quantity + int(req["quantity"])
+
+                if stock_key not in stock:
+                    stock[stock_key] = {
+                        "item_id": catalog_item_id,
+                        "location": location,
+                        "quantity": new_quantity,
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                        "last_receipt_request_id": request_id,
+                        "tenant_owners": [tenant_id],
+                        "managing_tenants": [tenant_id],
+                        "last_inventoried_by": None,
+                        "last_inventoried_at": None,
+                        "last_confirmed_by": None,
+                        "last_confirmed_at": None,
+                        "last_corrected_by": None,
+                        "last_corrected_at": None,
+                    }
+                else:
+                    stock[stock_key]["quantity"] = new_quantity
+                    stock[stock_key]["last_receipt_request_id"] = request_id
+                    stock[stock_key]["updated_at"] = time.time()
+
+                    if tenant_id not in stock[stock_key].get("managing_tenants", []):
+                        stock[stock_key]["managing_tenants"].append(tenant_id)
+
+                system_budget["stock"] = stock
+                _save_system_budget(system_budget)
+
+                stock_update = {"stock_key": stock_key, "old_quantity": old_quantity,
+                               "new_quantity": new_quantity}
+
+                _audit_log("__system__", user_id, "stock_received", stock_key,
+                           before={"quantity": old_quantity},
+                           after={"quantity": new_quantity},
+                           details=f"Received {req['quantity']} for {catalog_item_id} at {location}")
+
         # Receive the request
         before = copy.deepcopy(req)
         req["state"] = "received"
@@ -1437,6 +1657,7 @@ def register(app, hub, ctx):
 
         budget_admin can close received requests manually.
         Requests auto-close 90 days after receipt (configurable).
+        Captures catalog snapshot at close time for archived requests.
 
         Returns:
             {"status": "ok", "request": {...}}
@@ -1462,8 +1683,7 @@ def register(app, hub, ctx):
         req = requests[request_id]
 
         # Only budget_admin can manually close
-        perms = resolve_effective_permissions(hub, user)
-        is_budget_admin = perms.get("admin") or perms.get("role") == "budget_admin"
+        is_budget_admin = _is_budget_admin(request)
 
         if not is_budget_admin:
             raise HTTPException(
@@ -1478,6 +1698,24 @@ def register(app, hub, ctx):
                 detail=f"Can only close requests in 'received' state (current: {req['state']})"
             )
 
+        # Capture catalog snapshot BEFORE closing
+        catalog_snapshot = None
+        catalog_item_id = req.get("catalog_item_id")
+        if catalog_item_id:
+            system_budget = _load_system_budget()
+            catalog = system_budget.get("catalog", {})
+            catalog_item = catalog.get(catalog_item_id)
+            if catalog_item:
+                catalog_snapshot = {
+                    "id": catalog_item.get("id"),
+                    "name": catalog_item.get("name"),
+                    "description": catalog_item.get("description"),
+                    "category": catalog_item.get("category"),
+                    "unit_cost": catalog_item.get("unit_cost"),
+                    "stock_item": catalog_item.get("stock_item"),
+                    "serial": catalog_item.get("serial"),
+                }
+
         # Close the request
         before = copy.deepcopy(req)
         req["state"] = "closed"
@@ -1488,6 +1726,10 @@ def register(app, hub, ctx):
 
         # Snapshot the data as-is for archival
         req["_archived_snapshot"] = copy.deepcopy(req)
+
+        # Add catalog snapshot if available
+        if catalog_snapshot:
+            req["_catalog_snapshot"] = catalog_snapshot
 
         requests[request_id] = req
         budget["requests"] = requests
@@ -1508,6 +1750,7 @@ def register(app, hub, ctx):
 
         budget_admin only. Runs the auto-close logic for received requests
         that exceed the configured auto_close_period_days.
+        Captures catalog snapshots for archived requests.
 
         Returns:
             {"status": "ok", "closed_count": int}
@@ -1541,6 +1784,23 @@ def register(app, hub, ctx):
 
             received_at = req.get("received_at", 0)
             if received_at < cutoff_time:
+                # Capture catalog snapshot before closing
+                catalog_snapshot = None
+                catalog_item_id = req.get("catalog_item_id")
+                if catalog_item_id:
+                    catalog = system_budget.get("catalog", {})
+                    catalog_item = catalog.get(catalog_item_id)
+                    if catalog_item:
+                        catalog_snapshot = {
+                            "id": catalog_item.get("id"),
+                            "name": catalog_item.get("name"),
+                            "description": catalog_item.get("description"),
+                            "category": catalog_item.get("category"),
+                            "unit_cost": catalog_item.get("unit_cost"),
+                            "stock_item": catalog_item.get("stock_item"),
+                            "serial": catalog_item.get("serial"),
+                        }
+
                 # Close this request
                 before = copy.deepcopy(req)
                 req["state"] = "closed"
@@ -1549,6 +1809,10 @@ def register(app, hub, ctx):
                 req["archived_at"] = req["closed_at"]
                 req["updated_at"] = time.time()
                 req["_archived_snapshot"] = copy.deepcopy(req)
+
+                # Add catalog snapshot if available
+                if catalog_snapshot:
+                    req["_catalog_snapshot"] = catalog_snapshot
 
                 requests[req_id] = req
                 closed_count += 1
@@ -1670,3 +1934,13 @@ def register(app, hub, ctx):
 
     # Register the module-level purge hook with the hub
     hub.on_tenant_delete = _on_tenant_delete
+
+    # ── Catalog Routes Registration ─────────────────────────────────────────────
+    # Register catalog routes from budget_catalog.py to complete the budget module
+    # Only budget_catalog.register() is called here to avoid duplicate route definitions
+    from routes.budget_catalog import register as catalog_register
+    catalog_register(app, hub, ctx)
+
+    # Wire up the catalog integration for the existing routes below
+    # These routes are defined here (in budget.py) to avoid duplicate registration
+    # The actual handler logic uses helpers from budget_catalog.py
