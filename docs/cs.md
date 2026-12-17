@@ -112,6 +112,9 @@ shared DNS ceiling and gateway breaker. Config keys and behaviour:
 [Rogue DNS burst](alert-generation.md#rogue-dns-burst-static-ip--fixed-dns--query-load--rogue_dns_burst).
 Requires the companion client implementation in **cs#284**; deploy the LM
 catalog before the cs changes.
+On Linux, crashed or unreadable network-operation markers are surfaced as
+`network_hold`; link-changing work stays blocked until reboot. This guard
+cannot cancel a NetworkManager request that the service has already accepted.
 
 ## WWW Discover - Network Diagnostics
 

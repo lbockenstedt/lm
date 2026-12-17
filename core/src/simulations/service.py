@@ -292,6 +292,8 @@ class SimulationsService:
                     "gateway_reachable": c.get("gateway_reachable"),
                     "simulation_id": c.get("simulation_id") or "",
                     "active_simulations": c.get("active_simulations") or [],
+                    "network_hold": c.get("network_hold") or "",
+                    "deferred_simulations": c.get("deferred_simulations") or [],
                     "last_seen": c.get("last_seen") or "—",
                     "error_count": c.get("error_count") or 0,
                     "recent_errors": c.get("recent_errors") or [],

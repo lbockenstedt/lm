@@ -1,12 +1,32 @@
 """Keep Rogue DNS Burst controls and config fields wired into the hub UI."""
 
 from pathlib import Path
+import json
 import re
+import shutil
+import subprocess
 
 import pytest
 
 
 SIM_VIEWS = Path(__file__).resolve().parents[2] / "WebUI" / "sim-views.js"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is required")
+def test_client_bar_displays_and_escapes_network_hold():
+    """Held clients show deferred sims; older clients have no hold notice."""
+    source = SIM_VIEWS.read_text(encoding="utf-8")
+    def extract(name):
+        start = source.index(f"function {name}(")
+        return source[start:source.index("\n}\n", start) + 2]
+    script = "\n".join([extract("csEscape"), extract("csClientSimBar"),
+        "const CS_CONTROL_FLAGS = []; const csCtlId = () => 'id';",
+        "console.log(JSON.stringify([csClientSimBar({}, 'host'),"
+        "csClientSimBar({network_hold:'<restore>', deferred_simulations:['dns_fail','<bad>']}, 'host')]));"])
+    result = subprocess.run(["node", "-e", script], text=True, capture_output=True, check=True)
+    normal, held = json.loads(result.stdout)
+    assert "Network hold:" not in normal
+    assert "Network hold: &lt;restore&gt;; deferred: dns_fail, &lt;bad&gt;" in held
 
 
 @pytest.mark.parametrize(

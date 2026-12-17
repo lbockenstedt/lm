@@ -163,6 +163,10 @@ The burst's DNS ceiling and gateway safety breaker remain in effect and can
 still pause queries. Normal network maintenance resumes when the worker exits;
 a stale state file alone does not pause the scheduler.
 
+On Linux, a crashed or unreadable network-operation marker is reported as
+`network_hold`; link-changing work remains blocked until reboot. This guard
+cannot cancel a NetworkManager request already accepted by the service.
+
 ---
 
 ## The two levers in detail

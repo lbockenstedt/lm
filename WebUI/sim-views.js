@@ -2158,6 +2158,8 @@ function csSimBtnClass(on, isOverride) {
 
 function csClientSimBar(c, host) {
     const cfg = c.effective_config || c.config || {};
+    const hold = String(c.network_hold || '');
+    const deferred = Array.isArray(c.deferred_simulations) ? c.deferred_simulations.join(', ') : '';
     // "Running now" = the sim the client is ACTUALLY executing this cycle
     // (active_simulations, from its heartbeat). In hub/engine-driven mode the
     // ambient + quota-assigned sims are runtime-only (the weighted roll / engine
@@ -2192,6 +2194,7 @@ function csClientSimBar(c, host) {
     // message sit on their own line below.
     const _simCols = Math.max(1, Math.ceil(CS_CONTROL_FLAGS.length / 2));
     return `<div class="space-y-1.5">
+      ${hold ? `<div class="text-xs text-amber-700">Network hold: ${csEscape(hold)}${deferred ? `; deferred: ${csEscape(deferred)}` : ''}</div>` : ''}
       <div class="grid gap-1 overflow-x-auto pb-0.5" style="grid-template-columns: repeat(${_simCols}, minmax(46px, 1fr));">${btns}</div>
       <div class="flex items-center gap-1.5">
         <span id="${csEscape(csCtlId(host, 'msg'))}" class="text-xs text-slate-500"></span>

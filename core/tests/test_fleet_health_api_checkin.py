@@ -72,6 +72,19 @@ def _fh(cache, agent_config=None):
     return _run(_svc(cache, agent_config).get_clients_data("lrb"))["fleet_health"]
 
 
+def test_client_rows_relay_and_clear_network_hold():
+    """Client rows expose the current hold and deferred sims, including clear and older-client defaults."""
+    client = _client("c90001")
+    client.update(network_hold="static", deferred_simulations=["dns_fail"])
+    svc = _svc(_cache("cs-svr-01-spoke", [client, _client("c90002")], []))
+    rows = _run(svc.get_clients_data("lrb"))["clients"]
+    assert (rows[0]["network_hold"], rows[0]["deferred_simulations"]) == ("static", ["dns_fail"])
+    assert (rows[1]["network_hold"], rows[1]["deferred_simulations"]) == ("", [])
+    client.update(network_hold="", deferred_simulations=[])
+    row = _run(svc.get_clients_data("lrb"))["clients"][0]
+    assert (row["network_hold"], row["deferred_simulations"]) == ("", [])
+
+
 # ── API check-in, gateway_reachable ignored ─────────────────────────────────
 
 def test_online_clients_count_even_with_gateway_unreachable():
