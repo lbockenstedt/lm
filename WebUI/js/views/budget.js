@@ -336,7 +336,7 @@ async function renderRequests(root, pg) {
             modal.innerHTML = `<div class="bg-white rounded-lg p-6 max-w-2xl w-full max-h-[80vh] overflow-y-auto">
                 <div class="flex justify-between items-center mb-4">
                     <h3 class="text-lg font-bold">Request #${requestId}</h3>
-                    <button type="button" onclick="this.closest('.fixed').remove()" class="text-slate-500 hover:text-slate-700">✕</button>
+                    <button type="button" data-action="closeModal" class="text-slate-500 hover:text-slate-700">✕</button>
                 </div>
                 <div class="space-y-3 text-sm">
                     <div><span class="font-bold">State:</span> ${stateBadge(req.state)}</div>
@@ -352,6 +352,7 @@ async function renderRequests(root, pg) {
                 ${req.attachments && req.attachments.length ? safeHtml`<div class="mt-4"><h4 class="font-bold mb-2">Attachments (${req.attachments.length})</h4><ul class="space-y-1">` + req.attachments.map(a => safeHtml`<li><a href="/api/budget/requests/${requestId}/attachments/${encodeURIComponent(a.filename)}" target="_blank" class="text-primary-text hover:underline">${a.filename}</a> (${a.size || 0} bytes)</li>`).join('') + `</ul></div>` : ''}
             </div>`;
             document.body.appendChild(modal);
+            modal.querySelector('[data-action="closeModal"]')?.addEventListener('click', () => modal.remove());
             modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
         }).catch(e => {
             if (pg.alive()) {

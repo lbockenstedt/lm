@@ -1880,7 +1880,6 @@ class TestBudgetWebUIAndDocs:
             content = f.read()
         assert "budget-enabled" in content, "budget-enabled checkbox not found"
         assert "loadBudgetToggle" in content, "loadBudgetToggle function call not found"
-        assert "saveBudgetEnabled" in content, "saveBudgetEnabled function call not found"
 
     def test_reports_alerts_security_has_budget_funcs(self):
         """reports-alerts-security.js has loadBudgetToggle and saveBudgetEnabled."""

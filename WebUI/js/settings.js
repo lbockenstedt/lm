@@ -3759,7 +3759,7 @@ function _renderSetupGeneralTile(content) {
             <h3 class="text-sm font-bold text-slate-500">Budget Module ${helpIcon('lm-hub', null, 'Hub help')}</h3>
             <p class="text-xs text-slate-500">Enable or disable the Budget feature. When disabled, the Budget navigation item is hidden and all <code>/api/budget/*</code> endpoints return 403. The module tracks purchase requests, catalog, stock, and spend for reporting only—there are no over-budget warnings or blocking thresholds.</p>
             <label class="flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
-                <input type="checkbox" id="budget-enabled" onchange="saveBudgetEnabled(this)" class="rounded border-slate-300 text-primary-text focus:ring-green-500">
+                <input type="checkbox" id="budget-enabled" class="rounded border-slate-300 text-primary-text focus:ring-green-500">
                 Enable Budget Module
             </label>
         </div>` : '';

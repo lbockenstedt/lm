@@ -369,6 +369,10 @@ async function saveCertMonEnabled(cb) {
 async function loadBudgetToggle() {
     const cb = document.getElementById('budget-enabled');
     if (!cb) return;
+    if (!cb.dataset.bound) {
+        cb.dataset.bound = '1';
+        cb.addEventListener('change', () => saveBudgetEnabled(cb));
+    }
     try {
         const r = await setupFetch('/api/budget/settings');
         if (r.ok) {
