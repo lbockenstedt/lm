@@ -366,6 +366,36 @@ async function saveCertMonEnabled(cb) {
     }
 }
 
+async function loadBudgetToggle() {
+    const cb = document.getElementById('budget-enabled');
+    if (!cb) return;
+    if (!cb.dataset.bound) {
+        cb.dataset.bound = '1';
+        cb.addEventListener('change', () => saveBudgetEnabled(cb));
+    }
+    try {
+        const r = await setupFetch('/api/budget/settings');
+        if (r.ok) {
+            const data = await r.json();
+            cb.checked = !!data.module_enabled;
+        }
+    } catch (e) { /* leave unchecked */ }
+}
+
+async function saveBudgetEnabled(cb) {
+    const want = !!cb.checked;
+    try {
+        const r = await setupFetch('/api/budget/toggle', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: want }) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+        showToast(want ? 'Budget module enabled' : 'Budget module disabled', 'success');
+    } catch (e) {
+        cb.checked = !want;
+        showToast('Save failed: ' + e.message, 'error');
+    }
+}
+
 function _certMonDate(iso) {
     if (!iso) return '';
     try { return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); } catch (e) { return iso; }
