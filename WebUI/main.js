@@ -795,6 +795,16 @@ function hasConsoleView() {
     return isAdmin() || isTenantAdmin() || p.console === true;
 }
 
+// Budget access — mirrors the server's model on every /api/budget/* route:
+// global admins, tenant admins (tenant-scoped), or users holding the
+// budget_admin permission (direct or via a permission group). The left-nav
+// item and the setView deep-link guard both read this.
+function canSeeBudget() {
+    const p = currentUser?.permissions || {};
+    return isAdmin() || isTenantAdmin()
+        || p.budget_admin === true || p.role === 'budget_admin';
+}
+
 // ─── Session-expiry guard ───────────────────────────────────────────────────
 // This is a single-page client-rendered app: after the server session dies
 // (8h TTL, or an admin revoke), every gated fetch returns 401 JSON, but the
@@ -3823,6 +3833,7 @@ async function updateStatus() {
         window.__lmNavArgs = [allSpokes, connections];
         _rebuildMainNav(allSpokes, connections);
         _refreshCertMonFlag();
+        _refreshBudgetFlag();
         await _renderDashboardLists(allSpokes, approvedSpokes, connections);
     } catch (err) {
         console.error('Status update error:', err);
@@ -4486,6 +4497,15 @@ function _rebuildMainNav(allSpokes, connections) {
             <div><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12.75L11.25 15 15 9.75M21 12c0 1.268-.63 2.39-1.593 3.068a3.745 3.745 0 01-1.043 3.296 3.745 3.745 0 01-3.296 1.043A3.745 3.745 0 0112 21c-1.268 0-2.39-.63-3.068-1.593a3.746 3.746 0 01-3.296-1.043 3.745 3.745 0 01-1.043-3.296A3.745 3.745 0 013 12c0-1.268.63-2.39 1.593-3.068a3.745 3.745 0 011.043-3.296 3.746 3.746 0 013.296-1.043A3.746 3.746 0 0112 3c1.268 0 2.39.63 3.068 1.593a3.746 3.746 0 013.296 1.043 3.746 3.746 0 011.043 3.296A3.745 3.745 0 0121 12z"></path></svg></div>
             <span>Cert Monitor</span>
         </div>`;
+    // Budget — hub-side purchase tracking (routes/budget.py, /api/budget/*).
+    // Global Admin only, and only once enabled in System → General
+    // (window.__lmBudgetEnabled, from /api/budget/settings) — same gating as
+    // the Cert Monitor above. Banknotes icon.
+    const _budgetNavHtml = () => `
+        <div onclick="setView('budget')" id="nav-budget" class="nav-item p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium">
+            <div><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v2.25C3 9.662 4.09 10.5 5.25 10.5h13.5c1.16 0 2.25-.838 2.25-2.25V6.75m-2.25-2.25v.75a.75.75 0 00.75.75h.75m-.75-.75V4.5m0 0V3.75c0-.754-.726-1.295-1.453-1.096A60.07 60.07 0 013.75 4.5h16.5"></path></svg></div>
+            <span>Budget</span>
+        </div>`;
     // Credential Vault — hub-side per-tenant secret locker (routes/cred_vault.py,
     // /tenant/cred-vault/*). Reachable by a tenant-admin (own-tenant buckets) OR
     // a Global Admin (any tenant + the __admin__ infrastructure slot); the
@@ -4517,6 +4537,7 @@ function _rebuildMainNav(allSpokes, connections) {
         ${isAdmin() ? _llmNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _osUpdatesNavHtml() : ''}
         ${(isAdmin() && window.__lmCertMonEnabled) ? _certMonNavHtml() : ''}
+        ${(canSeeBudget() && window.__lmBudgetEnabled) ? _budgetNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _credVaultNavHtml() : ''}
         ${isAdmin() ? _templateRepoNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _bugReportNavHtml() : ''}
@@ -4848,6 +4869,11 @@ async function setView(viewId) {
     }
     // Cert Expiry Monitor — Global Admin only, and only while enabled.
     if (viewId === 'certmon' && !(isAdmin() && window.__lmCertMonEnabled)) {
+        return;
+    }
+    // Budget — only for users with budget access, and only while enabled
+    // (the server also 403s every /api/budget/* route while the module is off).
+    if (viewId === 'budget' && !(canSeeBudget() && window.__lmBudgetEnabled)) {
         return;
     }
     // Directory (LDAP) has no MODULE_CLASSES entry (standalone view), so gate its

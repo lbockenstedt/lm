@@ -337,6 +337,32 @@ async function _refreshCertMonFlag(force = false) {
     } catch (e) { /* transient — next poll retries */ }
 }
 
+// ── Budget (opt-in) ─────────────────────────────────────────────────────────
+// Backed by routes/budget.py (/api/budget/*). The left-nav item only renders
+// for users with budget access (canSeeBudget) while window.__lmBudgetEnabled
+// is true (refreshed on each status poll, throttled); the toggle lives in
+// System → General. Mirrors the Cert Monitor flag above — without it the
+// Budget nav never appears after enabling. /api/budget/settings serves
+// module_enabled to any signed-in user, so the flag is read for everyone.
+let _budgetFlagAt = 0;
+async function _refreshBudgetFlag(force = false) {
+    if (!currentUser) { window.__lmBudgetEnabled = false; return; }
+    const now = Date.now();
+    if (!force && now - _budgetFlagAt < 60000) return;
+    _budgetFlagAt = now;
+    try {
+        const r = await setupFetch('/api/budget/settings');
+        if (!r.ok) return;
+        const d = await r.json();
+        const on = !!d.module_enabled;
+        if (on !== !!window.__lmBudgetEnabled) {
+            window.__lmBudgetEnabled = on;
+            if (window.__lmNavArgs) _rebuildMainNav(...window.__lmNavArgs);
+            if (!on && currentView === 'budget') setView('dashboard');
+        }
+    } catch (e) { /* transient — next poll retries */ }
+}
+
 async function loadCertMonToggle() {
     const cb = document.getElementById('certmon-enabled');
     if (!cb) return;
@@ -390,6 +416,9 @@ async function saveBudgetEnabled(cb) {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
         showToast(want ? 'Budget module enabled' : 'Budget module disabled', 'success');
+        // Re-read the flag and rebuild the left nav NOW so the Budget item
+        // appears/disappears immediately instead of on the next status poll.
+        await _refreshBudgetFlag(true);
     } catch (e) {
         cb.checked = !want;
         showToast('Save failed: ' + e.message, 'error');
