@@ -20,6 +20,54 @@ See [LLM API keys](llm.md#openai-chat-adapter-for-copilot-cli) for recovery.
 
 ## Concepts
 
+The tenant **Compliance** menu also reports credential history and API-key age
+for LabManager, Aruba Central and Mist. External key dates are declared by the
+tenant administrator, not inferred from vault updates; provider-side rotation
+is not implemented. See [Compliance](compliance.md).
+
+### Random password generator
+
+Add/Edit login secrets and rotation staging offer **Generate password**: default
+24 characters, upper/lowercase, numbers and specials. Choose 8–128 characters
+and toggle numbers/specials. Every selected class is included using secure
+system randomness. It fills the masked password field only; Save/Stage is still
+required. It neither creates provider API keys nor resets devices.
+
+## Tenant credential rotation
+
+An assigned **tenant administrator** can expand **Credential rotation** in their
+tenant's vault bucket, set a period of 1–3,650 days, and enable the compliance
+policy (disabled by default, with a suggested 90-day period). This is not a
+system-wide policy; Global Admin vault access does not grant this operation.
+
+Select an existing automation-readable credential and stage a new password or
+API credential with the bucket pass-phrase. Staging creates a separate encrypted
+vault version, preserves the old credential, and does **not** change a device.
+Enrolled credentials and their versions cannot be overwritten, moved or deleted
+through ordinary vault actions. Changing the account identity is not rotation.
+
+The report lists tenant-owned module records referencing these credentials.
+**Check SSH** uses the owning tenant's NW spoke and tries at most the newest and
+the target's last verified or inventory-referenced recovery password, with a five-minute cooldown and mandatory
+`LM_NW_KNOWN_HOSTS` host-key pinning. SSH keys/agents cannot satisfy the check.
+An authenticated older version is non-compliant, even when age enforcement is disabled. Timeouts, unsupported commands,
+unknown history and evidence older than a day are unknown, not proof of a bad
+password. A verified transition from an older to a newer version records the
+last verified rotation; repeated checks do not reset that date. The new verified
+reference is saved and re-pushed to NW so subsequent polling uses it.
+
+The period determines the next due date and overdue status. Vault `updated_at`
+is never used as device-change evidence. The report and counts contain no secret
+values. API credentials can be staged and reported, but provider-specific checks
+and scheduled automatic changes are not implemented. **Reset password** supports
+explicit resets on SSH-managed AOS-CX accounts and named AOS-S managers, with verified login, saved-state
+checks and recovery using retained versions; see [Compliance](compliance.md).
+
+API: `GET /tenant/cred-vault/rotation?bucket=`, and POST
+`/tenant/cred-vault/rotation/policy`, `/rotation/stage`, `/rotation/check`, `/rotation/apply`.
+Every operation requires an assigned tenant-admin role and an exact live tenant
+bucket. Report reads perform no device calls.
+
 ### Buckets — one per tenant + the Global-Admin slot
 Each **bucket** holds one tenant's secrets. A tenant-admin can reach only their
 own tenant buckets; a **Global Admin** can reach every tenant bucket **plus** the

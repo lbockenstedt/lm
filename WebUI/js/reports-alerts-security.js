@@ -1288,6 +1288,9 @@ function initView(viewId, subView) {
         case 'llm':
             VIEW_LOADERS.llm();
             break;
+        case 'compliance':
+            VIEW_LOADERS.compliance();
+            break;
         case 'syslog':
             lmViews.syslog(document.getElementById('syslog-content'), subView || 'Search');
             break;
@@ -1464,6 +1467,7 @@ function _cvRenderShell() {
           <button onclick="_cvAddSecretModal()" class="px-3 py-1.5 text-xs rounded-full bg-primary text-white font-bold hover:bg-primary-hover">+ Add secret</button>
         </div>
         <div id="cv-secrets"><p class="text-sm text-slate-500 italic">Loading secrets…</p></div>
+        <div id="cv-rotation"></div>
       </div>`;
     _cvRenderBucketBody();
 }
@@ -1473,11 +1477,24 @@ function _cvSwitchBucket(v) { _cvCurrentBucket = v; _cvRenderBucketBody(); }
 async function _cvRenderBucketBody() {
     const el = document.getElementById('cv-secrets');
     if (!el) return;
+    const bucket = _cvCurrentBucket;
+    const previousRotation = document.getElementById('cv-rotation');
+    previousRotation?._rotationAbort?.abort();
+    if (previousRotation) previousRotation.innerHTML = '';
     el.innerHTML = `<p class="text-sm text-slate-500 italic">Loading secrets…</p>`;
     try {
         const d = await apiJson('/tenant/cred-vault/secrets?bucket=' + encodeURIComponent(_cvCurrentBucket));
+        if (bucket !== _cvCurrentBucket || !el.isConnected) return;
         const secrets = d.secrets || [];
         _cvSecrets = secrets;  // cached for in-place Edit (look up type/mode by name)
+        const rotationRoot = document.getElementById('cv-rotation');
+        if (rotationRoot) {
+            rotationRoot._rotationAbort?.abort();
+            rotationRoot.innerHTML = '';
+            if (_cvBuckets.find(b => b.bucket === _cvCurrentBucket)?.can_rotate) {
+                lmViews.credentialRotation?.(rotationRoot, _cvCurrentBucket, secrets);
+            }
+        }
         // Sync the authoritative has_psk from the read back into the bucket record
         // so the "+ Add secret" guard (and the dropdown label) reflect reality —
         // e.g. a Global-Admin-loaded bucket whose PSK state wasn't known upfront.
@@ -1797,6 +1814,7 @@ function _cvAddSecretModal(preset) {
         <button type="button" id="cv-add-reveal-btn" onclick="_cvRevealIntoEdit('${encName}')" title="Load the stored values into this form so you can edit them instead of retyping from scratch" class="shrink-0 px-2 py-1 text-xs rounded-full border border-slate-300 hover:bg-slate-50">Reveal current values</button>
       </div>` : ''}
       <div id="cv-add-fields"></div>
+      <div id="cv-password-generator"></div>
       <input id="cv-add-desc" type="text" autocomplete="off" value="${editing ? escapeHtml(preset.description || '') : ''}" placeholder="description (optional)" class="${_CV_INP}">
       <input id="cv-add-psk" type="password" autocomplete="off" placeholder="bucket pass-phrase (the one you set for this bucket)" title="The bucket pass-phrase you set — required to encrypt/store the secret" class="${_CV_INP}">
       <div class="flex justify-end gap-2 pt-2">
@@ -1816,6 +1834,10 @@ function _cvAddSecretModal(preset) {
     // free choice otherwise) — for both add and edit, so a type switch in
     // edit mode updates the fields + mode correctly.
     _cvRenderAddFields();
+    const bucket = _cvCurrentBucket;
+    lmViews.passwordGenerator(m.querySelector('#cv-password-generator'), bucket,
+        () => m.querySelector('#cv-f-password'),
+        () => m.isConnected && currentView === 'credvault' && _cvCurrentBucket === bucket);
 }
 
 // Edit an existing secret in place: reuse the add-secret form with the name,

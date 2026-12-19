@@ -1,0 +1,121 @@
+"""Exercise the Compliance view's real actions and stale-tenant guards."""
+import json
+
+from test_webui_safe_html import _run
+from webui_src import WEBUI
+
+
+def test_compliance_navigation_and_inventory_are_wired():
+    """The new view is reached through navigation and tenant-switch loaders."""
+    main = (WEBUI / "main.js").read_text()
+    shell = (WEBUI / "index.html").read_text()
+    loader = (WEBUI / "js/reports-alerts-security.js").read_text()
+    assert "button.id = 'nav-compliance'" in main
+    assert "compliance: ['Overview']" in main
+    assert "lmViews.compliance(document.getElementById('compliance-content'))" in main
+    assert "case 'compliance':" in loader and "VIEW_LOADERS.compliance();" in loader
+    assert 'js/views/compliance.js?v=__WEBUI_VERSION__' in shell
+    assert "['pfsense','pfSense Firewall']" in (WEBUI / "js/module-management.js").read_text()
+    assert "case 'pfsense':" in (WEBUI / "js/nw.js").read_text()
+
+
+def test_real_compliance_actions_escape_evidence_and_save_key_dates():
+    """Rendering performs only a cache read; audits and date saves are explicit."""
+    module = (WEBUI / "js/views/compliance.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const report = {{
+            tenant_name: '<tenant>', coverage: {{collected: 1, partial: 0, unknown: 0}},
+            firewalls: [{{id: 'f1', name: '<firewall>', address: '192.0.2.1',
+                status: 'collected', evidence: {{rules: [{{order: 1, description: '<policy>',
+                    interface: 'WAN', direction: 'in', action: 'pass', protocol: 'tcp',
+                    source: {{address: 'any', port: 'any'}},
+                    destination: {{address: '192.0.2.10', port: '443'}}}}],
+                    nat: [], limitations: []}}}}],
+            credentials: {{targets: []}}, api_keys: [], key_providers: ['Mist'], vault_names: ['mist'],
+        }};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.body && JSON.parse(options.body)]);
+            return {{ok: true, json: async () => report}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.compliance(root);
+        await new Promise(setImmediate);
+        const initialReadsOnly = calls.length === 1 && !calls[0][1];
+        root._lmActions.select({{dataset: {{id: 'f1'}}}});
+        const escaped = root.innerHTML.includes('&lt;policy&gt;')
+            && root.innerHTML.includes('&lt;firewall&gt;') && !root.innerHTML.includes('<policy>');
+        const ports = root.innerHTML.includes('443');
+        await root._lmActions.audit({{dataset: {{id: 'f1'}}}});
+        await root._lmActions.trackKey({{elements: {{
+            provider: {{value: 'Mist'}}, name: {{value: 'Mist production'}},
+            vault_name: {{value: 'mist'}}, issued_at: {{value: '2026-01-01'}},
+            expires_at: {{value: ''}},
+        }}}});
+        console.log(JSON.stringify({{initialReadsOnly, escaped, ports, calls}}));
+    """)
+    assert result["initialReadsOnly"] and result["escaped"] and result["ports"]
+    writes = [body for _, body in result["calls"] if body]
+    assert writes == [{"tenant": "t1", "device_id": "f1"},
+                      {"tenant": "t1", "provider": "Mist", "name": "Mist production",
+                       "vault_name": "mist", "issued_at": 1767225600, "expires_at": None}]
+
+
+def test_compliance_discards_a_slow_previous_tenant():
+    """A tenant switch cannot render another tenant's delayed report."""
+    module = (WEBUI / "js/views/compliance.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const pending = [];
+        globalThis.fetch = () => new Promise(resolve => pending.push(resolve));
+        await import({json.dumps(module)});
+        lmViews.compliance(root);
+        globalThis.currentTenant = 't2';
+        lmViews.compliance(root);
+        pending[0]({{ok: true, json: async () => ({{tenant_name: 'OLD TENANT'}})}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{hidden: !root.innerHTML.includes('OLD TENANT')}}));
+    """)
+    assert result["hidden"]
+
+
+def test_compliance_discards_an_older_same_tenant_refresh():
+    """Older reads cannot overwrite the newest evidence on the same tenant."""
+    module = (WEBUI / "js/views/compliance.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const pending = [];
+        globalThis.fetch = () => new Promise(resolve => pending.push(resolve));
+        await import({json.dumps(module)});
+        lmViews.compliance(root);
+        root._lmActions.refresh();
+        const report = name => ({{tenant_name: name, coverage: {{}}, firewalls: [],
+            credentials: {{targets: []}}, api_keys: []}});
+        pending[1]({{ok: true, json: async () => report('NEW EVIDENCE')}});
+        await new Promise(setImmediate);
+        pending[0]({{ok: true, json: async () => report('OLD EVIDENCE')}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{fresh: root.innerHTML.includes('NEW EVIDENCE')
+            && !root.innerHTML.includes('OLD EVIDENCE')}}));
+    """)
+    assert result["fresh"]

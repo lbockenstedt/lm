@@ -68,7 +68,7 @@ _PRODUCTS = {
 }
 
 # Allowed network-device object types; anything else is rejected on add.
-_NW_OBJECT_TYPES = ("aos_switch", "cx_switch", "ex_switch", "gateway", "ipmi")
+_NW_OBJECT_TYPES = ("aos_switch", "cx_switch", "ex_switch", "gateway", "ipmi", "pfsense")
 
 
 def register(app, hub, ctx):
