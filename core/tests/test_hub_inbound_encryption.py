@@ -111,6 +111,20 @@ def _frame(secret, ptype, data, encrypted=True):
 
 # ── _decrypt_inbound_payload: top-level ──────────────────────────────────────
 
+def test_royal_request_requires_encrypted_frame():
+    """The hub refuses plaintext broker requests rather than dispatching them."""
+    km = _make_km()
+    km.keys["s1"] = _key("current-secret")
+    hub = _Hub(km)
+    plaintext = _frame("current-secret", "ROYAL_SSH_REQUEST", {"request": "id"}, encrypted=False)
+    result = asyncio.run(main.LabManagerHub._decrypt_inbound_payload(hub, "s1", "current", plaintext))
+    assert result is main._H4_DROP
+    encrypted = _frame("current-secret", "ROYAL_SSH_REQUEST", {"request": "id"}, encrypted=True)
+    result = asyncio.run(main.LabManagerHub._decrypt_inbound_payload(hub, "s1", "current", encrypted))
+    assert result == "current-secret"
+    assert encrypted["payload"]["data"] == {"request": "id"}
+
+
 def test_decrypts_current_key_encrypted_payload():
     km = _make_km()
     km.keys["s1"] = _key("current-secret")

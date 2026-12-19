@@ -365,7 +365,23 @@ def register(app, hub, ctx):
         # Apply it and log it.
         try:
             import asyncio
-            res = await asyncio.to_thread(_kv.apply_min_backup, hub, bundle)
+            from royal_broker import broker_for
+
+            broker = broker_for(hub)
+            if broker.restore_pending:
+                raise HTTPException(status_code=409, detail="backup restore is already in progress")
+            broker.restore_pending = True
+            broker.clear_inspections()
+            task = asyncio.create_task(asyncio.to_thread(_kv.apply_min_backup, hub, bundle))
+
+            def finish_restore(done):
+                """Keep inspections blocked until the restore thread actually finishes."""
+                broker.restore_pending = False
+                if not done.cancelled() and done.exception() is not None:
+                    logger.warning("Key Vault min backup restore failed (%s)", type(done.exception()).__name__)
+
+            task.add_done_callback(finish_restore)
+            res = await asyncio.shield(task)
         except _kv.KeyVaultError as e:
             raise HTTPException(status_code=400, detail=str(e))
         logger.warning("Key Vault: min backup RESTORED via WebUI (users=%s)", res.get("users"))

@@ -103,7 +103,7 @@ from display_names import node_name
 # Listener-port role helpers for deployable roles.
 from role_listeners import LISTENER_PORT_ROLES, listener_conflict, is_deploy_role
 # App-layer frame encryption (H4) helpers.
-from security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER,
+from security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER, REQUIRED_ENCRYPTION_TYPES,
                                    encryption_enabled, is_encrypted, wrap)
 # Raised when AEAD decryption fails.
 from cryptography.exceptions import InvalidTag
@@ -132,6 +132,7 @@ from storage_perf import PERF_DEVICE_LISTS, StoragePerfStore
 from le_cache import LeCacheMixin
 from warm_cache import WarmCacheMixin
 from account_compliance import AccountCompliance
+from royal_broker import broker_for
 from dns_dhcp_sync import DnsDhcpSyncMixin
 # Background sync loop runner.
 from sync_loop import run_sync_loop
@@ -1955,6 +1956,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             # path (heartbeats/commands/replies) is untouched on the wire.
             # Encrypt secret-bearing payloads for spokes that support it.
             _ptype = payload_dict.get("type")
+            _encrypted_here = False
             if (encryption_enabled() and self.spoke_enc_capable.get(pk)
                     and _ptype in ENCRYPTED_TYPES):
                 # A session-key push uses the explicit secret only.
@@ -1967,6 +1969,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 # Encrypt in place when a key is available.
                 if _aead_secret is not None:
                     wrap(_aead_secret, payload_dict)
+                    _encrypted_here = bool(_aead_secret) and is_encrypted(payload_dict)
+            if isinstance(_ptype, str) and _ptype in REQUIRED_ENCRYPTION_TYPES and not _encrypted_here:
+                raise ConnectionError("Royal broker requires encrypted spoke transport")
 
             # Encode to the wire form <sig>.<body> (body serialized ONCE, signed
             # over those exact bytes) so the spoke verifies received bytes without
@@ -3554,8 +3559,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             if mtype == "proxy":
                 # Build and send the proxy's tenant config.
                 try:
-                    import access as _access
-                    ptenant = self.state.get_spoke_tenant(pk) or ""
+                    from royal_config import config_for_proxy
+                    pconfig = config_for_proxy(self, spoke_id)
+                    ptenant = pconfig["tenant_id"]
                     cfg_msg = Message(
                         header=MessageHeader(
                             message_id=str(uuid.uuid4()),
@@ -3563,10 +3569,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                             sender_id="hub",
                             destination_id=spoke_id,
                         ),
-                        payload=MessagePayload(type="UPDATE_CONFIG", data={
-                            "tenant_id": ptenant,
-                            "tenant_shared": bool(ptenant) and _access.tenant_is_shared(ptenant),
-                        }),
+                        payload=MessagePayload(type="UPDATE_CONFIG", data=pconfig),
                     )
                     await self.send_setup_to_spoke(cfg_msg)
                     logger.debug(f"Pushed tenant ({ptenant or 'unassigned'}) to proxy {spoke_id}")
@@ -6100,6 +6103,11 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             dec_secret = self.key_manager.previous_session_secret(pk)
         else:
             dec_secret = self.key_manager.current_session_secret(pk)
+        if (isinstance(payload, dict) and isinstance(payload.get("type"), str)
+                and payload["type"] in REQUIRED_ENCRYPTION_TYPES
+                and not is_encrypted(payload)):
+            logger.warning("Dropping unencrypted Royal broker frame from %s", spoke_id)
+            return _H4_DROP
         # Plaintext frame: return the key unchanged.
         if not is_encrypted(payload):
             return dec_secret  # plaintext / legacy passthrough (may be None)
@@ -6452,7 +6460,17 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Read the request and its id, and run the handler.
         req = payload.get("data", {}) or {}
         req_id = msg_data.get("header", {}).get("message_id")
-        if (not allow_llm and isinstance(req, dict) and req.get("type") in AB_LLM_REQUEST_TYPES
+        if isinstance(req, dict) and req.get("type") == "ROYAL_CONFIG_GET":
+            pk = self._primary_key(spoke_id)
+            if (reply_socket is not None and self.active_connections.get(pk) is reply_socket
+                    and self.spoke_authenticated.get(pk) is True
+                    and self.approved_modules.get(pk) is True
+                    and self.spoke_module_types.get(pk) == "proxy"):
+                from royal_config import config_for_proxy
+                result = {"status": "SUCCESS", "config": config_for_proxy(self, spoke_id)}
+            else:
+                result = {"status": "ERROR", "message": "proxy is not authorized"}
+        elif (not allow_llm and isinstance(req, dict) and req.get("type") in AB_LLM_REQUEST_TYPES
                 and self._hub_request_authorized(spoke_id, peer_cert_identity)):
             result = {"status": "ERROR", "code": "no_capacity", "retryable": True}
         else:
@@ -8283,6 +8301,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         "NODE_CANARY_HIT": "_spoke_msg_node_canary_hit",
         "AGENT_ONBOARDING_PSK": "_spoke_msg_agent_onboarding_psk",
         "AGENT_RELAY_UP": "_spoke_msg_agent_relay_up",
+        "ROYAL_SSH_REQUEST": "_spoke_msg_royal_ssh_request",
         "HUB_REQUEST": "_spoke_msg_hub_request",
     }
 
@@ -8631,6 +8650,23 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Dispatch the relayed frame; False means it was not handled.
         return bool(await self._handle_agent_relay_up(
             conn.spoke_id, msg_data, payload, _dec_secret=dec_secret))
+
+    async def _spoke_msg_royal_ssh_request(self, conn, msg_data, payload, dec_secret):
+        """Record a request only for the authenticated proxy's own tenant."""
+        accepted = broker_for(self).begin(conn, payload.get("data"))
+        if not accepted:
+            logger.warning("Rejected Royal SSH request from proxy %s", conn.spoke_id)
+        if self.active_connections.get(conn.pk) is not conn.websocket:
+            return
+        response = Message(
+            header=MessageHeader(message_id=str(uuid.uuid4()), timestamp=time.time(),
+                                 sender_id="hub", destination_id=conn.spoke_id),
+            payload=MessagePayload(type="HUB_RESPONSE", data={
+                "correlation_id": msg_data.get("header", {}).get("message_id"),
+                "result": {"status": "SUCCESS" if accepted else "ERROR"},
+            }),
+        )
+        await self.send_to_spoke(response)
 
     async def _spoke_msg_hub_request(self, conn, msg_data, payload, dec_secret):
         """Agent-initiated request (e.g. AppBuilder asking for logs or to

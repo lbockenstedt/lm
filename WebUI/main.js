@@ -4998,7 +4998,10 @@ const VIEW_LOADERS = {
     netbox:   (subMenu) => loadNetboxData(subMenu),
     dns:      (subMenu) => loadDNSData(subMenu),
     dhcp:     (subMenu) => loadDHCPData(subMenu),
-    nw:       (subMenu) => loadNwData(subMenu),
+    nw:       (subMenu) => {
+        lmViews.royalSSH(document.getElementById('royal-ssh-container'), currentTenant, isAdmin());
+        return loadNwData(subMenu);
+    },
     le:       (subMenu) => loadLEData(subMenu),
     console:  (subMenu) => loadConsoleData(subMenu),
     truenas:  (subMenu) => loadTruenasData(subMenu),
@@ -5249,6 +5252,7 @@ function _viewTemplate(viewId) {
 
         case 'nw':
             return `<div class="space-y-4">
+  <div id="royal-ssh-container"></div>
   <div id="nw-table-container" class="${card}">
     <div class="py-12 text-center text-slate-500 italic">Loading network devices…</div>
   </div>

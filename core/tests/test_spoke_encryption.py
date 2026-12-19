@@ -17,6 +17,9 @@ import asyncio  # noqa: F401
 import json
 import os
 import sys
+from types import MethodType, SimpleNamespace
+
+import pytest
 
 _LM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if _LM_ROOT not in sys.path:
@@ -40,6 +43,91 @@ class _Spoke:
         # Bootstrap-race replay buffer (see BaseControlPlane._decode_frame +
         # _drain_pending_encrypted). Present so the deferral path is exercised.
         self._pending_encrypted_frames = []
+
+
+@pytest.mark.asyncio
+async def test_hub_disconnect_notifies_each_registered_module(caplog):
+    """A failed module cleanup cannot prevent another module from closing."""
+    stopped = []
+
+    class Failing:
+        async def on_hub_disconnect(self):
+            raise RuntimeError("private detail")
+
+    class Closing:
+        async def on_hub_disconnect(self):
+            stopped.append(True)
+
+    spoke = SimpleNamespace(modules={"bad": Failing(), "royal": Closing(), "plain": object()})
+    await BaseControlPlane._notify_modules_hub_disconnect(spoke)
+    assert stopped == [True]
+    assert "Hub disconnect cleanup failed (RuntimeError)" in caplog.text
+    assert "private detail" not in caplog.text
+
+
+@pytest.mark.parametrize("capable,secret,disabled", [
+    (False, SECRET, False),
+    (True, None, False),
+    (True, SECRET, True),
+])
+def test_royal_request_never_uses_plaintext_fallback(monkeypatch, capable, secret, disabled):
+    """A broker request cannot be emitted without an authenticated encrypted channel."""
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "0" if disabled else "1")
+    spoke = _Spoke(secret)
+    spoke.hub_enc_capable = capable
+    msg = {"payload": {"type": "ROYAL_SSH_REQUEST", "data": {"request": "id"}}}
+    with pytest.raises(ConnectionError):
+        BaseControlPlane._encode_frame(spoke, msg)
+
+
+def test_royal_request_cannot_use_agent_relay():
+    """Broker traffic must use the authenticated proxy's direct connection."""
+    spoke = _Spoke()
+    spoke.hub_enc_capable = True
+    with pytest.raises(ValueError):
+        BaseControlPlane._encode_frame(spoke, _relay_msg("ROYAL_SSH_REQUEST", {"request": "id"}))
+
+
+def test_royal_request_is_encrypted(monkeypatch):
+    """A capable hub receives the broker request encrypted."""
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "1")
+    spoke = _Spoke()
+    spoke.hub_enc_capable = True
+    msg = {"payload": {"type": "ROYAL_SSH_REQUEST", "data": {"request": "id"}}}
+    wire = BaseControlPlane._encode_frame(spoke, msg)
+    payload = _sent_payload(wire)
+    assert fc.is_encrypted(payload)
+    assert fc.decrypt_payload_data(SECRET, payload["data"]) == {"request": "id"}
+
+
+@pytest.mark.asyncio
+async def test_correlated_royal_request_requires_encryption_and_ack(monkeypatch):
+    """Challenge registration uses the protected frame and consumes the matching acknowledgement."""
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "1")
+    spoke = _Spoke()
+    spoke.hub_enc_capable = True
+    spoke._hub_response_futures = {}
+    spoke._encode_frame = MethodType(BaseControlPlane._encode_frame, spoke)
+    spoke._request_to_hub = MethodType(BaseControlPlane._request_to_hub, spoke)
+    wires = []
+
+    class Socket:
+        async def send(self, wire):
+            wires.append(wire)
+            _, body = split_frame(wire)
+            message = json.loads(body)
+            assert message["payload"]["type"] == "ROYAL_SSH_REQUEST"
+            assert fc.is_encrypted(message["payload"])
+            spoke._hub_response_futures[message["header"]["message_id"]].set_result({"status": "SUCCESS"})
+
+    spoke._hub_ws = Socket()
+    result = await BaseControlPlane.request_royal_ssh(spoke, {"challenge": "marker"})
+    assert result == {"status": "SUCCESS"} and len(wires) == 1
+    assert not spoke._hub_response_futures
+    spoke.hub_enc_capable = False
+    result = await BaseControlPlane.request_royal_ssh(spoke, {"challenge": "marker"})
+    assert result["status"] == "ERROR" and len(wires) == 1
+    assert not spoke._hub_response_futures
 
 
 # ── outbound _encode_frame: nested CS_TOKEN_RESULT (refinement #2) ────────────
@@ -146,6 +234,17 @@ def _wire_from_hub(secret, ptype, data, encrypt=False):
     if encrypt:
         fc.wrap(secret, body["payload"])
     return encode_frame(MessageSigner(secret), body)
+
+
+def test_royal_credential_rejects_plaintext_and_accepts_encrypted():
+    """The proxy never dispatches an unencrypted credential frame."""
+    spoke = _Spoke()
+    plain = _wire_from_hub(SECRET, "ROYAL_SSH_CREDENTIAL", {"password": "marker"})
+    assert BaseControlPlane._decode_frame(spoke, plain) == (None, False)
+    encrypted = _wire_from_hub(SECRET, "ROYAL_SSH_CREDENTIAL", {"password": "marker"}, True)
+    msg, ok = BaseControlPlane._decode_frame(spoke, encrypted)
+    assert ok
+    assert msg["payload"]["data"] == {"password": "marker"}
 
 
 def test_decode_decrypts_rotation_with_prev_secret():

@@ -69,7 +69,7 @@ class SentinelViolation(RuntimeError):
 _ALLOW: Dict[str, Set[str]] = {
     # Unattended (hub-mode) automation reads — background infra loops only.
     "vault.automation_get": {
-        "instance_vault", "henet_sync", "le_cache", "credential_rotation",
+        "instance_vault", "henet_sync", "le_cache", "credential_rotation", "royal_broker",
         # Tenant-scoped GreenLake audits resolve only their explicitly linked automation credential.
         "account_compliance",
         "routes.console", "routes.net_services",
