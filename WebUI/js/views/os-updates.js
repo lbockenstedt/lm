@@ -877,6 +877,7 @@ function _osuClassify(n, run, busy) {
     }
     else if (n.unreachable) { group = 'attention'; badge = _osuBadge('unreachable', 'red'); }
     else if (n.checked === false) { group = 'unchecked'; badge = _osuBadge('not checked yet', 'slate'); }
+    else if (n.apply_blocker && !n.count) { group = 'attention'; badge = _osuBadge('blocked', 'amber'); }
     else if (!n.count) { group = _osuNeedsReboot(n) ? 'attention' : 'current'; badge = _osuBadge('up to date', 'emerald'); }
     // Pending updates still need attention when a deploy is blocked or a reboot nobody scheduled is due.
     else { group = (n.apply_blocker || _osuNeedsReboot(n)) ? 'attention' : 'pending'; badge = _osuBadge(`${n.count} pending`, 'amber'); }
