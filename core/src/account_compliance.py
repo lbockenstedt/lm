@@ -105,6 +105,10 @@ class GreenLakeUsers:
                 response = await self.client.request(
                     method, USERS_URL + ("/" + identifier if identifier else ""),
                     headers={"Authorization": "Bearer " + token}, **kwargs)
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(
+                    502, f"GreenLake OAuth token exchange failed (HTTP {exc.response.status_code}). "
+                    "Check the workspace ID, client ID and client secret in the vault.") from None
             except (httpx.HTTPError, ValueError, TypeError):
                 raise HTTPException(502, "GreenLake connection or authentication failed") from None
             if response.status_code == 401 and self.oauth and not attempt and method == "GET":
@@ -113,7 +117,12 @@ class GreenLakeUsers:
             if response.status_code == 404 and identifier and method == "GET":
                 return response
             if not 200 <= response.status_code < 300:
-                raise HTTPException(502, f"GreenLake {method} failed (HTTP {response.status_code})")
+                detail = f"GreenLake {method} failed (HTTP {response.status_code})"
+                if response.status_code == 401:
+                    detail += (". Check this client's access to the selected GreenLake workspace."
+                               if self.oauth else ". Use a current GreenLake access token or a vaulted "
+                               "client ID, client secret and workspace ID; a client ID alone is not a bearer token.")
+                raise HTTPException(502, detail)
             if len(response.content) > 2 * 1024 * 1024:
                 raise HTTPException(502, "Oversized GreenLake response")
             if response.content:

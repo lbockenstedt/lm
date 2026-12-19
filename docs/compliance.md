@@ -104,8 +104,8 @@ can read reports, but cannot change policies or remove accounts.
 The global Setup configuration API excludes these tenant policies and rejects
 attempts to replace them; account-removal approval must use the tenant-only routes.
 
-Use a GreenLake identity API bearer token, or a generic vault credential with
-`client_id`, `client_secret`, and `workspace_id`. Paired `api_key` / `api_secret`
+In Credential Vault, choose **Login (password or OAuth2)**, check **OAuth2 account (ClearPass / GreenLake)**, enter the personal API client's **Client ID**, **Client secret**, and **GreenLake workspace ID**, and select **Automation-readable**. A client ID is not a bearer token. The **API key / token** type is only for an already generated, current GreenLake identity access token; it cannot renew itself.
+Stored credentials may also use `client_id`, `client_secret`, and `workspace_id`. Paired `api_key` / `api_secret`
 fields are also accepted for workspace OAuth when `workspace_id` is present.
 The workspace ID must be a valid UUID. Central Classic monitoring tokens are
 not interchangeable with GreenLake identity authorization. The credential
