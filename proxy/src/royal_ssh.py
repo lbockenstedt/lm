@@ -1,0 +1,446 @@
+"""Tenant proxy SSH broker for explicitly approved Royal sessions."""
+
+import asyncio
+import ipaddress
+import logging
+import os
+import secrets
+import socket
+import ssl
+from pathlib import Path
+
+import asyncssh
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+
+logger = logging.getLogger("RoyalSSH")
+_MAX_PENDING = 16
+_MAX_GATEWAYS = 128
+_LOGIN_TIMEOUT = 90
+
+
+class _NoPacketLogs(logging.Filter):
+    """Block AsyncSSH's decoded packet dumps, which can include passwords."""
+
+    def filter(self, record):
+        """Allow metadata logs but never raw SSH protocol packets."""
+        return not hasattr(record, "packet")
+
+
+def _host_key(path):
+    """Load a stable private host key, creating it only when it is absent."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd = None
+    if fd is not None:
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        with os.fdopen(fd, "wb") as file:
+            file.write(key.export_private_key())
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as file:
+        if os.fstat(file.fileno()).st_mode & 0o077:
+            raise ValueError("SSH broker host key permissions are too broad")
+        return asyncssh.import_private_key(file.read())
+
+
+class RoyalSSHBroker:
+    """Run a single tenant-bound listener with no device credential persistence."""
+
+    def __init__(self, proxy):
+        """Create a stopped listener attached to its proxy role."""
+        self.proxy = proxy
+        self.listener = None
+        self.pending = {}
+        self.connections = set()
+        self.sessions = set()
+        self.tunnels = set()
+        self.target_closures = set()
+        self.gateway_closures = set()
+        self._stop_task = None
+        self.known_hosts = None
+        self.gateway_networks = ()
+        self.fingerprint = ""
+        self.running = False
+        self.config_version = ""
+        self.gateway_certificates = set()
+        self.authorized_clients = set()
+        self.ssh_options = None
+
+    async def start(self, config):
+        """Bind only with authenticated gateways, known host keys and tenant."""
+        if (not self.proxy.tenant_id or self.proxy.tenant_shared
+                or config.get("enabled") is not True):
+            raise ValueError("Royal SSH needs an enabled, dedicated tenant proxy")
+        networks = config.get("gateway_cidrs")
+        known_hosts = config.get("known_hosts")
+        port = config.get("port")
+        version = config.get("config_version")
+        gateway_ca = config.get("gateway_ca")
+        gateway_certificates = config.get("gateway_certificates")
+        clients = config.get("authorized_clients")
+        if (not isinstance(networks, list) or not networks
+                or not isinstance(known_hosts, str) or not known_hosts.strip()
+                or len(known_hosts) > 1024 * 1024
+                or not isinstance(gateway_ca, str) or not gateway_ca.strip()
+                or not isinstance(gateway_certificates, str) or not gateway_certificates.strip()
+                or not isinstance(clients, list) or not clients
+                or any(not isinstance(client, str) or not client.startswith("SHA256:")
+                       for client in clients)
+                or not isinstance(version, str) or len(version) != 64
+                or not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535):
+            raise ValueError("Royal SSH configuration is incomplete")
+        parsed = tuple(ipaddress.ip_network(value, strict=False) for value in networks)
+        if any(network.prefixlen == 0 for network in parsed):
+            raise ValueError("Royal SSH gateway networks cannot allow every source")
+        self.gateway_networks = parsed
+        self.authorized_clients = set(clients)
+        self.config_version = version
+        self.known_hosts = asyncssh.import_known_hosts(known_hosts)
+        try:
+            certificates = x509.load_pem_x509_certificates(gateway_certificates.encode("ascii"))
+            self.gateway_certificates = {certificate.fingerprint(hashes.SHA256())
+                                         for certificate in certificates}
+            if not self.gateway_certificates:
+                raise ValueError("no gateway certificates")
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(getattr(self.proxy, "tls_cert", None),
+                                getattr(self.proxy, "tls_key", None))
+            tls.load_verify_locations(cadata=gateway_ca)
+            tls.verify_mode = ssl.CERT_REQUIRED
+        except (TypeError, UnicodeError, ValueError, OSError, ssl.SSLError) as exc:
+            raise ValueError("Royal SSH gateway TLS configuration is invalid") from exc
+        ssh_logger = logging.getLogger("asyncssh")
+        if not any(isinstance(item, _NoPacketLogs) for item in ssh_logger.filters):
+            ssh_logger.addFilter(_NoPacketLogs())
+        key = await asyncio.to_thread(_host_key, Path(self.proxy._data_dir) / "royal_ssh_host_key")
+        self.fingerprint = key.get_fingerprint("sha256")
+        self.ssh_options = await asyncssh.SSHServerConnectionOptions.construct(
+            server_factory=lambda: _RoyalServer(self), config=None,
+            server_host_keys=[key], process_factory=self._process, encoding=None,
+            line_editor=False, login_timeout=_LOGIN_TIMEOUT, keepalive_interval=30,
+            authorized_client_keys=None, public_key_auth=True, host_based_auth=False,
+            kbdint_auth=False, password_auth=False, gss_auth=False, gss_kex=False,
+            agent_forwarding=False,
+        )
+        self.listener = await asyncio.start_server(
+            self._gateway_connection, config.get("bind_host") or "0.0.0.0", port,
+            ssl=tls, ssl_handshake_timeout=10)
+        self.running = True
+
+    async def stop(self):
+        """Close the listener, pending requests and sessions before reconfiguration."""
+        if self._stop_task is None:
+            self.running = False
+            self._stop_task = asyncio.create_task(self._stop())
+        await asyncio.shield(self._stop_task)
+
+    async def _stop(self):
+        """Complete shutdown even if the caller waiting for it is cancelled."""
+        if self.listener is not None:
+            self.listener.close()
+        connections = tuple(self.connections)
+        sessions = tuple(self.sessions)
+        tunnels = tuple(self.tunnels)
+        for connection in connections:
+            connection.close()
+        for future in tuple(self.pending.values()):
+            if not future.done():
+                future.cancel()
+        self.pending.clear()
+        for task in sessions + tunnels:
+            task.cancel()
+        client_results = await asyncio.gather(*(connection.wait_closed() for connection in connections),
+                                              return_exceptions=True)
+        task_results = await asyncio.gather(*sessions, *tunnels, return_exceptions=True)
+        target_results = await asyncio.gather(*self.target_closures, return_exceptions=True)
+        gateway_results = await asyncio.gather(*self.gateway_closures, return_exceptions=True)
+        if self.listener is not None:
+            await self.listener.wait_closed()
+            self.listener = None
+        if (any(isinstance(result, BaseException) for result in client_results + target_results + gateway_results)
+                or any(isinstance(result, Exception) for result in task_results)):
+            raise RuntimeError("Royal SSH session shutdown failed")
+
+    async def _close_target(self, target):
+        """Close a target independently of the session task's cancellation."""
+        target.close()
+        await target.wait_closed()
+
+    def _track_target_close(self, target):
+        """Keep failed or unfinished target closes visible to shutdown."""
+        task = asyncio.create_task(self._close_target(target))
+        self.target_closures.add(task)
+
+        def forget_success(done):
+            """Keep failed closes so shutdown cannot acknowledge them as complete."""
+            if not done.cancelled() and done.exception() is None:
+                self.target_closures.discard(done)
+
+        task.add_done_callback(forget_success)
+        return task
+
+    async def _close_gateway(self, ssh_connection, bridge_writer, gateway_writer):
+        """Close all gateway endpoints and require every close to complete."""
+        endpoints = [item for item in (ssh_connection, bridge_writer, gateway_writer) if item is not None]
+        errors = []
+        for endpoint in endpoints:
+            try:
+                endpoint.close()
+            except Exception as exc:  # noqa: BLE001 - attempt every endpoint close
+                errors.append(exc)
+
+        async def wait_closed(endpoint):
+            """A TLS stream's close waiter reports peer resets after connection_lost."""
+            try:
+                await endpoint.wait_closed()
+            except (ConnectionError, ssl.SSLError):
+                if endpoint is not gateway_writer:
+                    raise
+
+        results = await asyncio.gather(
+            *(wait_closed(endpoint) for endpoint in endpoints), return_exceptions=True)
+        errors.extend(result for result in results if isinstance(result, BaseException))
+        if errors:
+            raise RuntimeError("Royal gateway endpoint shutdown failed") from errors[0]
+
+    def _track_gateway_close(self, ssh_connection, bridge_writer, gateway_writer):
+        """Retain incomplete or failed gateway cleanup for shutdown."""
+        task = asyncio.create_task(self._close_gateway(ssh_connection, bridge_writer, gateway_writer))
+        self.gateway_closures.add(task)
+
+        def forget_success(done):
+            """Keep unsuccessful closes visible to shutdown."""
+            if not done.cancelled() and done.exception() is None:
+                self.gateway_closures.discard(done)
+
+        task.add_done_callback(forget_success)
+        return task
+
+    async def _gateway_connection(self, reader, writer):
+        """Bridge a verified gateway TLS stream to a private socketpair SSH server."""
+        task = asyncio.current_task()
+        self.tunnels.add(task)
+        ssh_connection = None
+        bridge_writer = None
+        try:
+            tls = writer.get_extra_info("ssl_object")
+            peer_cert = tls.getpeercert(binary_form=True) if tls else None
+            if (not self.running or len(self.tunnels) > _MAX_GATEWAYS
+                    or not self.gateway_allowed(writer.get_extra_info("peername"))
+                    or not peer_cert
+                    or x509.load_der_x509_certificate(peer_cert).fingerprint(hashes.SHA256())
+                    not in self.gateway_certificates):
+                return
+            first, second = socket.socketpair()
+            first.setblocking(False)
+            second.setblocking(False)
+            loop = asyncio.get_running_loop()
+            try:
+                _, ssh_connection = await loop.connect_accepted_socket(
+                    lambda: asyncssh.SSHServerConnection(loop, self.ssh_options), first)
+                bridge_reader, bridge_writer = await asyncio.open_connection(sock=second)
+            except BaseException:
+                first.close()
+                second.close()
+                raise
+
+            async def copy(source, destination):
+                """Relay opaque SSH bytes without decoding or logging them."""
+                while data := await source.read(32768):
+                    destination.write(data)
+                    await destination.drain()
+
+            forward = asyncio.create_task(copy(reader, bridge_writer))
+            reverse = asyncio.create_task(copy(bridge_reader, writer))
+            try:
+                await asyncio.wait((forward, reverse), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for relay in (forward, reverse):
+                    relay.cancel()
+                await asyncio.gather(forward, reverse, return_exceptions=True)
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            logger.warning("Royal gateway connection failed (%s)", type(exc).__name__)
+        finally:
+            try:
+                await asyncio.shield(self._track_gateway_close(ssh_connection, bridge_writer, writer))
+            finally:
+                self.tunnels.discard(task)
+
+    def gateway_allowed(self, peer):
+        """Only an explicitly configured gateway source may reach authentication."""
+        try:
+            address = ipaddress.ip_address(peer[0])
+        except (ValueError, TypeError, IndexError):
+            return False
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return any(address.version == network.version and address in network
+                   for network in self.gateway_networks)
+
+    def accept_credential(self, data):
+        """Deliver one hub-authorized credential to its waiting SSH connection."""
+        if not self.running or not isinstance(data, dict):
+            return False
+        challenge = data.get("challenge")
+        future = self.pending.get(challenge) if isinstance(challenge, str) else None
+        if (future is None or future.done()
+                or any(not isinstance(data.get(k), str) or not data[k]
+                       for k in ("address", "username", "password"))):
+            return False
+        future.set_result({k: data[k] for k in ("address", "username", "password")})
+        return True
+
+    async def _process(self, process):
+        """Bridge one approved shell to the verified network device."""
+        context = process.get_extra_info("royal_context")
+        if (not self.running or context is None or context.used or not context.authenticated
+                or process.command is not None or process.subsystem is not None):
+            process.exit(1)
+            return
+        context.used = True
+        credential = None
+        task = asyncio.current_task()
+        self.sessions.add(task)
+        target = None
+        try:
+            credential = await context.request_credential(process)
+            if not credential:
+                process.exit(1)
+                return
+            target = await asyncssh.connect(
+                    credential["address"], username=credential["username"],
+                    password=credential["password"], known_hosts=self.known_hosts,
+                    config=None, client_keys=[], agent_path=None,
+                    preferred_auth=["password", "keyboard-interactive"],
+                    connect_timeout=15, login_timeout=20, encoding=None)
+            options = {"encoding": None}
+            if process.term_type:
+                options.update(term_type=process.term_type, term_size=process.term_size)
+            async with target.create_process(**options) as remote:
+                await self._bridge(process, remote)
+        except (TimeoutError, asyncssh.Error, OSError) as exc:
+            logger.warning("Royal SSH device connection failed (%s)", type(exc).__name__)
+            process.stderr.write(b"Device connection failed; check the proxy host key and device status.\r\n")
+            process.exit(1)
+        finally:
+            if credential is not None:
+                credential.clear()
+            self.sessions.discard(task)
+            if target is not None:
+                await asyncio.shield(self._track_target_close(target))
+
+    async def _bridge(self, process, remote):
+        """Relay raw terminal data and resize events until either side closes."""
+        async def upstream():
+            """Copy client input, forwarding terminal resizes."""
+            while True:
+                try:
+                    data = await process.stdin.read(32768)
+                except asyncssh.TerminalSizeChanged as exc:
+                    remote.change_terminal_size(*exc.term_size)
+                    continue
+                if not data:
+                    remote.stdin.write_eof()
+                    return
+                remote.stdin.write(data)
+                await remote.stdin.drain()
+
+        async def downstream(reader, writer):
+            """Copy one device output stream to the client."""
+            while data := await reader.read(32768):
+                writer.write(data)
+                await writer.drain()
+
+        tasks = [asyncio.create_task(upstream()),
+                 asyncio.create_task(downstream(remote.stdout, process.stdout)),
+                 asyncio.create_task(downstream(remote.stderr, process.stderr))]
+        remote_done = asyncio.create_task(remote.wait_closed())
+        local_done = asyncio.create_task(process.wait_closed())
+        try:
+            done, _ = await asyncio.wait((remote_done, local_done), return_when=asyncio.FIRST_COMPLETED)
+            if remote_done in done:
+                await asyncio.gather(tasks[1], tasks[2])
+                process.exit(remote.exit_status if remote.exit_status is not None else 1)
+        finally:
+            for task in tasks + [remote_done, local_done]:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, remote_done, local_done, return_exceptions=True)
+
+
+class _RoyalServer(asyncssh.SSHServer):
+    """Authenticate an approved client key before requesting browser approval."""
+
+    def __init__(self, broker):
+        """Bind this connection to its broker, initially without a credential."""
+        self.broker = broker
+        self.connection = None
+        self.allowed = False
+        self.challenge = None
+        self.device_id = None
+        self.fingerprint = None
+        self.authenticated = False
+        self.used = False
+
+    def connection_made(self, conn):
+        """Accept only the private SSH transport created for a verified gateway."""
+        self.connection = conn
+        self.allowed = self.broker.running
+        self.broker.connections.add(conn)
+        conn.set_extra_info(royal_context=self)
+
+    def connection_lost(self, exc):
+        """Forget a disconnected client's pending challenge and credential."""
+        self.broker.connections.discard(self.connection)
+        future = self.broker.pending.pop(self.challenge, None)
+        if future and not future.done():
+            future.cancel()
+
+    def begin_auth(self, username):
+        """Bind this connection to its requested device and exact client key."""
+        device_id, separator, fingerprint = username.rpartition("|")
+        self.allowed = bool(self.allowed and separator and device_id and len(device_id) <= 256
+                            and fingerprint in self.broker.authorized_clients)
+        self.device_id, self.fingerprint = device_id, fingerprint
+        return True
+
+    def public_key_auth_supported(self):
+        """Only approved public keys may begin a session."""
+        return self.allowed
+
+    def validate_public_key(self, username, key):
+        """Require the exact key selected in the username."""
+        return bool(self.allowed and key.get_fingerprint("sha256") == self.fingerprint)
+
+    def auth_completed(self):
+        """Record successful signature verification, not an unsigned key probe."""
+        self.authenticated = self.allowed
+
+    async def request_credential(self, process):
+        """Register a challenge only after client-key authentication succeeds."""
+        if (not self.broker.running or not self.authenticated or self.challenge is not None
+                or len(self.broker.pending) >= _MAX_PENDING):
+            return None
+        self.challenge = secrets.token_urlsafe(24)
+        future = asyncio.get_running_loop().create_future()
+        self.broker.pending[self.challenge] = future
+        control = self.broker.proxy.control_plane
+        try:
+            response = await control.request_royal_ssh({
+                "challenge": self.challenge, "device_id": self.device_id,
+                "client_fingerprint": self.fingerprint,
+                "config_version": self.broker.config_version}) if control else None
+            if not isinstance(response, dict) or response.get("status") != "SUCCESS":
+                return None
+            process.stdout.write(("In Lab Manager, approve this code: " + self.challenge + "\r\n").encode())
+            await process.stdout.drain()
+            return await asyncio.wait_for(future, timeout=_LOGIN_TIMEOUT - 5)
+        except (TimeoutError, asyncio.CancelledError):
+            return None
+        finally:
+            self.broker.pending.pop(self.challenge, None)

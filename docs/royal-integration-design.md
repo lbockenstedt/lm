@@ -3,12 +3,89 @@ summary: "Design and progress log for syncing LM-discovered network devices and 
 keywords: [royal, royalts, royal server, rtsz, export, nw_devices, credentials, design]
 ---
 
-# DRAFT — Royal TS integration (design + progress log)
+# Royal TS SSH broker
 
-> Status: DESIGN — decisions below agreed 2026-11-02. No code yet.
-> Goal: devices LM discovers (name, IP, DNS name) and their credentials appear in a
-> RoyalApps **Royal TS** document (`.rtsz`) hosted on a Windows **Royal Server**
-> (document unencrypted).
+Royal receives connection metadata, not device passwords or vault references.
+The tenant-bound proxy retrieves a device login only after a tenant operator
+approves the specific SSH challenge in LM. Royal TS/TSX interoperability and
+the production deployment have not yet been verified.
+
+**Not production-ready:** record reuse and active-session transfer fencing are
+not yet resolved, and the gateway adapter has not been tested with Royal.
+
+## Setup and connection
+
+1. Deploy an approved **proxy** role assigned to a dedicated tenant. Existing
+   proxy installations need the updated proxy requirements, including
+   `asyncssh>=2.25`; if the listener cannot start, redeploy or update the proxy
+   dependencies and check its status.
+2. Connect directly to the hub over HTTPS. In Network Devices → Royal SSH, a
+   global administrator selects the tenant, enables the broker, and supplies
+   the gateway adapter address, proxy listen IP/port, gateway source CIDRs,
+   gateway client CA and approved client certificates, and explicit OpenSSH
+   `known_hosts` public keys for devices. Verify these independently before
+   saving. Wildcard host keys and `/0` gateway ranges are not accepted.
+   The global administrator must also approve each exact device ID, address
+   and vault reference in the JSON bindings list, for example
+   `[{"device_id":"switch-1","address":"switch.example","vault_credential":{"bucket":"tenant-id","name":"login"}}]`.
+   Add each user's SSH public-key fingerprint and exact LM user ID to the
+   approved clients list, for example
+   `[{"fingerprint":"SHA256:PUBLIC_KEY_FINGERPRINT","user_id":"operator"}]`.
+   The key must be configured in Royal and kept private by its user. A global
+   administrator must inspect the current records, then explicitly confirm every
+   device ID and client fingerprint on each enabled settings save. Inspections
+   expire after two minutes and must be repeated after a restart or record change.
+3. Run `proxy/royal_gateway_tunnel.py` on the gateway with its client certificate
+   and private key, the proxy's trusted TLS CA/certificate, the proxy address
+   and port, and its certificate's DNS name or IP. The adapter listens only on
+   gateway loopback. Set the adapter address to `127.0.0.1` and its listen port
+   to the configured port; Royal must connect through its Secure Gateway. The
+   Secure Gateway must still authenticate its users and protect gateway-local
+   access. Provision and verify both sides' certificates through a trusted
+   channel; never upload the gateway private key to LM.
+   ```sh
+   python3 royal_gateway_tunnel.py --proxy-host PROXY --proxy-port 2222 \
+     --proxy-name PROXY_TLS_NAME --proxy-ca proxy-ca.pem \
+     --client-cert gateway-cert.pem --client-key gateway-key.pem --listen-port 2222
+   ```
+4. Use **Check proxy status** to obtain the public SSH host fingerprint.
+   Verify the fingerprint through a trusted channel and configure Royal to
+   reject mismatches. An unverified proxy host key allows an attacker to relay
+   a challenge to an operator.
+5. An authorized Network Devices user can fetch
+   `/api/royal/rjson?tenant=<tenant-id>` using an LM session or an existing
+   scoped API token. Configure Royal's dynamic folder to retrieve that rJSON
+   and inherit a separately configured Secure Gateway. The export contains
+   gateway adapter addresses and device/key selectors as SSH usernames; it contains no device
+   credentials. `GET /api/royal/export` remains a metadata-only inventory API.
+6. Connect to an entry using the registered SSH key. In the terminal, copy the code.
+   While signed in as a tenant-selected Network Devices write user, open
+   Network Devices → Royal SSH, inspect the code, verify the displayed tenant,
+   device and proxy, then approve. Only approve a code from your own session.
+   The proxy validates the device host key before it sends the vault login.
+
+The device must be explicitly assigned to that tenant and have a
+`vault_credential` whose bucket is exactly the tenant ID. Its vault entry must
+contain a password and a username (or the device record must supply the
+username). Devices with duplicate IDs, excluded devices, shared/unassigned
+proxies, missing logins, and non-pinned device host keys fail closed.
+
+Approvals and settings writes require a direct HTTPS browser session: forwarded
+headers or an edge-proxy path are rejected because upstream TLS verification
+is not guaranteed. A successful approval means the proxy accepted the login;
+the device SSH connection can still fail. Active SSH sessions close on proxy
+reconfiguration or hub disconnect, but are not automatically terminated when
+an LM user logs out. Certificate rotation also closes active Royal sessions
+and restarts the listener. Pending approvals expire after 90 seconds. AsyncSSH
+packet-level debug logs are suppressed in the proxy process to prevent logging
+passwords. The proxy host key is persisted under its data directory.
+
+## Historical design — superseded
+
+The following earlier proposal is retained as historical context only. Its
+credential-export, grouping, sync script, badges, and identity-matching plans do
+not describe the SSH broker or the current rJSON endpoint. In particular,
+credentials must **not** be exported to Royal.
 
 ## 1. Decisions (locked)
 
@@ -37,8 +114,8 @@ Tenant record (free-form dict, `StateManager.update_tenant`, `core/src/state/man
 
 1. Resolve the name case-insensitively. An unknown name, or a tenant the caller can't access, returns **404**, so tenant names aren't leaked.
 2. If `royal_sync.enabled` isn't set, return `200 {"tenant": ..., "royal_sync": false}`. The script skips the tenant and leaves the document untouched.
-3. Otherwise return the deduped devices and credential objects, and write `last_pull_*`.
-4. Passwords are included only when `include_passwords` is true (Global Admin only) and the vault secret is in `hub` mode. Otherwise credentials carry the username only.
+3. Otherwise return device metadata; deduplication and pull tracking are not yet implemented.
+4. Never include passwords, API keys, or vault references.
 
 **Auth:** one LM service user per Royal server (e.g. `svc-royal-<server>`), assigned only to the tenants that server syncs. It uses the existing API refresh tokens (`core/src/api_tokens.py`), so tenant isolation comes from existing access rules and no new token type is needed.
 
