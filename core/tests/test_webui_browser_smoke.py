@@ -84,6 +84,9 @@ def test_every_view_renders_without_js_errors(hub_url_and_session):
         try:
             context = browser.new_context()
             context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            context.add_init_script("window.__lmBudgetEnabled = true")
+            context.route("**/api/budget/settings",
+                          lambda route: route.fulfill(json={"module_enabled": True}))
             failures = walk_ui(context.new_page(), base + "/")
         finally:
             browser.close()
