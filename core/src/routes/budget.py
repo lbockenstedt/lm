@@ -574,7 +574,8 @@ def register(app, hub, ctx):
 
     @app.exception_handler(BudgetModuleDisabled)
     async def budget_module_disabled_handler(request: Request, exc: BudgetModuleDisabled):
-        return JSONResponse(status_code=403, content={"detail": "Budget module is currently disabled"})
+        return JSONResponse(status_code=403, content={
+            "detail": "Budget module is currently disabled", "module_disabled": True})
 
     @app.exception_handler(RequestNotFoundError)
     async def request_not_found_handler(request: Request, exc: RequestNotFoundError):

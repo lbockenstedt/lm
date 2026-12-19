@@ -342,8 +342,9 @@ async function _refreshCertMonFlag(force = false) {
 // for users with budget access (canSeeBudget) while _budgetModuleEnabled
 // is true (refreshed on each status poll, throttled); the toggle lives in
 // System → General. Mirrors the Cert Monitor flag above — without it the
-// Budget nav never appears after enabling. /api/budget/settings serves
-// module_enabled to any signed-in user, so the flag is read for everyone.
+// Budget nav never appears after enabling. Settings exposes the enabled flag
+// or a tagged disabled response; authorization/transient failures keep the
+// last-known state instead of falsely declaring the module disabled.
 let _budgetFlagAt = 0;
 // Refreshes the opt-in Budget navigation state (_budgetModuleEnabled) and
 // rebuilds the nav when it changes; redirects away from Budget when disabled.
@@ -354,9 +355,9 @@ async function _refreshBudgetFlag(force = false) {
     _budgetFlagAt = now;
     try {
         const r = await setupFetch('/api/budget/settings');
-        if (!r.ok) return;
         const d = await r.json();
-        const on = !!d.module_enabled;
+        if (!r.ok && !(r.status === 403 && d.module_disabled === true)) return;
+        const on = r.ok && !!d.module_enabled;
         if (on !== !!_budgetModuleEnabled) {
             _budgetModuleEnabled = on;
             if (window.__lmNavArgs) _rebuildMainNav(...window.__lmNavArgs);

@@ -8,19 +8,25 @@ No vendor systems are contacted.
 import os
 
 import pytest
+from routes import budget
 
 from test_webui_browser_smoke import APP_READY, hub_url_and_session, sync_api  # noqa: F401
 
 
 def _serve_budget_settings(page, enabled):
-    """Answer /api/budget/settings with the current value of ``enabled['value']``."""
+    """Use the real disabled-response contract, distinct from an authorization rejection."""
     page.route("**/api/budget/settings",
-               lambda route: route.fulfill(json={"module_enabled": enabled["value"]}))
+               lambda route: route.fulfill(
+                   status=403 if enabled.get("forbidden") or not enabled["value"] else 200,
+                   json={"detail": "Not authorized"} if enabled.get("forbidden") else
+                   {"module_enabled": True} if enabled["value"] else
+                   {"detail": "Budget module is currently disabled", "module_disabled": True}))
 
 
-def test_budget_nav_follows_opt_in_flag(hub_url_and_session):
+def test_budget_nav_follows_opt_in_flag(hub_url_and_session, monkeypatch):
     """Nav item appears only while enabled; clicking opens Budget; disabling leaves it for the dashboard."""
     base, token = hub_url_and_session
+    monkeypatch.setattr(budget, "_load_system_budget", lambda: {"module_enabled": False})
     enabled = {"value": False}
     with sync_api.sync_playwright() as p:
         try:
@@ -32,6 +38,10 @@ def test_budget_nav_follows_opt_in_flag(hub_url_and_session):
         try:
             context = browser.new_context()
             context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            # Certify the real hub response before the page's controlled flag transitions.
+            disabled = context.request.get(base + "/api/budget/settings")
+            assert disabled.status == 403
+            assert disabled.json()["module_disabled"] is True
             page = context.new_page()
             _serve_budget_settings(page, enabled)
             page.goto(base + "/")
@@ -52,6 +62,11 @@ def test_budget_nav_follows_opt_in_flag(hub_url_and_session):
             page.wait_for_function("currentView === 'budget'")
             assert page.evaluate("currentView") == "budget"
 
+            enabled["forbidden"] = True
+            page.evaluate("_refreshBudgetFlag(true)")
+            assert page.locator("#nav-budget").count() == 1
+            assert page.evaluate("currentView") == "budget"
+            enabled["forbidden"] = False
             enabled["value"] = False
             page.evaluate("_refreshBudgetFlag(true)")
             page.wait_for_function("currentView === 'dashboard'")
