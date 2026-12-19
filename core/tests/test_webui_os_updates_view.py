@@ -739,7 +739,8 @@ def test_os_updates_deploy_listed_covers_only_the_listed_nodes(hub_url_and_sessi
         "totals": {"with_updates": 3, "packages": 4}, "checked_at": 1700000000,
         # z-02 has nothing pending and z-03 is blocked: neither can be deployed.
         "nodes": [_node("a-01", "Acme", 1), _node("z-01", "Zulu", 2), _node("z-02", "Zulu"),
-                  _node("z-03", "Zulu", 1, apply_blocker="disk full")],
+                  _node("z-03", "Zulu", 1, apply_blocker="disk full"),
+                  _node("z-04", "Zulu", 0, apply_blocker="dpkg has unfinished work")],
     }
     with sync_api.sync_playwright() as p:
         browser = p.chromium.launch()
@@ -775,6 +776,7 @@ def test_os_updates_deploy_listed_covers_only_the_listed_nodes(hub_url_and_sessi
 
             # One tenant picked: only its node with updates and no blocker is sent.
             _pick(page, "Tenant", "tenant-zulu")
+            assert "dpkg has unfinished work" in page.locator("#osu-s-tenant-zulu-attention").text_content()
             assert deploy.inner_text() == "Approve & deploy listed (1)"
             assert posted() == {"nodes": ["agent:z-01"], "security_only": False}
 
