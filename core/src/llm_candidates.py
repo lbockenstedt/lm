@@ -25,7 +25,10 @@ CANDIDATES = {
         "label": "DeepSeek R1 70B — reasoning and deep review",
         "model": "deepseek-r1:70b",
         "digest": "d37b54d01a76512a5adbaa9da4ee1c00833bf2dfefb0d4cc54351ba529e0f4da",
-        "options": {"num_ctx": 65536, "num_predict": 4096, "temperature": 0.6, "top_p": 0.95},
+        # AGY-era working baseline (Modelfile.deepseek-r1-70b): num_ctx 32768, temp 0.1,
+        # top_k 40, repeat_penalty 1.1. review_deep prompts measure ~22.8k tokens, which fit.
+        "options": {"num_ctx": 32768, "num_predict": 4096, "temperature": 0.1, "top_p": 0.95,
+                    "top_k": 40, "repeat_penalty": 1.1},
     },
 }
 

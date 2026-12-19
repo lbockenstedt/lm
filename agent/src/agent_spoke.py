@@ -1480,13 +1480,19 @@ class GenericAgent(BaseSpoke):
     def _stage_llm_service_units(
         lm_root: Path, unit_dir: Optional[Path] = None
     ) -> None:
-        """Install missing LLM service-unit templates without starting services.
+        """Stage missing LLM service units and refresh drifted ones.
 
-        Every existing filesystem entry counts as "existing" — regular files,
-        symlinks (even dangling ones), and symlinks pointing to /dev/null.
-        We never write through an existing symlink or change its target. Each
-        unit is published whole (``_publish_new_file``), so a failed write
-        leaves nothing behind for the next retry to mistake for a unit.
+        The repo templates under ``agent/`` are the source of truth: a missing
+        unit is installed, and an installed regular file whose content differs
+        from the template is refreshed in place (then the service is restarted
+        so a changed ``Environment=`` takes effect — this is how a self-update
+        that changed a unit reaches the running worker without an installer
+        re-run). Symlinks — including /dev/null masks and dangling ones — are
+        deliberate operator intent and are never written through or replaced.
+        Each unit is published whole (``_publish_new_file`` for new files,
+        tmp+``os.replace`` for refreshes), so a failed write leaves nothing
+        partial behind for the next retry to mistake for a unit. A file that
+        appears between the pre-write snapshot and the publish is kept as-is.
         """
         # Resolve at call time so tests can redirect systemd's fixed directory.
         if unit_dir is None:
@@ -1497,7 +1503,18 @@ class GenericAgent(BaseSpoke):
         if any(not source.is_file() for source, _ in sources):
             missing = [str(source) for source, _ in sources if not source.is_file()]
             raise FileNotFoundError(f"LLM service-unit template missing: {', '.join(missing)}")
-        # Keep existing service units untouched; only stage missing templates.
+        contents = {source: source.read_bytes() for source, _ in sources}
+        # Snapshot the pre-existing regular files BEFORE any write, so a unit
+        # that lands mid-staging (an operator's file racing the publish) is
+        # never refreshed away in the same pass.
+        pre_existing = {}
+        for source, target in sources:
+            if target.is_symlink() or not target.is_file():
+                continue
+            try:
+                pre_existing[target] = target.read_bytes()
+            except OSError:
+                continue
         # An entry is "missing" only when nothing exists at all (not a file,
         # not a symlink, not a dangling symlink).
         missing_units = [
@@ -1506,14 +1523,49 @@ class GenericAgent(BaseSpoke):
             if not target.exists() and not target.is_symlink()
         ]
         if missing_units:
-            contents = [(target, source.read_bytes()) for source, target in missing_units]
             unit_dir.mkdir(parents=True, exist_ok=True)
-            for target, content in contents:
-                if _publish_new_file(target, content):
+            for source, target in missing_units:
+                if _publish_new_file(target, contents[source]):
                     logger.info("Installed missing LLM service unit %s", target.name)
+        # Refresh drifted units: repo template wins over an installed regular
+        # file whose content differs. Replace atomically, keeping owner/mode.
+        refreshed = []
+        for source, target in sources:
+            current = pre_existing.get(target)
+            if current is None or current == contents[source]:
+                continue
+            try:
+                st = target.stat()
+                tmp = target.with_name(target.name + ".lm-new")
+                tmp.write_bytes(contents[source])
+                os.chmod(tmp, st.st_mode & 0o777)
+                os.chown(tmp, st.st_uid, st.st_gid)
+                os.replace(tmp, target)
+            except OSError as e:
+                logger.warning("Could not refresh LLM service unit %s: %s",
+                               target.name, e)
+                continue
+            refreshed.append(target)
+            logger.info("Refreshed drifted LLM service unit %s from the repo "
+                        "template", target.name)
         # Retry even when files exist: a previous daemon-reload may have failed.
         subprocess.run(["systemctl", "daemon-reload"], check=True,
                        capture_output=True, timeout=30)
+        # A refreshed unit only takes effect once the service restarts.
+        # try-restart is a no-op when the service is not running (the hub
+        # starts the runtime separately via LLM_START_RUNTIME). Best-effort:
+        # the unit file itself is already correct for the next natural restart.
+        for target in refreshed:
+            try:
+                result = subprocess.run(["systemctl", "try-restart", target.name],
+                                        capture_output=True, timeout=120)
+                if result.returncode != 0:
+                    logger.warning("try-restart %s after refresh failed: %s",
+                                   target.name,
+                                   (result.stderr or b"").decode(errors="replace").strip()[-200:])
+            except Exception as e:  # noqa: BLE001
+                logger.warning("try-restart %s after refresh failed: %s",
+                               target.name, e)
 
     def _role_post_install(self, role_name: str) -> None:
         """Module-specific OS config the dedicated installers did, so a loaded
