@@ -13,6 +13,11 @@ Manages a **fleet** of switches/gateways (one spoke → many devices). Per-devic
 
 ## What it does
 
+**pfSense compliance collection** is available through the tenant **Compliance**
+menu using NW-managed inventory and vault-backed SSH. This is a read-only
+adapter, not a general pfSense polling/configuration driver. See
+[Compliance](compliance.md) for evidence, permissions and limitations.
+
 nw manages a **fleet** of switches and gateways from a single spoke — unlike most LM modules (one spoke per target system), one nw spoke can hold many devices (AOS-Switch, AOS-CX, Juniper EX, Aruba/HPE gateway). It logs into each device to pull device info, MAC address tables, ARP tables, and interface lists, then feeds that data into NetBox so the network topology (devices, IPs, MACs, cabling) shows up automatically instead of being hand-entered.
 
 In the WebUI this is the **Network Devices** view (Setup → Network Devices tile for adding/editing devices; the module tile itself reads "Network Devices (nw)"). Live fleet state (reachability, per-device MAC/ARP/interface data) is shown wherever the Network Devices page renders a device row.
@@ -59,6 +64,18 @@ No port served. Per-device transports (chosen by `object_type` + `transport`):
 `src/nw_engine.py` (~1,270 lines — `NwEngine`, `NwDriver` base + `SnmpDriver`/`SshCliDriver`/`RestDriver`, `build_driver`, `_norm_mac`, `_VENDOR_COMMANDS`, `_DEFAULT_TRANSPORT`), `src/transports/{cli_io,rest_io,snmp_io}.py` (lazy-imported so the engine imports cleanly without asyncssh/pysnmp) plus `src/transports/vtscreen.py` (screen-scrape/pager handling) and `src/transports/device_profile.py` (per-vendor profile resolution), `src/nw_scanner.py` (`NwScanner` — the `NW_SCAN` fingerprint/identify engine; TCP-probe + SSH/SNMP identify + optional nmap augment, probe steps injected so it unit-tests without a network), `src/nw_poll_scheduler.py` (`plan_poll_tick` — pure cadence math: interval resolution, first-sight spread, anti-resonance jitter, per-tick dispatch cap), `src/nw_spoke.py`, `src/control_plane.py`, `install_nw.sh`, `API_SPEC.md`.
 
 ## Notable behaviors & gotchas
+
+- **Tenant credential compliance** — Credential Vault → Credential rotation
+  stages new password versions without changing devices. `NW_VERIFY_CREDENTIAL`
+  checks password-only SSH authentication against a pinned host key, newest then
+  previous, with at most two attempts and a five-minute per-device cooldown.
+  It refuses other-tenant devices, API-key checks and missing host pins. A timeout
+  is inconclusive. Verified newer credentials are re-pushed for subsequent NW
+  polling. This does not implement `NW_RUN_CONFIG` or automatic password resets.
+  `NW_RESET_CREDENTIAL` separately supports explicit local-account resets on
+  SSH-managed AOS-CX accounts and named AOS-S managers, with new-login and saved-configuration verification.
+  Other unsaved/concurrent edits block persistence; recovery retains the old
+  vault version. See [Compliance](compliance.md) for the first-release limits.
 
 - **New device types get a Zabbix template** — an SNMP host NW cannot classify (a PDU, a UPS) is grouped by its scrubbed `sys_descr` (addresses and versions dropped). Before each monitoring sync the hub (`monitor_templates.py`) takes up to `monitor_templates_config.max_per_pass` (default 2) types with no decision: the monitoring spoke searches Zabbix (`MON_TEMPLATE_FIND`), the LLM via AppBuilder picks a candidate or writes a new SNMP-only template, the spoke validates and installs it (`MON_TEMPLATE_INSTALL`), and the decision is cached in `global_config.monitor_templates`. The next sync links the template to every host of that type. A failure is cached and retried after 24h. Set `monitor_templates_config.enabled` to `false` to turn it off. A spoke without the new commands answers "unknown command" and the type stays on the generic template.
 - **Driver selection** — `transport=auto` resolves per `object_type` (aos_switch→ssh, cx_switch→rest, ex_switch→ssh, gateway→rest). Unknown `object_type` → driver None, device skipped.

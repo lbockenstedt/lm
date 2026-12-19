@@ -82,6 +82,7 @@ def _ns(hub, cv, *, is_ga=True):
         "_is_global_admin": lambda s: is_ga,
         "_actor": lambda s: "gadmin",
         "_require_reach": lambda s, b: None,
+        "_protect_rotation_ref": lambda bucket, name: None,
         "_body": _fake_body,
     }
 
