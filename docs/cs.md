@@ -5,6 +5,8 @@ keywords: [client, client_offline, collab, cs, dashboard, dhcp_fail, dns_fail, d
 
 # cs — Client Simulation
 
+If OS Updates reports `sudo: unable to change to root gid`, check the standalone `lm-cs` service capability bounds. Re-run the corrected installer during maintenance to replace the root-owned unit; updating Python alone does not change it.
+
 Client Simulation spoke. Repo: `cs`. `module_type = "simulation"`, label "Agent"/"Client Simulator". See [architecture-topology.md](architecture-topology.md).
 
 ## Role & module_type

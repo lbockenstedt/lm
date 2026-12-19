@@ -87,6 +87,21 @@ def test_tenant_node_keys_ignore_id_case_and_never_match_an_unassigned_node():
     assert hub.osu_tenant_node_keys({""}) == set()
 
 
+def test_hosted_role_uses_connected_same_tenant_parent_only():
+    """A role must not compete for its parent's package lock or hide another tenant."""
+    hub = _FakeHub(connections={"base": object(), "role": object()},
+                   module_metadata={"base": {"module_type": "agent", "tenant_id": "Acme"},
+                                    "role": {"module_type": "console", "tenant_id": "acme"}})
+    hub.spoke_parent_map = {"role": "raw-base"}
+    hub._primary_key = lambda key: "base" if key == "raw-base" else key
+    assert [t["id"] for t in hub._osu_targets()] == ["base", "hub"]
+    hub.state.system_state["module_metadata"]["base"]["tenant_id"] = "other"
+    assert {t["id"] for t in hub._osu_targets()} == {"base", "role", "hub"}
+    hub.state.system_state["module_metadata"]["base"]["tenant_id"] = "acme"
+    del hub.active_connections["base"]
+    assert [t["id"] for t in hub._osu_targets()] == ["role", "hub"]
+
+
 def test_targets_skip_an_agent_on_a_spoke_host():
     hub = _FakeHub(
         connections={"spoke-1": object()},
