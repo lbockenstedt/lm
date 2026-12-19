@@ -25,6 +25,12 @@ for LabManager, Aruba Central and Mist. External key dates are declared by the
 tenant administrator, not inferred from vault updates; provider-side rotation
 is not implemented. See [Compliance](compliance.md).
 
+**Compliance → Accounts** uses automation-readable GreenLake identity credentials
+from the selected tenant's vault. Use a bearer token or a generic secret containing
+`client_id`, `client_secret` and `workspace_id`; the Accounts page accepts references
+only. Multiple instances have separate audit policies and shared tenant protections.
+Credential changes require fresh audit/approval before workspace removal.
+
 ### Random password generator
 
 Add/Edit login secrets and rotation staging offer **Generate password**: default

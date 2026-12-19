@@ -3,6 +3,7 @@ import logging
 
 import access
 import compliance
+import instance_vault
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -23,6 +24,67 @@ def register(app, hub, ctx):
                       or access.is_read_only(sess)
                       or tenant not in (sess.get("user", {}).get("tenants") or [])):
             raise HTTPException(403, "An owning tenant admin must initiate the audit")
+
+    async def account_body(request, fields):
+        """Authorize strict account-operation bodies before any vault or vendor access."""
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Invalid JSON request") from None
+        if not isinstance(body, dict) or set(body) != fields:
+            raise HTTPException(400, "Invalid account-compliance request fields")
+        authorize(request, body["tenant"], write=True)
+        if "instance_id" in body and (not isinstance(body["instance_id"], str) or not body["instance_id"]):
+            raise HTTPException(400, "Select an account-audit instance")
+        return body
+
+    @app.get("/tenant/compliance/accounts")
+    async def get_accounts(request: Request, tenant: str = ""):
+        """Read this tenant's cached account report without contacting GreenLake."""
+        authorize(request, tenant)
+        return JSONResponse(hub.account_compliance.report(tenant), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/accounts/instances")
+    async def add_account_instance(request: Request):
+        """Link a tenant's existing vault credential; never accept inline secrets."""
+        body = await account_body(request, {"tenant", "name", "vault_credential"})
+        ref = body["vault_credential"]
+        if (not isinstance(ref, dict) or set(ref) != {"bucket", "name"}
+                or ref["bucket"] != body["tenant"] or not isinstance(ref["name"], str) or not ref["name"]):
+            raise HTTPException(400, "Select a credential in this tenant's vault")
+        record = {"vault_credential": ref}
+        try:
+            await instance_vault.validate_ref(hub, record, ctx._session_user(request),
+                                              is_admin=False, storage_key="compliance_account_instances")
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, "Select a usable automation-readable tenant vault credential") from None
+        instance_vault.strip_inline_secrets(record, "compliance_account_instances")
+        await hub.account_compliance.add(body["tenant"], body["name"], ref)
+        return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/accounts/policy")
+    async def account_policy(request: Request):
+        """Persist protections and explicit approval for future workspace removals."""
+        body = await account_body(request, {"tenant", "instance_id", "period_days",
+                                           "protected_ids", "auto_purge", "confirm_workspace_removal"})
+        if type(body["confirm_workspace_removal"]) is not bool:
+            raise HTTPException(400, "Workspace-removal confirmation must be a boolean")
+        await hub.account_compliance.set_policy(body["tenant"], body["instance_id"], body)
+        return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/accounts/audit")
+    async def account_audit(request: Request):
+        """Collect fresh login evidence only; this action never purges users."""
+        body = await account_body(request, {"tenant", "instance_id"})
+        await hub.account_compliance.audit(body["tenant"], body["instance_id"])
+        return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/accounts/purge")
+    async def purge_accounts(request: Request):
+        """Execute only the named eligible batch explicitly selected by this tenant's admin."""
+        body = await account_body(request, {"tenant", "instance_id", "user_ids"})
+        await hub.account_compliance.purge(body["tenant"], body["instance_id"], body["user_ids"])
+        return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
 
     @app.get("/tenant/compliance")
     async def get_compliance(request: Request, tenant: str = ""):

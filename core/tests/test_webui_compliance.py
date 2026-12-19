@@ -11,7 +11,7 @@ def test_compliance_navigation_and_inventory_are_wired():
     shell = (WEBUI / "index.html").read_text()
     loader = (WEBUI / "js/reports-alerts-security.js").read_text()
     assert "button.id = 'nav-compliance'" in main
-    assert "compliance: ['Overview']" in main
+    assert "compliance: ['Overview', 'Accounts']" in main
     assert "lmViews.compliance(document.getElementById('compliance-content'))" in main
     assert "case 'compliance':" in loader and "VIEW_LOADERS.compliance();" in loader
     assert 'js/views/compliance.js?v=__WEBUI_VERSION__' in shell
