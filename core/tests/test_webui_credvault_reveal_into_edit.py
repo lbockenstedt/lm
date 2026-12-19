@@ -179,6 +179,13 @@ def test_greenlake_oauth_browser_fields_save_and_preserve_clearpass_shape():
         assert page.evaluate("_cvCollectAddValue()") == {
             "client_id": "cp-client", "client_secret": "fake-cp-secret",
         }
+        page.locator("#cv-add-type").select_option("generic")
+        page.locator("#cv-f-key").fill("workspace_id")
+        page.locator("#cv-f-value").fill("vendor-workspace-name")
+        page.locator("#cv-add-psk").fill("fake-bucket-passphrase")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.wait_for_function("saved.length===2")
+        assert page.evaluate("saved[1].value") == {"workspace_id": "vendor-workspace-name"}
         browser.close()
 
 
