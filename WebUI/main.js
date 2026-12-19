@@ -465,6 +465,7 @@ for (const _cls of Object.keys(MODULE_CLASSES)) {
 }
 const VIEW_LABEL = {
     llm: 'LLM',
+    compliance: 'Compliance',
     dashboard: 'Dashboard', setup: 'Setup', settings: 'System', logs: 'Logs', ldap: 'Directory', bugs: 'Bug Report', features: 'Feature Request', templates: 'Template Repo', budget: 'Budget',
 };
 function updateHeaderModule() {
@@ -2292,6 +2293,7 @@ async function refreshModuleCache(moduleKey) {
 
 const VIEW_SUBMENUS = {
     dashboard: ['Overview'],
+    compliance: ['Overview'],
     settings: ['General', 'User Access', 'Cloud', 'Tenant Config', 'Sync', 'Hub Status', 'API Tokens', 'Self-Backup', 'Collab', 'Notifications', 'Icons', 'Diagnostics'],
     logs:     ['logs-hub', 'logs-pxmx', 'logs-opn', 'logs-netbox', 'logs-cppm', 'logs-cs', 'logs-console', 'logs-agents', 'logs-recovery', 'logs-errors', 'logs-bugs', 'logs-features'],
     setup: ['Spokes & Agents', 'Module Management', 'Directory (LDAP)', 'Simulations', 'Remote Console', 'Test Data Feed'],
@@ -4522,6 +4524,16 @@ function _rebuildMainNav(allSpokes, connections) {
         ${(!isAdmin() && isTenantAdmin()) ? _myDevicesNavHtml() : ''}
     `;
     mainNav.querySelector('#nav-llm')?.addEventListener('click', () => setView('llm'));
+    if (isAdmin() || isTenantAdmin()) {
+        const button = document.createElement('button');
+        button.id = 'nav-compliance';
+        button.type = 'button';
+        button.className = 'nav-item w-full text-left p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium';
+        button.textContent = 'Compliance';
+        button.title = 'Tenant compliance evidence for integrated and external systems';
+        button.addEventListener('click', () => setView('compliance'));
+        mainNav.insertBefore(button, mainNav.querySelector('#nav-credvault'));
+    }
 
     // Normalize the nav font size across every item. The admin items (Setup/
     // System/Logs) come from the STATIC index.html (captured via _getNavHtml),
@@ -4830,6 +4842,7 @@ async function setView(viewId) {
     if (viewId === 'credvault' && !(isTenantAdmin() || isAdmin())) {
         return;
     }
+    if (viewId === 'compliance' && !(isTenantAdmin() || isAdmin())) return;
     if (viewId === 'osupdates' && !(isAdmin() || isTenantAdmin())) {
         return;
     }
@@ -4939,6 +4952,7 @@ const lmViews = {};
 
 const VIEW_LOADERS = {
     llm: () => lmViews.llm(document.getElementById('llm-content')),
+    compliance: () => lmViews.compliance(document.getElementById('compliance-content')),
     // dashboard has real per-tenant content (summary tiles + infra status), so it
     // needs a loader too. A tenant switch re-renders through setSubView (not
     // setView, which would reset the active tab), and with no entry here the
@@ -5453,6 +5467,8 @@ function _viewTemplate(viewId) {
 
         case 'llm':
             return `<div id="llm-content"></div>`;
+        case 'compliance':
+            return `<div id="compliance-content"></div>`;
         case 'osupdates':
             return `<div id="osupdates-content"></div>`;
 

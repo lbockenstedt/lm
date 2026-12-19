@@ -2338,6 +2338,8 @@ def create_app(hub):
     hsm_routes.register(app, hub, ctx)
     oci_vault_routes.register(app, hub, ctx)
     cred_vault_routes.register(app, hub, ctx)
+    from routes import compliance as compliance_routes
+    compliance_routes.register(app, hub, ctx)
     notifications_routes.register(app, hub, ctx)
     hub_watchdog_routes.register(app, hub, ctx)
     hub_tls_verify_routes.register(app, hub, ctx)
