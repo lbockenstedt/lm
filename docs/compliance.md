@@ -113,6 +113,8 @@ needs **User view all** permission for complete audits and permission to remove
 workspace users for purge; verify these permissions on the intended workspace.
 Never paste a token into the Accounts page.
 
+**Remove instance** removes the selected LM connection, policy, cached report and local removal history after named confirmation. It never deletes the vault secret, GreenLake users or API keys. Pending vendor removals block it; saved protections must remain on another instance when other connections exist. It waits for in-flight work and stops future scheduled work for the removed connection.
+
 New instances are **audit only**. **Audit now** reads all bounded pages of users
 and GreenLake's reported `lastLogin`, without removing anyone. Reports render
 from the persisted tenant cache; refreshing the page does not query GreenLake.
@@ -180,6 +182,7 @@ not merely change their local passwords.
 - `POST /tenant/compliance/keys`: `{tenant, provider, name, vault_name, issued_at, expires_at}`.
 - `GET /tenant/compliance/accounts?tenant=<selected tenant>`: cached account reports.
 - `POST /tenant/compliance/accounts/instances`: `{tenant, name, vault_credential: {bucket, name}}`.
+- `POST /tenant/compliance/accounts/instances/remove`: `{tenant, instance_id, instance_name, confirm_remove: true}`; local connection removal only.
 - `POST /tenant/compliance/accounts/policy`: `{tenant, instance_id, period_days, protected_ids, auto_purge, confirm_workspace_removal}`.
 - `POST /tenant/compliance/accounts/audit`: `{tenant, instance_id}`; read-only collection.
 - `POST /tenant/compliance/accounts/purge`: `{tenant, instance_id, user_ids}`; named approved batch.

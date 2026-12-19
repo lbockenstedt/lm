@@ -280,6 +280,41 @@ class AccountCompliance:
                 raise
         return record["id"]
 
+    async def remove_instance(self, tenant, identifier, name, confirmed):
+        """Remove only a confirmed local connection, never its vault secret or vendor records."""
+        self.instance(tenant, identifier)
+        if confirmed is not True or not isinstance(name, str):
+            raise HTTPException(400, "Confirm the named instance removal")
+        # Wait for collection/removal work, then serialize against policy changes.
+        async with self.operations.setdefault(identifier, asyncio.Lock()):
+            async with self.policy_lock:
+                record = self.instance(tenant, identifier)
+                if name != record["name"]:
+                    raise HTTPException(409, "Instance name changed; reload and confirm again")
+                if any(h["outcome"] == "pending" for field in ("history", "credential_history")
+                       for h in record.get(field, [])):
+                    raise HTTPException(409, "Resolve pending vendor removals before removing this instance")
+                # Removing a connection must not silently unprotect a sibling's targets.
+                siblings = [r for r in self.instances(tenant) if r["id"] != identifier]
+                for field, key in (("protected", "username"), ("protected_credentials", "client_id")):
+                    remaining = {(p["id"], p[key].casefold() if key == "username" else p[key])
+                                 for r in siblings for p in r.get(field, [])}
+                    if siblings and any(
+                            (p["id"], p[key].casefold() if key == "username" else p[key]) not in remaining
+                            for p in record.get(field, [])):
+                        raise HTTPException(
+                            409, "Save this instance's protections on a remaining instance before removing it")
+                records = self.hub.state.system_state["global_config"][STORE]
+                position = records.index(record)
+                records.pop(position)
+                try:
+                    await self.save()
+                except HTTPException:
+                    records.insert(position, record)
+                    raise
+            self.cache.get(tenant, {}).pop(identifier, None)
+            self.cache_file(tenant).schedule_save()
+
     async def set_policy(self, tenant, identifier, body):
         """Save explicit exemptions and bind removal approval to a complete fresh audit."""
         # Reject coerced booleans, arbitrary account IDs and unbounded selections.
