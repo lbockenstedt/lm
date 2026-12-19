@@ -128,7 +128,8 @@ def test_account_protection_controls_and_named_purge(hub_url_and_session):
             page = context.new_page()
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.route("**/tenant/compliance/accounts*", respond)
+            # Match nested policy/purge paths too; a single * stops at '/'.
+            page.route("**/tenant/compliance/accounts**", respond)
             page.goto(base + "/")
             page.wait_for_function(APP_READY)
             page.evaluate("""() => {
