@@ -26,6 +26,15 @@ MAX_USERS = 10000
 BATCH_SIZE = 100
 
 
+class GreenLakeRequestError(HTTPException):
+    """Expose only a numeric HTTP failure, never a vendor body or credential."""
+
+    def __init__(self, method, status, detail=None):
+        """Keep the existing sanitized API error while allowing definite-rejection handling."""
+        super().__init__(502, detail or f"GreenLake {method} failed (HTTP {status})")
+        self.vendor_status = status
+
+
 def login_time(value):
     """Accept only an explicit timezone-aware vendor login timestamp."""
     if not isinstance(value, str) or not value:
@@ -79,6 +88,7 @@ class GreenLakeUsers:
         """Build a renewable workspace OAuth client or use a vaulted bearer token."""
         self.client = client
         self.throttle = throttle
+        self.resource_url = USERS_URL
         self.oauth = None
         # Resolve only supported vaulted authentication shapes, never a caller-supplied URL.
         self.token = next((credential[k] for k in ("access_token", "api_key", "apikey", "token", "key")
@@ -103,7 +113,7 @@ class GreenLakeUsers:
                 token = await self.oauth._ensure_token(self.client) if self.oauth else self.token
                 await self.throttle()
                 response = await self.client.request(
-                    method, USERS_URL + ("/" + identifier if identifier else ""),
+                    method, self.resource_url + ("/" + identifier if identifier else ""),
                     headers={"Authorization": "Bearer " + token}, **kwargs)
             except httpx.HTTPStatusError as exc:
                 raise HTTPException(
@@ -122,7 +132,7 @@ class GreenLakeUsers:
                     detail += (". Check this client's access to the selected GreenLake workspace."
                                if self.oauth else ". Use a current GreenLake access token or a vaulted "
                                "client ID, client secret and workspace ID; a client ID alone is not a bearer token.")
-                raise HTTPException(502, detail)
+                raise GreenLakeRequestError(method, response.status_code, detail)
             if len(response.content) > 2 * 1024 * 1024:
                 raise HTTPException(502, "Oversized GreenLake response")
             if response.content:
