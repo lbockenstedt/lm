@@ -113,6 +113,19 @@ def test_invalid_branch_is_still_rejected_before_any_resync_logic():
     assert hub.state.system_state["global_config"]["global_branch"] == "main"
 
 
+def test_global_setup_cannot_read_or_replace_tenant_removal_approvals():
+    """Even a global administrator cannot bypass tenant-only account-policy consent."""
+    key = "compliance_account_instances"
+    policy = [{"tenant_id": "t1", "auto_purge": True, "approved_fingerprint": "private-approval"}]
+    c, hub = _build({key: policy, "some_other_key": "value"})
+    assert c.get("/setup/config").json() == {"global_config": {"some_other_key": "value"}}
+    rejected = c.post("/setup/config", json={"config": {key: []}})
+    assert rejected.status_code == 400
+    assert hub.state.system_state["global_config"][key] == policy
+    assert c.post("/setup/config", json={"config": {"some_other_key": "updated"}}).status_code == 200
+    assert hub.state.system_state["global_config"][key] == policy
+
+
 def test_resync_uses_force_true_and_does_not_force_spokes():
     """Matches the manual 'Update now' button's git-level urgency (force=True,
     bypass the pull-side maintenance-window gate) without also forcing an

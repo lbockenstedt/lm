@@ -90,6 +90,76 @@ def test_every_view_renders_without_js_errors(hub_url_and_session):
     assert not failures, "WebUI errors:\n" + "\n".join(failures)
 
 
+def test_account_protection_controls_and_named_purge(hub_url_and_session):
+    """Click the real Accounts form; intercept every account API call without deleting users."""
+    base, token = hub_url_and_session
+    data = {"vault_names": ["identity"], "instances": [{
+        "id": "instance", "name": "Test workspace", "vault_name": "identity",
+        "period_days": 90, "auto_purge": False, "approval_current": True,
+        "protected": [{"id": "admin", "username": "admin@example.invalid"}],
+        "users": [{"id": "admin", "username": "admin@example.invalid", "status": "protected"},
+                  {"id": "old", "username": "old@example.invalid", "status": "inactive"},
+                  {"id": "other", "username": "other@example.invalid", "status": "inactive"}],
+        "counts": {}, "history": [], "error": "",
+    }]}
+    writes = []
+    def respond(route):
+        """Return fixture metadata only and capture exact submitted account IDs."""
+        body = route.request.post_data_json if route.request.method == "POST" else None
+        instance = data["instances"][0]
+        if body:
+            writes.append((route.request.url.rsplit("/", 1)[-1], body))
+            if "protected_ids" in body:
+                instance["auto_purge"] = body["auto_purge"]
+                instance["protected"] = [{"id": u["id"], "username": u["username"]}
+                                         for u in instance["users"] if u["id"] in body["protected_ids"]]
+                for user in instance["users"]:
+                    user["status"] = "protected" if user["id"] in body["protected_ids"] else "inactive"
+            else:
+                instance["history"] = [{"id": "other", "username": "other@example.invalid",
+                                        "outcome": "pending", "actor": "Tenant administrator", "at": 1}]
+                instance["users"][-1]["status"] = "unknown"
+        route.fulfill(json=data)
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.route("**/tenant/compliance/accounts*", respond)
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("""() => {
+                currentTenant = 't1';
+                currentUser = {permissions: {role: 'tenant_admin'}};
+                currentView = 'compliance'; currentSubView = 'Accounts';
+                const root = document.createElement('section');
+                root.id = 'account-test-root';
+                root.style.cssText = 'position:fixed;inset:100px 10px 10px 250px;overflow:auto;background:white;z-index:9999';
+                document.body.append(root);
+                lmViews.complianceAccounts(root);
+            }""")
+            root = page.locator("#account-test-root")
+            root.get_by_label("old@example.invalid", exact=True).check()
+            assert root.get_by_role("button", name="Audit now", exact=True).is_disabled()
+            root.get_by_label("Enable automatic purge", exact=True).check()
+            assert root.get_by_role("button", name="Save policy", exact=True).is_disabled()
+            root.get_by_label("I approve workspace removal", exact=False).check()
+            root.get_by_role("button", name="Save policy", exact=True).click()
+            purge = root.get_by_role("button", name="Purge named batch now", exact=True)
+            purge.wait_for()
+            page.wait_for_function("!document.querySelector('#account-test-root [data-action=purge]').disabled")
+            purge.click()
+            root.get_by_role("cell", name="pending", exact=True).wait_for()
+            assert writes[0][0] == "policy" and writes[0][1]["protected_ids"] == ["admin", "old"]
+            assert writes[1] == ("purge", {"tenant": "t1", "instance_id": "instance", "user_ids": ["other"]})
+            assert not errors
+        finally:
+            browser.close()
+
+
 def test_uuid_check_sees_visible_text_only():
     """visible_uuids flags ids a user can read, not ones kept in attributes or hidden nodes."""
     from webui_walk import visible_uuids

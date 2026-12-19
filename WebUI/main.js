@@ -2303,7 +2303,7 @@ async function refreshModuleCache(moduleKey) {
 
 const VIEW_SUBMENUS = {
     dashboard: ['Overview'],
-    compliance: ['Overview'],
+    compliance: ['Overview', 'Accounts'],
     settings: ['General', 'User Access', 'Cloud', 'Tenant Config', 'Sync', 'Hub Status', 'API Tokens', 'Self-Backup', 'Collab', 'Notifications', 'Icons', 'Diagnostics'],
     logs:     ['logs-hub', 'logs-pxmx', 'logs-opn', 'logs-netbox', 'logs-cppm', 'logs-cs', 'logs-console', 'logs-agents', 'logs-recovery', 'logs-errors', 'logs-bugs', 'logs-features'],
     setup: ['Spokes & Agents', 'Module Management', 'Directory (LDAP)', 'Simulations', 'Remote Console', 'Test Data Feed'],
@@ -4978,7 +4978,9 @@ const lmViews = {};
 
 const VIEW_LOADERS = {
     llm: () => lmViews.llm(document.getElementById('llm-content')),
-    compliance: () => lmViews.compliance(document.getElementById('compliance-content')),
+    compliance: () => currentSubView === 'Accounts'
+        ? lmViews.complianceAccounts(document.getElementById('compliance-content'))
+        : lmViews.compliance(document.getElementById('compliance-content')),
     // dashboard has real per-tenant content (summary tiles + infra status), so it
     // needs a loader too. A tenant switch re-renders through setSubView (not
     // setView, which would reset the active tab), and with no entry here the
