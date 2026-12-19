@@ -137,6 +137,34 @@ def test_payload_logging_only_redacts_when_debug_enabled(monkeypatch, caplog):
         hub.assert_clean()
 
 
+def test_credential_rotation_request_and_response_are_fully_redacted(caplog):
+    """Rotation payloads can contain passwords nested in lists or replies."""
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger=main.logger.name)
+    for command in ("NW_VERIFY_CREDENTIAL", "NW_RESET_CREDENTIAL"):
+        caplog.clear()
+        hub = _Hub()
+        request = {"candidates": [{"credential": {"password": "request-sentinel"}}]}
+        reply = {"details": [{"value": "response-sentinel"}], "status": "SUCCESS"}
+
+        async def reply_inside_send(msg):
+            """Deliver a reply through the real reply router."""
+            await hub.deliver(msg.header.message_id, data=reply)
+
+        hub.on_send = reply_inside_send
+        result = asyncio.run(hub.request_response("spoke-1", command, request, timeout=5))
+        assert hub.sent[0].payload.data == request == {
+            "candidates": [{"credential": {"password": "request-sentinel"}}]}
+        assert result["payload"]["data"] == reply == {
+            "details": [{"value": "response-sentinel"}], "status": "SUCCESS"}
+        assert "Request:" in caplog.text and "Response:" in caplog.text
+        assert caplog.text.count("<redacted>") >= 2
+        assert "request-sentinel" not in caplog.text
+        assert "response-sentinel" not in caplog.text
+        hub.assert_clean()
+
+
 def test_reply_wakes_waiter_immediately():
     hub = _Hub()
 
