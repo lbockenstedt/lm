@@ -230,6 +230,19 @@ def test_spoke_pool_field_persists_through_add_and_update():
     assert stored["spoke_pool"] == ["spokeA", "spokeB", "spokeC"]
 
 
+def test_tenant_spoke_mirror_cannot_change_agent_firewalls():
+    """The spoke setup mirror must not bypass SNMP agent or vault validation."""
+    c, hub, holder = _build()
+    holder.current = _sess(tenants=["acme"], tenant_id="acme")
+    fw = {"id": "edge", "name": "Edge", "model": "juniper", "tenant_id": "acme"}
+    hub.state.system_state["global_config"]["firewalls"] = [fw]
+    path = "/tenant/devices/firewalls"
+    assert c.post(path, json={"firewall": fw}).status_code == 403
+    assert c.put(path + "/edge", json={"config": {"model": "opnsense"}}).status_code == 403
+    assert c.delete(path + "/edge").status_code == 403
+    assert not hub.sent
+
+
 def test_tenant_firewall_save_pushes_the_whole_list_and_clears_the_old_spoke():
     """Tenant Devices → Firewalls goes through the same full-list push as
     Setup: editing one box of a pair sends both, and moving the last box off a

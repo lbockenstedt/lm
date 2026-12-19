@@ -2597,6 +2597,10 @@ class GenericAgent(BaseSpoke):
         if cmd == "GET_VERSION":
             return {"status": "SUCCESS", "version": self.get_version()}
 
+        if cmd == "AGENT_FIREWALL_SNMP":
+            from firewall_snmp import poll_firewall
+            return await poll_firewall(data)
+
         # ── Generic dumb-executor primitives ────────────────────────────────
         # The Agent runs whatever the spoke tells it — no product knowledge. The
         # spoke holds the logic; these are the hands. RUN_COMMAND (allowlist, or

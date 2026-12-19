@@ -1,1 +1,2 @@
 websockets
+pysnmp>=7.1.38,<8  # Read-only SNMPv3 authPriv on the selected local agent

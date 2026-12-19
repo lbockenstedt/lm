@@ -4073,11 +4073,15 @@ async function loadOpnsenseManagement() {
 
     container.innerHTML = `<div class="py-12 text-center text-slate-500 animate-pulse">Fetching ${subMenu} data…</div>`;
 
-    const firewalls = await _ensureFirewalls();
+    const tenant = currentTenant;
+    const inventory = await _ensureFirewalls();
+    if (tenant !== currentTenant || currentSubView !== subMenu || currentView !== 'opnsense') return;
+    const firewalls = ['Overview', 'Interfaces'].includes(subMenu) ? inventory : _opnFirewalls;
     if (firewalls.length === 0) {
         const _actions = document.getElementById('top-nav-actions');
         if (_actions) _actions.innerHTML = '';
-        container.innerHTML = `<div class="py-12 text-center text-slate-500 italic">No firewalls configured. Add one in Setup → Firewalls.</div>`;
+        container.textContent = inventory.length ? 'Read-only SNMP firewalls support Overview and Interfaces only.'
+            : 'No firewalls configured. Add one in Setup → Firewalls.';
         return;
     }
 
@@ -4129,6 +4133,7 @@ async function loadOpnsenseManagement() {
                         new Error(body.detail || `${r.status} ${r.statusText}`))))
                 .then(data => ({ fw, data }))
         ));
+        if (tenant !== currentTenant || currentSubView !== subMenu || currentView !== 'opnsense') return;
         const extractItems = data => {
             if (Array.isArray(data)) return data;
             if (data && typeof data === 'object') {
@@ -4143,7 +4148,7 @@ async function loadOpnsenseManagement() {
         results.forEach(res => {
             if (res.status === 'fulfilled') {
                 const fwItems = extractItems(res.value.data).map(it => ({
-                    ...it, _fwId: res.value.fw.id, firewall: res.value.fw.name || res.value.fw.id
+                    ...it, _snmp: isSnmpFirewall(res.value.fw), _fwId: res.value.fw.id, firewall: res.value.fw.name || res.value.fw.id
                 }));
                 items = items.concat(fwItems);
             } else {
@@ -4208,7 +4213,8 @@ async function loadOpnsenseManagement() {
         } else if (subMenu === 'DNS Records') {
             filteredItems = items.filter(item => itemInTenantPrefixes(item, ['ip', 'value']));
         } else if (subMenu === 'Interfaces') {
-            filteredItems = items.filter(item => itemInTenantPrefixes(item, ['ip', 'ipaddr']));
+            // Direct SNMP rows have no IP; the hub restricts them to the owning tenant.
+            filteredItems = items.filter(item => item._snmp || itemInTenantPrefixes(item, ['ip', 'ipaddr']));
         }
 
         const showDelete = writable.includes(subMenu);
