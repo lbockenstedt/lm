@@ -89,6 +89,12 @@ def test_redact_fully_redacts_password_and_console_config():
     assert _redact("NETBOX_RESET_ADMIN_PASSWORD", {"new": "pw"}) == {"<redacted>": True}
 
 
+def test_royal_broker_payloads_are_fully_redacted():
+    """Broker challenges and device credentials must not reach debug logs."""
+    for command in ("ROYAL_SSH_REQUEST", "ROYAL_SSH_CREDENTIAL"):
+        assert _redact(command, {"nested": [{"value": "marker"}]}) == {"<redacted>": True}
+
+
 def test_redact_drops_secret_from_nested_result():
     out = _redact("CS_TOKEN_RESULT", {"result": {"token": "t", "secret": "s"}, "ok": True})
     assert out == {"result": {}, "ok": True}

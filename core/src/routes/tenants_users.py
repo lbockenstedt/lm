@@ -698,6 +698,10 @@ def register(app, hub, ctx):
                 if tenant_id is None or not str(tenant_id).strip():
                     raise HTTPException(status_code=400, detail="Missing tenant_id")
                 config = data.get("config", {})
+                if not isinstance(config, dict):
+                    raise HTTPException(status_code=400, detail="Tenant config must be an object")
+                if "royal_sync" in config:
+                    raise HTTPException(status_code=400, detail="Use Royal SSH settings to change royal_sync")
                 _check_shared_access(config)
                 tenant_id = hub.state.tenant_key(tenant_id) or tenant_id
                 before = _sharing(hub)
@@ -1472,7 +1476,11 @@ def register(app, hub, ctx):
         try:
             # Read the requested config changes.
             data = await request.json()
-            config = data.get("config", {}) or {}
+            config = data.get("config", {})
+            if not isinstance(config, dict):
+                raise HTTPException(status_code=400, detail="Tenant config must be an object")
+            if "royal_sync" in config:
+                raise HTTPException(status_code=400, detail="Use Royal SSH settings to change royal_sync")
             async with api_tokens.principal_change(hub):
                 if api_tokens._durable_enabled:
                     sess, tenant = _ta_gate(request, tenant)

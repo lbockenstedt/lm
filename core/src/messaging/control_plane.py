@@ -42,11 +42,11 @@ import gc
 # Frame signing and encryption helpers (package or bare-module layout).
 try:
     from ..security.signer import MessageSigner, encode_frame, split_frame
-    from ..security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER,
+    from ..security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER, REQUIRED_ENCRYPTION_TYPES,
                                          encryption_enabled, is_encrypted, wrap, unwrap)
 except ImportError:  # imported off a stale path (messaging.* top-level, no repo root on sys.path)
     from security.signer import MessageSigner, encode_frame, split_frame  # type: ignore
-    from security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER,
+    from security.frame_crypto import (ENCRYPTED_TYPES, ENC_MARKER, REQUIRED_ENCRYPTION_TYPES,
                                        encryption_enabled, is_encrypted, wrap, unwrap)  # type: ignore
 # Raised when an encrypted frame fails to decrypt.
 from cryptography.exceptions import InvalidTag
@@ -854,6 +854,16 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
         waiter future. The frame is signed via the same path as ``send_to_hub``
         so the hub's approved-sender check succeeds.
         """
+        return await self._request_to_hub(req_type, data, timeout, "HUB_REQUEST")
+
+    async def request_royal_ssh(self, data: Dict[str, Any],
+                                timeout: float = 10.0) -> Dict[str, Any]:
+        """Register a Royal challenge over mandatory encrypted transport and await its acknowledgement."""
+        return await self._request_to_hub("ROYAL_SSH_REQUEST", data, timeout, "ROYAL_SSH_REQUEST")
+
+    async def _request_to_hub(self, req_type: str, data: Dict[str, Any],
+                              timeout: float, frame_type: str) -> Dict[str, Any]:
+        """Send a correlated request and wait for its signed hub response."""
         # Need a live hub connection.
         ws = self._hub_ws
         # Skip when not connected.
@@ -870,7 +880,7 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
             "header": {"message_id": corr_id,
                        "timestamp": round(time.time(), 6),
                        "sender_id": self.spoke_id, "destination_id": "hub"},
-            "payload": {"type": "HUB_REQUEST", "data": {"type": req_type, **(data or {})}},
+            "payload": {"type": frame_type, "data": {"type": req_type, **(data or {})}},
         }
         # Send it.
         try:
@@ -2181,9 +2191,20 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
                 # Cancel any running command handlers.
                 for _t in list(cmd_tasks):
                     _t.cancel()
+                await self._notify_modules_hub_disconnect()
                 await asyncio.gather(
                     _lr_task, _hh_task, *_extra_tasks,
                     *list(cmd_tasks), return_exceptions=True)
+
+    async def _notify_modules_hub_disconnect(self):
+        """Stop module resources which must not survive hub disconnection."""
+        for module in tuple(self.modules.values()):
+            handler = getattr(module, "on_hub_disconnect", None)
+            if handler is not None:
+                try:
+                    await handler()
+                except Exception as exc:  # noqa: BLE001 - continue notifying other modules
+                    logger.error("Hub disconnect cleanup failed (%s)", type(exc).__name__)
 
     def _heartbeat_thread_target(self, websocket, loop, stop_event) -> None:
         """Dedicated OS thread driving the 30s spoke heartbeat, independent of
@@ -3896,6 +3917,19 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
         if isinstance(msg, dict):
             # Only encrypt when the hub supports it and we have a key.
             payload = msg.get("payload")
+            ptype = payload.get("type") if isinstance(payload, dict) else None
+            required = isinstance(ptype, str) and ptype in REQUIRED_ENCRYPTION_TYPES
+            if isinstance(payload, dict) and payload.get("type") == "AGENT_RELAY_UP":
+                data = payload.get("data")
+                original = data.get("original_payload") if isinstance(data, dict) else None
+                nested = original.get("payload") if isinstance(original, dict) else None
+                nested_type = nested.get("type") if isinstance(nested, dict) else None
+                if isinstance(nested_type, str) and nested_type in REQUIRED_ENCRYPTION_TYPES:
+                    raise ValueError("Royal broker frames cannot use agent relay")
+            if required and (not getattr(self, "hub_enc_capable", False)
+                             or not self.secret or not self.signer or not encryption_enabled()
+                             or is_encrypted(payload)):
+                raise ConnectionError("Royal broker requires encrypted hub transport")
             # Check that encryption applies.
             if (isinstance(payload, dict) and getattr(self, "hub_enc_capable", False)
                     and self.secret and encryption_enabled()):
@@ -3912,6 +3946,8 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
                     if (isinstance(inner, dict)
                             and inner.get("type") in ENCRYPTED_TYPES):
                         wrap(self.secret, inner)
+            if required and not is_encrypted(payload):
+                raise ConnectionError("Royal broker frame was not encrypted")
         # Sign and serialize.
         return encode_frame(self.signer, msg)
 
@@ -3971,6 +4007,11 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
         # malformed b64/JSON → InvalidTag or ValueError), is dropped — ciphertext
         # is never dispatched. Plaintext/legacy frames pass through untouched.
         _payload = msg.get("payload", {})
+        if (isinstance(_payload, dict) and isinstance(_payload.get("type"), str)
+                and _payload["type"] in REQUIRED_ENCRYPTION_TYPES
+                and (not has_key or not sig or not is_encrypted(_payload))):
+            logger.warning("Dropping unauthenticated or unencrypted Royal broker frame")
+            return None, False
         # Encrypted payload: we need the key to read it.
         if is_encrypted(_payload):
             # No key yet: buffer the frame for replay (or drop it).
