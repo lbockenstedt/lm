@@ -147,11 +147,13 @@ def test_enforced_rights_are_stable():
     # The group editor + resolver share this list; guard against accidental
     # drift. dns/dhcp/firewall/nac/ldap/pxmx/henet/reports each became their
     # own permission-gated module (dns/dhcp/firewall used to ride on ``ipam``),
-    # so adding one here is deliberate -- but dropping one silently un-gates a
-    # module, which is what this guard is for.
+    # and budget joined with the budget module's RBAC phase, so adding one
+    # here is deliberate -- but dropping one silently un-gates a module,
+    # which is what this guard is for.
     assert set(ENFORCED_RIGHTS) == {
         "cs", "nw", "ipam", "le", "console", "console_write", "firewall",
-        "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit"}
+        "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit",
+        "budget"}
     # No duplicates -- the editor renders one checkbox per entry.
     assert len(ENFORCED_RIGHTS) == len(set(ENFORCED_RIGHTS))
 
@@ -164,3 +166,24 @@ def test_module_rights_are_a_subset_of_enforced_rights():
     assert set(MODULE_RIGHTS) < set(ENFORCED_RIGHTS)
     assert "edit" not in MODULE_RIGHTS
     assert "console_write" not in MODULE_RIGHTS
+
+
+# ── budget_admin + tenant_admin orthogonality ────────────────────────────────────
+
+def _hub_both_admins():
+    """Hub where a user holds BOTH budget_admin AND tenant_admin."""
+    return _FakeHub({
+        "budget": {"name": "Budget", "permissions": {"budget_admin": True}},
+        "tadm":   {"name": "TenantAdmin", "permissions": {"role": "tenant_admin"}},
+    })
+
+
+def test_budget_admin_and_tenant_admin_orthogonal():
+    """User with BOTH budget_admin AND tenant_admin keeps BOTH flags."""
+    eff = resolve_effective_permissions(
+        _hub_both_admins(),
+        {"groups": ["budget", "tadm"]},
+    )
+    assert eff.get("budget_admin") is True
+    assert eff.get("role") == "tenant_admin"
+    assert "admin" not in eff

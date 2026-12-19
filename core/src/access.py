@@ -64,10 +64,10 @@ _PREFIX_FAIL_TTL = 60
 # (Certificates) has no IP column — it attributes a cert to a tenant by resolving
 # its SANs through the internal DNS A-records (see net_services._filter_le_certs) —
 # so it defaults OFF (best-effort, opt-in).
-_FILTER_MODULES = ("nac", "firewall", "netbox", "dhcp", "dns", "cs", "hypervisor", "nw", "le", "console")
+_FILTER_MODULES = ("nac", "firewall", "netbox", "dhcp", "dns", "cs", "hypervisor", "nw", "le", "console", "budget")
 _FILTER_DEFAULTS = {"nac": True, "firewall": True, "netbox": True,
                             "dhcp": True, "dns": False, "cs": False, "hypervisor": True,
-                            "nw": True, "le": False, "console": True}
+                            "nw": True, "le": False, "console": True, "budget": True}
 
 # Firewall endpoint → filter spec. "rules" uses the strict source/destination
 # check (with OPNsense alias expansion); the field-based endpoints filter on
@@ -812,14 +812,14 @@ def session_user(sessions: dict, request: "Request"):
 # editors and the effective-permission union operate over this set (plus the
 # admin flag). Kept here so the UI, routes, and resolver agree on one list.
 ENFORCED_RIGHTS = ("cs", "nw", "ipam", "le", "console", "console_write",
-                   "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit")
+                   "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit", "budget")
 # Module ACCESS rights (menu + API visibility). Each gates one module's nav +
 # API namespace; a user needs the right (or admin/tenant-admin, which auto-pass)
 # to see/reach it. cs is included but the Simulations module keeps its own
 # tenant model. ``edit`` is NOT here — it is the cross-module write tier (see
 # has_edit_access), not a module.
 MODULE_RIGHTS = ("cs", "nw", "ipam", "le", "console",
-                 "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports")
+                 "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "budget")
 
 
 def resolve_effective_permissions(hub, user_record: dict) -> dict:
@@ -840,6 +840,11 @@ def resolve_effective_permissions(hub, user_record: dict) -> dict:
     (``check_tenant_access``/``filter_session``), so it carries no ``admin``
     flag and ``is_admin`` stays False for the tier.
 
+    Special case: budget_admin is a GLOBAL role (not tenant-scoped). The first
+    budget_admin is the existing admin@orange-tme.com account, granted at first
+    run/install. Global admins implicitly pass all budget_admin gates.
+    budget_admin can approve their own requests (no recusal rule).
+
     Returns a fresh flat ``{right: True}`` dict suitable to drop straight into
     ``sess["user"]["permissions"]`` — so all existing middleware/frontend gates
     keep working unchanged. Never mutates the stored record."""
@@ -854,10 +859,11 @@ def resolve_effective_permissions(hub, user_record: dict) -> dict:
     eff: dict = {}
     is_adm = False
     is_tadm = False
+    is_budget_admin = False
 
     def _absorb(perms: dict):
         """OR one permissions dict into the result, noting admin / tenant-admin flags."""
-        nonlocal is_adm, is_tadm
+        nonlocal is_adm, is_tadm, is_budget_admin
         for k, v in (perms or {}).items():
             if k == "role":
                 if v == "admin":
@@ -873,6 +879,10 @@ def resolve_effective_permissions(hub, user_record: dict) -> dict:
                 if v:
                     is_tadm = True
                 continue
+            if k == "budget_admin":  # GLOBAL role, not tenant-scoped
+                if v:
+                    is_budget_admin = True
+                continue
             if v:  # only True grants; a False in one source never revokes another
                 eff[k] = True
 
@@ -887,12 +897,19 @@ def resolve_effective_permissions(hub, user_record: dict) -> dict:
     if is_adm:
         eff["admin"] = True
         eff["role"] = "admin"
-    elif is_tadm:
-        eff["role"] = "tenant_admin"
-        # No "admin" flag — is_admin() stays False so every system-wide gate
-        # (/setup, /admin, _ADMIN_API_PREFIXES, fleet, aggregates, user/tenant
-        # mgmt) keeps blocking the tier. Tenant confinement (check_tenant_access
-        # + filter_session, deny-by-default since 21d483e) does the scoping.
+        # Global admins implicitly pass all budget_admin gates
+        eff["budget_admin"] = True
+    else:
+        if is_budget_admin:
+            eff["budget_admin"] = True
+        if is_tadm:
+            eff["role"] = "tenant_admin"
+        # budget_admin is a global role but NOT a full admin
+        # They can do anything in the budget module including self-approval
+        # but cannot access /setup/* or other admin-only endpoints
+        # When BOTH budget_admin and tenant_admin are granted, both flags
+        # coexist: eff["budget_admin"]=True AND eff["role"]="tenant_admin"
+        # with NO "admin" flag so is_admin() stays False.
     return eff
 
 
