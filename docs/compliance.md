@@ -173,6 +173,44 @@ for those targets: Central can overwrite a local change. That follow-up must
 update the controlling configuration and verify convergence on the devices,
 not merely change their local passwords.
 
+## GreenLake API credentials
+
+**Compliance → API Credentials** reuses the vault-linked connections configured
+in **Accounts**. Page opening and **Refresh report** read cached metadata only;
+**Inventory now** explicitly collects credentials. A background read-only cycle
+refreshes inventory daily. GreenLake returns credentials visible to the selected
+connection, not necessarily every user's keys. Creation and update dates are
+metadata, not evidence of last use. There is no automatic age-based deletion.
+
+The connection needs GreenLake **Workspace View** permission for inventory and
+**Workspace Delete** for deletion. To permit deletion, every Accounts connection
+in this tenant must have available, identifiable workspace OAuth credentials
+(`client_id`, `client_secret`, `workspace_id`). Opaque bearer tokens support
+read-only inventory but cannot identify the automation clients that must be
+protected. Keys associated with a different workspace are not deletable; this
+release does not add MSP tenant filtering.
+
+Save critical integrations under **Protected API credentials**. Protections
+match credential ID or client ID, apply across this tenant's connections and
+survive renames or temporarily missing rows. Identifiable Accounts connection
+clients are protected automatically; protect other integrations explicitly.
+These protections are separate from protected
+user accounts: reliable ownership mapping is not available.
+
+Deletion is manual, one named credential at a time, with explicit confirmation
+that dependent integrations may stop. It requires a complete inventory no more
+than five minutes old, unchanged vault credentials, and a fresh provider check.
+A durable intent is saved before sending the single DELETE request. Confirmed
+absence from the same connection's credential inventory records deletion;
+token invalidation timing is not proven by that check.
+
+Inspect **Deletion history** after every attempt. A definite provider rejection
+is recorded as `rejected`; an uncertain request or failed verification remains
+`pending` and blocks retry through every connection in this tenant. A later
+complete inventory can reconcile absence only under the same source client and
+workspace. No request is automatically retried. This feature neither creates,
+resets nor rotates keys, and does not manage Classic Central tokens.
+
 ## API
 
 - `GET /tenant/compliance?tenant=<selected tenant>`: cached report and metadata.
@@ -183,6 +221,10 @@ not merely change their local passwords.
 - `POST /tenant/compliance/accounts/policy`: `{tenant, instance_id, period_days, protected_ids, auto_purge, confirm_workspace_removal}`.
 - `POST /tenant/compliance/accounts/audit`: `{tenant, instance_id}`; read-only collection.
 - `POST /tenant/compliance/accounts/purge`: `{tenant, instance_id, user_ids}`; named approved batch.
+- `GET /tenant/compliance/credentials?tenant=<selected tenant>`: cached credential reports.
+- `POST /tenant/compliance/credentials/audit`: `{tenant, instance_id}`; read-only inventory.
+- `POST /tenant/compliance/credentials/protection`: `{tenant, instance_id, protected_ids}`.
+- `POST /tenant/compliance/credentials/delete`: `{tenant, instance_id, credential_id, credential_name, confirm_integration_impact: true}`; one explicitly confirmed credential.
 
 Dates are UTC epoch seconds or `null`. Collection and key-metadata writes
 require an owning, non-read-only tenant administrator.

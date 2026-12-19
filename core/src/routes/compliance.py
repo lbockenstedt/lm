@@ -94,6 +94,35 @@ def register(app, hub, ctx):
         return JSONResponse(compliance.report(hub, tenant, sess.get("user_id")),
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/tenant/compliance/credentials")
+    async def get_credentials(request: Request, tenant: str = ""):
+        """Read only this tenant's cached public API-credential inventory."""
+        authorize(request, tenant)
+        return JSONResponse(hub.credential_compliance.report(tenant), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/credentials/audit")
+    async def audit_credentials(request: Request):
+        """Collect caller-visible credential metadata; never create, reset or delete keys."""
+        body = await account_body(request, {"tenant", "instance_id"})
+        await hub.credential_compliance.audit(body["tenant"], body["instance_id"])
+        return JSONResponse(hub.credential_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/credentials/protection")
+    async def protect_credentials(request: Request):
+        """Save only the owning tenant administrator's explicitly selected protections."""
+        body = await account_body(request, {"tenant", "instance_id", "protected_ids"})
+        await hub.credential_compliance.set_protections(body["tenant"], body["instance_id"], body["protected_ids"])
+        return JSONResponse(hub.credential_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
+    @app.post("/tenant/compliance/credentials/delete")
+    async def delete_credential(request: Request):
+        """Delete one named, unprotected credential only after explicit integration-impact consent."""
+        body = await account_body(request, {"tenant", "instance_id", "credential_id",
+                                           "credential_name", "confirm_integration_impact"})
+        await hub.credential_compliance.delete(body["tenant"], body["instance_id"], body["credential_id"],
+                                               body["credential_name"], body["confirm_integration_impact"])
+        return JSONResponse(hub.credential_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
     @app.post("/tenant/compliance/keys")
     async def track_api_key(request: Request):
         """Save reported key dates only; credentials remain in the tenant vault."""

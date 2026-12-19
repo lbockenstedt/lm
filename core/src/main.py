@@ -133,6 +133,7 @@ from le_cache import LeCacheMixin
 from warm_cache import WarmCacheMixin
 from account_compliance import AccountCompliance
 from royal_broker import broker_for
+from credential_compliance import CredentialCompliance
 from dns_dhcp_sync import DnsDhcpSyncMixin
 # Background sync loop runner.
 from sync_loop import run_sync_loop
@@ -1474,6 +1475,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         self.central_hub_poller = CentralHubPoller(self)
         # GreenLake account management follows Central API's centralized processing path.
         self.account_compliance = AccountCompliance(self)
+        self.credential_compliance = CredentialCompliance(self.account_compliance)
         # Hub-side Juniper Mist status for CENTRALIZED processing mode, keyed by
         # tenant_id. Populated by MistHubPoller (the spoke has no Mist client in
         # centralized mode); read by SimulationsService as a synthetic "Hub
@@ -13284,6 +13286,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Start the core background loops.
         retry_task = asyncio.create_task(self.run_retry_loop())
         account_compliance_task = asyncio.create_task(self.account_compliance.run_loop())
+        credential_compliance_task = asyncio.create_task(self.credential_compliance.run_loop())
         persistence_task = asyncio.create_task(self.state.persistence_loop())
         repo_sync_task = asyncio.create_task(self.run_repo_sync_loop())
         llm_provision_task = asyncio.create_task(self.run_llm_provision_loop())
@@ -13648,12 +13651,12 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             # doesn't close with them pending (the "Task was destroyed but it
             # is pending!" warning on hub restart — hub_self.run() blocks on
             # an asyncio.Event forever, cert_dist is a long poll loop).
-            for _t in (self._hub_self_task, cert_dist_task, account_compliance_task):
+            for _t in (self._hub_self_task, cert_dist_task, account_compliance_task, credential_compliance_task):
                 if _t is None or _t.done():
                     continue
                 _t.cancel()
             # Wait for the cancelled tasks to finish.
-            for _t in (self._hub_self_task, cert_dist_task, account_compliance_task):
+            for _t in (self._hub_self_task, cert_dist_task, account_compliance_task, credential_compliance_task):
                 if _t is None or _t.done():
                     continue
                 try:
@@ -13661,6 +13664,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
             await self.account_compliance.close()
+            await self.credential_compliance.close()
 
 
     async def run_llm_provision_loop(self):

@@ -31,6 +31,17 @@ from the selected tenant's vault. Use a bearer token or a generic secret contain
 only. Multiple instances have separate audit policies and shared tenant protections.
 Credential changes require fresh audit/approval before workspace removal.
 
+**Compliance → API Credentials** reuses these connections without exposing key
+values. Inventory needs **Workspace View**; deletion needs **Workspace Delete**
+and identifiable `client_id`, `client_secret`, `workspace_id` credentials for
+every Accounts connection in the tenant. Opaque tokens or unavailable credentials
+block deletion because LM cannot identify all Accounts connection clients.
+Save protected integrations separately from protected user accounts. Deletion
+requires one named confirmation and a fresh inventory; uncertain outcomes remain
+pending, never automatically retried. There is no automatic age-based key
+cleanup, key generation/reset/rotation, or Classic token deletion. See
+[Compliance](compliance.md) for scope limitations and history reconciliation.
+
 ### Random password generator
 
 Add/Edit login secrets and rotation staging offer **Generate password**: default
