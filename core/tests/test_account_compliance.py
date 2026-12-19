@@ -72,6 +72,76 @@ async def approve(env):
         "confirm_workspace_removal": True})
 
 
+@pytest.mark.asyncio
+async def test_workspace_oauth_mints_token_before_identity_audit(env):
+    """Exercise the actual OAuth helper with a vaulted UI-shaped client, never a stubbed token method."""
+    from urllib.parse import parse_qs
+    workspace, client_id = str(uuid.uuid4()), str(uuid.uuid4())
+    credential = {"client_id": client_id, "client_secret": "fake-greenlake-secret", "workspace_id": workspace}
+    await cred_vault.put_secret(env.hub, "t1", "identity", credential,
+                                mode="hub", sec_type="login", psk="t1-test-psk")
+    def transport(request):
+        """Verify the fixed workspace token URL and the separate bearer-authenticated identity request."""
+        if request.method == "POST":
+            env.calls.append(request)
+            assert str(request.url) == (
+                f"https://global.api.greenlake.hpe.com/authorization/v2/oauth2/{workspace}/token")
+            assert parse_qs(request.content.decode()) == {
+                "grant_type": ["client_credentials"], "client_id": [client_id],
+                "client_secret": ["fake-greenlake-secret"],
+            }
+            return httpx.Response(200, json={"access_token": "minted-test-token", "expires_in": 900})
+        assert request.headers["Authorization"] == "Bearer minted-test-token"
+        return env.transport(request)
+    env.service.client_factory = lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), **kw)
+    await env.service.audit("t1", env.identifier)
+    report = env.service.report("t1")
+    assert len(report["instances"][0]["users"]) == 3
+    assert [r.method for r in env.calls] == ["POST", "GET"]
+    assert "fake-greenlake-secret" not in str(report)
+    assert "minted-test-token" not in str(report)
+
+
+@pytest.mark.asyncio
+async def test_oauth_endpoint_401_is_distinct_and_secret_free(env):
+    """Token-exchange rejection gives actionable sanitized diagnostics and never queries users."""
+    await cred_vault.put_secret(env.hub, "t1", "identity", {
+        "client_id": str(uuid.uuid4()), "client_secret": "fake-secret", "workspace_id": str(uuid.uuid4()),
+    }, mode="hub", psk="t1-test-psk")
+    def transport(request):
+        """Reject the fake client without leaking its vendor response body."""
+        env.calls.append(request)
+        return httpx.Response(401, json={"error": "private-vendor-response"})
+    env.service.client_factory = lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), **kw)
+    with pytest.raises(HTTPException) as caught:
+        await env.service.audit("t1", env.identifier)
+    assert caught.value.status_code == 502
+    assert "OAuth token exchange failed (HTTP 401)" in caught.value.detail
+    assert "private-vendor-response" not in caught.value.detail
+    assert [r.method for r in env.calls] == ["POST"]
+    assert "HTTP 401" in env.service.report("t1")["instances"][0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_bearer_401_explains_client_id_is_not_a_token(env):
+    """A rejected single-field credential fails closed and explains the OAuth credential distinction."""
+    def transport(request):
+        """Return only a mock authentication failure, never a real vendor response."""
+        env.calls.append(request)
+        return httpx.Response(401, json={"error": "private-vendor-response"})
+    env.service.client_factory = lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), **kw)
+    with pytest.raises(HTTPException) as caught:
+        await env.service.audit("t1", env.identifier)
+    assert caught.value.status_code == 502
+    assert "client ID alone is not a bearer token" in caught.value.detail
+    assert "private-vendor-response" not in caught.value.detail
+    assert [r.method for r in env.calls] == ["GET"]
+    assert not env.service.instance("t1", env.identifier)["auto_purge"]
+
+
 @pytest.mark.parametrize("value", [None, "", 123, "not-a-date", "2026-01-01T00:00:00",
                                    "9999-01-01T00:00:00Z"])
 def test_unknown_dates_never_become_inactive(value):
@@ -236,6 +306,130 @@ async def test_route_authorization_and_strict_input(env, permissions, tenants, r
                         {"tenant": "t1", "name": "bad", "vault_credential": {"bucket": "t1", "name": "identity"},
                          "access_token": "inline-test-token"}):
                 assert (await client.post("/tenant/compliance/accounts/instances", json=bad)).status_code == 400
+        response = await client.post("/tenant/compliance/accounts/instances/remove", json={
+            "tenant": "t1", "instance_id": env.identifier, "instance_name": "Workspace", "confirm_remove": True})
+        assert response.status_code == write
+        if write == 200:
+            assert response.json()["instances"] == []
+            assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_remove_instance_is_local_durable_and_can_be_readded(env):
+    """Removal stops scheduled work, retains the secret and persists a cache without the old report."""
+    await env.service.audit("t1", env.identifier)
+    calls = len(env.calls)
+    saved = []
+    async def persist():
+        """Capture the exact configuration submitted to durable storage."""
+        saved.append(list(env.hub.state.system_state["global_config"][accounts.STORE]))
+    env.hub.state.save_state_now = persist
+    await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    assert saved == [[]]
+    assert env.service.report("t1")["instances"] == []
+    assert env.identifier not in env.service.cache["t1"]
+    await env.service.cycle()
+    assert len(env.calls) == calls
+    assert await cred_vault.automation_get(env.hub, "t1", "identity") == {"access_token": "opaque-test-token"}
+    await env.service.close()
+    restarted = accounts.AccountCompliance(env.hub)
+    assert env.identifier not in restarted.cache["t1"]
+    await restarted.close()
+    new = await env.service.add("t1", "Workspace", {"bucket": "t1", "name": "identity"})
+    assert new != env.identifier
+    assert not env.service.instance("t1", new)["auto_purge"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed,name,status", [
+    (False, "Workspace", 400), ("true", "Workspace", 400), (1, "Workspace", 400),
+    (True, None, 400), (True, "Different", 409),
+])
+async def test_remove_requires_exact_name_and_boolean_confirmation(env, confirmed, name, status):
+    """Coerced consent and stale names cannot remove local state."""
+    with pytest.raises(HTTPException) as caught:
+        await env.service.remove_instance("t1", env.identifier, name, confirmed)
+    assert caught.value.status_code == status
+    assert env.service.instance("t1", env.identifier)
+    assert not env.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["history", "credential_history"])
+async def test_remove_cannot_discard_uncertain_vendor_history(env, field):
+    """An uncertain account or credential deletion must retain its no-retry journal."""
+    record = env.service.instance("t1", env.identifier)
+    record[field] = [{"id": OLD, "username": "old", "outcome": "pending", "at": NOW, "actor": "test"}]
+    with pytest.raises(HTTPException) as caught:
+        await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    assert caught.value.status_code == 409
+    assert record[field][0]["outcome"] == "pending"
+    assert env.service.instance("t1", env.identifier) is record
+    assert not env.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,protection", [
+    ("protected", {"id": ADMIN, "username": "ADMIN@example.invalid"}),
+    ("protected_credentials", {"id": ADMIN, "client_id": "test-client", "name": "test"}),
+])
+async def test_remove_preserves_sibling_protection_union(env, field, protection):
+    """Removing the only source of a saved exemption requires it to be saved elsewhere first."""
+    await cred_vault.put_secret(env.hub, "t1", "other", {"access_token": "other-test-token"},
+                                mode="hub", psk="t1-test-psk")
+    sibling = await env.service.add("t1", "Other", {"bucket": "t1", "name": "other"})
+    env.service.instance("t1", env.identifier)[field] = [protection]
+    with pytest.raises(HTTPException) as caught:
+        await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    assert caught.value.status_code == 409
+    saved = dict(protection)
+    if field == "protected":
+        saved["username"] = saved["username"].lower()
+    env.service.instance("t1", sibling)[field] = [saved]
+    await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    assert env.service.instance("t1", sibling)[field] == [saved]
+    assert not env.calls
+
+
+@pytest.mark.asyncio
+async def test_remove_storage_failure_restores_record_and_cache(env):
+    """A failed durable save cannot report a removed instance or discard its evidence."""
+    await env.service.audit("t1", env.identifier)
+    record = env.service.instance("t1", env.identifier)
+    audit = env.service.cache["t1"][env.identifier]
+    async def fail():
+        """Fail storage without disclosing private state."""
+        raise OSError("private-state")
+    env.hub.state.save_state_now = fail
+    with pytest.raises(HTTPException) as caught:
+        await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    assert caught.value.status_code == 503
+    assert "private-state" not in str(caught.value.detail)
+    assert env.service.instance("t1", env.identifier) is record
+    assert env.service.cache["t1"][env.identifier] is audit
+
+
+@pytest.mark.asyncio
+async def test_remove_waits_for_inflight_work_and_rejects_foreign_ids(env):
+    """Removal uses the same lock as audits/purges and does not allocate locks for foreign IDs."""
+    import asyncio
+    with pytest.raises(HTTPException) as caught:
+        await env.service.remove_instance("t2", env.identifier, "Workspace", True)
+    assert caught.value.status_code == 404
+    assert not env.service.operations
+    lock = env.service.operations.setdefault(env.identifier, asyncio.Lock())
+    started = asyncio.Event()
+    async def remove():
+        """Notify the test before waiting on the already-held instance lock."""
+        started.set()
+        await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+    async with lock:
+        task = asyncio.create_task(remove())
+        await started.wait()
+        assert not task.done()
+        assert env.service.instance("t1", env.identifier)
+    await task
+    assert env.service.instances("t1") == []
 
 
 @pytest.mark.asyncio

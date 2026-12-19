@@ -1,5 +1,8 @@
 """Run actual account-view actions and stale tenant/tab guards in Node."""
 import json
+from urllib.parse import urlparse
+
+import pytest
 
 from test_webui_safe_html import _run
 from webui_src import WEBUI
@@ -132,3 +135,67 @@ def test_failed_policy_save_restores_reachable_audit_and_refresh_controls():
     assert result["visibleError"]
     assert any(url.endswith("/audit") for url, _ in result["calls"])
     assert len([url for url, body in result["calls"] if not body]) == 3
+
+
+@pytest.mark.parametrize("role", ["tenant", "global_admin", "read_only"])
+def test_remove_instance_browser_confirmation_scope_and_unsaved_policy(role):
+    """Real delegated DOM events bind consent to the selected instance and enforce read-only UI."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    instances = [{
+        "id": identifier, "name": name, "vault_name": "identity", "period_days": 90,
+        "auto_purge": False, "approval_current": False, "protected": [], "users": [],
+        "counts": {}, "history": [], "error": "",
+    } for identifier, name in (("first", "<Workspace &>"), ("second", "Other"))]
+    calls = []
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        def serve(route):
+            """Serve only local modules and a fake hub; never contact GreenLake."""
+            path = urlparse(route.request.url).path
+            if path.startswith("/tenant/"):
+                if route.request.method == "POST":
+                    calls.append(route.request.post_data_json)
+                    instances[:] = [i for i in instances if i["id"] != calls[-1]["instance_id"]]
+                route.fulfill(json={"vault_names": ["identity"], "instances": instances})
+            elif path == "/":
+                route.fulfill(content_type="text/html", body='<div id="root"></div>')
+            else:
+                route.fulfill(path=str(WEBUI / path.lstrip("/")))
+        page.route("http://lm.test/**", serve)
+        page.goto("http://lm.test/")
+        page.evaluate("""role => {
+            window.currentView='compliance'; window.currentSubView='Accounts'; window.currentTenant='t1';
+            window.lmViews={}; window.isTenantAdmin=()=>true; window.isAdmin=()=>role==='global_admin';
+            window.currentUser={permissions:{read_only:role==='read_only'}}; window.showToast=()=>{};
+        }""", role)
+        page.evaluate("""async () => {
+            await import('/js/views/compliance-accounts.js');
+            lmViews.complianceAccounts(document.getElementById('root'));
+        }""")
+        page.get_by_role("heading", name="<Workspace &>", exact=True).wait_for()
+        button = page.get_by_role("button", name="Remove instance", exact=True)
+        if role != "tenant":
+            assert button.count() == 0
+            assert calls == []
+            browser.close()
+            return
+        assert button.is_disabled()
+        consent = page.locator('form[data-submit="removeInstance"] input')
+        consent.check()
+        assert button.is_enabled()
+        page.get_by_role("button", name="Other - Audit only", exact=True).click()
+        assert not consent.is_checked() and button.is_disabled()
+        page.locator('input[name="period_days"]').fill("91")
+        consent.check()
+        assert button.is_disabled() and calls == []
+        page.get_by_role("button", name="<Workspace &> - Audit only", exact=True).click()
+        assert not consent.is_checked() and button.is_disabled()
+        consent.check()
+        button.click()
+        page.get_by_role("heading", name="Other", exact=True).wait_for()
+        assert calls == [{
+            "tenant": "t1", "instance_id": "first", "instance_name": "<Workspace &>", "confirm_remove": True,
+        }]
+        assert page.get_by_role("heading", name="<Workspace &>", exact=True).count() == 0
+        browser.close()

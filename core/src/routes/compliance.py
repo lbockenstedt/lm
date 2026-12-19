@@ -72,6 +72,14 @@ def register(app, hub, ctx):
         await hub.account_compliance.set_policy(body["tenant"], body["instance_id"], body)
         return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
 
+    @app.post("/tenant/compliance/accounts/instances/remove")
+    async def remove_account_instance(request: Request):
+        """Remove a confirmed tenant-owned LM connection without any vendor or vault deletion."""
+        body = await account_body(request, {"tenant", "instance_id", "instance_name", "confirm_remove"})
+        await hub.account_compliance.remove_instance(
+            body["tenant"], body["instance_id"], body["instance_name"], body["confirm_remove"])
+        return JSONResponse(hub.account_compliance.report(body["tenant"]), headers={"Cache-Control": "no-store"})
+
     @app.post("/tenant/compliance/accounts/audit")
     async def account_audit(request: Request):
         """Collect fresh login evidence only; this action never purges users."""

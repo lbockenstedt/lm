@@ -95,6 +95,16 @@ function markup(state) {
                 <tbody>${selected.history.slice().reverse().map(h => safeHtml`<tr class="border-b">
                     <td class="py-2 pr-3">${h.username}</td><td class="pr-3">${date(h.at)}</td>
                     <td class="pr-3">${h.outcome}</td><td>${h.actor}</td></tr>`)}</tbody></table></div>
+            ${canEdit ? safeHtml`<form data-submit="removeInstance" data-id="${selected.id}"
+                class="space-y-2 border border-red-200 rounded p-3">
+                <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-2">
+                <label class="block text-sm"><input type="checkbox" name="confirm_remove" data-input="removeInput">
+                    Remove ${selected.name} from LM, including its policy, report and local removal history.
+                    The vault secret, GreenLake users and API keys are not deleted.</label>
+                <div class="text-right"><button type="submit" disabled
+                    title="Remove this LM audit connection only; pending removals and lost sibling protections block removal"
+                    class="bg-red-100 hover:bg-red-200 text-red-700 border border-red-200 rounded px-3 py-1">
+                    Remove instance</button></div></fieldset></form>` : ''}
         </section>` : safeHtml`<p class="text-sm">No account-audit instances configured for this tenant.</p>`}
         <p class="text-sm text-red-700" role="status">${state.error}</p>
     </div>`;
@@ -178,8 +188,21 @@ function renderAccounts(root) {
             const count = form.querySelectorAll('input[name="protected"]:checked:not(:disabled)').length;
             form.querySelector('button[type="submit"]').disabled = enabled
                 && (!count || !form.elements.confirm_workspace_removal.checked);
-            root.querySelectorAll('[data-action="purge"], [data-action="audit"], [data-action="refresh"], form[data-submit="add"] button')
+            root.querySelectorAll('[data-action="purge"], [data-action="audit"], [data-action="refresh"], form[data-submit="add"] button, form[data-submit="removeInstance"] button')
                 .forEach(button => button.setAttribute('disabled', ''));
+        },
+        // Confirmation belongs to this form and cannot discard an unsaved policy.
+        removeInput(input) {
+            input.closest('form').querySelector('button[type="submit"]').disabled =
+                !input.checked || dirty || view.state.busy;
+        },
+        // Remove only the selected local connection; the API independently verifies the name and consent.
+        removeInstance(form) {
+            if (dirty || !form.elements.confirm_remove.checked) return;
+            const instance = view.state.data.instances.find(i => i.id === form.dataset.id);
+            if (!instance) return;
+            return action('/instances/remove', { instance_id: instance.id, instance_name: instance.name,
+                confirm_remove: true }, 'LM audit instance removed; vault and GreenLake records unchanged');
         },
         // Explicitly approve the policy and the exact selected protected identities.
         policy(form) {

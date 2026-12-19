@@ -116,6 +116,79 @@ def test_secret_name_is_escaped_into_the_inline_handler():
     assert "encodeURIComponent(preset.name).replace(/'/g, '%27')" in src
 
 
+def test_greenlake_oauth_browser_fields_save_and_preserve_clearpass_shape():
+    """The actual vault form saves all three OAuth fields and rejects partial or malformed input."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    source = _src()
+    functions = "\n".join(
+        ("async " if name == "_cvDoAddSecret" else "") + _extract(name, source) for name in (
+        "_cvAddSecretModal", "_cvRenderAddFields", "_cvRenderLoginFields",
+        "_cvLoginToggleOauth", "_cvCollectAddValue", "_cvFillAddFields", "_cvDoAddSecret",
+    ))
+    workspace = "00000000-0000-0000-0000-000000000001"
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_content("<div></div>")
+        page.add_script_tag(content="""
+            const _CV_INP='border';
+            const _cvCurrentBucket='t1';
+            const _cvBuckets=[{bucket:'t1',has_psk:true}];
+            const DNS_CRED_PROVIDERS={};
+            const lmViews={passwordGenerator(){}};
+            const _cvBucketLabel=()=> 'Test vault';
+            const escapeHtml=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
+                .replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
+            const openModal=(id,body)=>{
+                const el=document.createElement('div'); el.id=id; el.innerHTML=body;
+                document.body.appendChild(el); return el;
+            };
+            const messages=[], saved=[];
+            const showToast=message=>messages.push(message);
+            const apiJson=async (url,options)=>saved.push(JSON.parse(options.body));
+            const loadCredVault=()=>{};
+        """ + functions)
+        assert errors == []
+        page.evaluate("_cvAddSecretModal()")
+        page.locator("#cv-add-name").fill("GreenLake")
+        page.locator("#cv-f-login-oauth").check()
+        page.locator("#cv-f-client-id").fill("test-client")
+        page.locator("#cv-f-workspace-id").fill(workspace)
+        page.locator("#cv-add-mode").select_option("hub")
+        page.locator("#cv-add-psk").fill("fake-bucket-passphrase")
+        page.get_by_role("button", name="Save", exact=True).click()
+        assert page.evaluate("saved.length") == 0
+        assert "Enter both" in page.evaluate("messages.at(-1)")
+        page.locator("#cv-f-client-secret").fill("fake-client-secret")
+        page.locator("#cv-f-workspace-id").fill("invalid-workspace")
+        page.get_by_role("button", name="Save", exact=True).click()
+        assert page.evaluate("saved.length") == 0
+        assert "valid GreenLake workspace ID" in page.evaluate("messages.at(-1)")
+        page.locator("#cv-f-workspace-id").fill(workspace)
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.wait_for_function("saved.length===1 && !document.getElementById('cv-add-modal')")
+        assert page.evaluate("saved[0].value") == {
+            "client_id": "test-client", "client_secret": "fake-client-secret", "workspace_id": workspace,
+        }
+        assert page.evaluate("saved[0].mode") == "hub"
+        # Leaving the workspace blank must preserve existing ClearPass client-pair values.
+        page.evaluate("_cvAddSecretModal({name:'ClearPass',type:'login',mode:'hub',oauth:true})")
+        page.evaluate("_cvFillAddFields({client_id:'cp-client',client_secret:'fake-cp-secret'})")
+        assert page.evaluate("_cvCollectAddValue()") == {
+            "client_id": "cp-client", "client_secret": "fake-cp-secret",
+        }
+        page.locator("#cv-add-type").select_option("generic")
+        page.locator("#cv-f-key").fill("workspace_id")
+        page.locator("#cv-f-value").fill("vendor-workspace-name")
+        page.locator("#cv-add-psk").fill("fake-bucket-passphrase")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.wait_for_function("saved.length===2")
+        assert page.evaluate("saved[1].value") == {"workspace_id": "vendor-workspace-name"}
+        browser.close()
+
+
 # ── behaviour (executed) ────────────────────────────────────────────────────
 
 _CASES = [
@@ -125,6 +198,10 @@ _CASES = [
     ("login oauth pair", "login",
      {"client_id": "cid", "client_secret": "csec"},
      {"cv-f-client-id": "cid", "cv-f-client-secret": "csec"}),
+    ("GreenLake workspace oauth", "login",
+     {"client_id": "cid", "client_secret": "csec", "workspace_id": "00000000-0000-0000-0000-000000000001"},
+     {"cv-f-client-id": "cid", "cv-f-client-secret": "csec",
+      "cv-f-workspace-id": "00000000-0000-0000-0000-000000000001"}),
     ("apikey", "apikey", {"apikey": "AK"}, {"cv-f-apikey": "AK"}),
     ("legacy token spelling", "token", {"token": "legacy"},
      {"cv-f-apikey": "legacy"}),
