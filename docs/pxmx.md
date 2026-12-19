@@ -5,6 +5,8 @@ keywords: [agent, behaviors, cs, install_agent, install_all, install_pxmx, lm, p
 
 # pxmx — Proxmox (hypervisor)
 
+The standalone bridge installer allows sudo's identity and audit capabilities in the service bounding set, not as ambient privileges. Existing bridges need the corrected unit installed and restarted. This does not repair interrupted package transactions on Proxmox hosts.
+
 Proxmox bridge spoke + per-host agent. Repo: `pxmx`. `module_type = "hypervisor"`. See [architecture-topology.md](architecture-topology.md).
 
 ## Role & module_type

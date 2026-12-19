@@ -374,12 +374,25 @@ class HubOsUpdatesMixin:
             meta = (self.state.system_state.get("module_metadata", {}) or {})
         except Exception:  # noqa: BLE001
             meta = {}
-        # Each connected spoke, unless it is an appliance type.
+        # A hosted role shares its parent agent's OS and APT locks. Never
+        # infer co-location from a name or transfer a role's patch approval.
+        from access import same_tenant
+        parents = getattr(self, "spoke_parent_map", {}) or {}
+        pk = getattr(self, "_primary_key", lambda key: key)
+        connected = set(conns)
         for sid in conns:
             md = meta.get(sid, {}) or {}
             mtype = str(md.get("module_type") or md.get("type") or "").strip()
             if mtype.lower() in _NEVER_PROBE_TYPES:
                 continue  # appliance-managed: no OS we can patch, so not listed
+            if parents.get(sid):
+                parent = pk(parents[sid])
+                parent_md = meta.get(parent) or {}
+                if (parent != sid and parent in connected
+                        and (parent_md.get("module_type") or parent_md.get("type")) == "agent"
+                        and self.state.get_spoke_tenant(sid)
+                        and same_tenant(self.state.get_spoke_tenant(sid), self.state.get_spoke_tenant(parent))):
+                    continue
             label = node_name(self.state.system_state, sid)
             out.append({"kind": "spoke", "id": sid, "spoke_id": sid,
                         "label": str(label), "module_type": mtype,

@@ -1,6 +1,8 @@
 """Fleet OS-package updates: eligibility, parsing, and the safety guarantees."""
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -90,7 +92,7 @@ def test_apply_never_invokes_reboot(monkeypatch):
                         lambda: {"eligible": True, "manager": "apt",
                                  "flavor": "proxmox", "reason": ""})
     monkeypatch.setattr(os_update, "check_updates",
-                        lambda refresh=True: {"count": 3})
+                        lambda refresh=True: {"status": "SUCCESS", "eligible": True, "count": 3})
     seen = []
 
     class _R:
@@ -140,13 +142,14 @@ def _recording_run(monkeypatch):
 
 @pytest.fixture
 def root_node(monkeypatch):
+    monkeypatch.setattr(os_update.os, "listdir", Mock(return_value=[]))
     monkeypatch.setattr(os_update, "_is_root", lambda: True)
     monkeypatch.setattr(os_update, "detect_capability", lambda: dict(_ELIGIBLE))
     monkeypatch.setattr(os_update, "_reboot_required", lambda: False)
 
 
 def _pending(*names):
-    return lambda refresh=True: {"count": len(names),
+    return lambda refresh=True: {"status": "SUCCESS", "eligible": True, "count": len(names),
                                  "packages": [{"package": n} for n in names]}
 
 
@@ -389,3 +392,69 @@ def test_check_warns_about_a_dead_repository_when_the_refresh_404s(root_node, mo
                         if "update" in argv else _R(0))
     r = os_update.check_updates(refresh=True)
     assert any("past end of support" in w for w in r["warnings"])
+
+
+@pytest.mark.parametrize("packages", [None, ["openssl"]])
+@pytest.mark.parametrize(("rc", "error"), [
+    (100, _APT_404), (0, "W: Some index files failed to download"),
+    (1, "sudo: unable to change to root gid: Operation not permitted"),
+])
+def test_failed_refresh_keeps_inventory_but_never_installs(root_node, monkeypatch, packages, rc, error):
+    """Full and selective upgrades require fresh indexes, even on an older helper."""
+    calls = []
+
+    def run(argv, timeout):
+        """Return cached inventory alongside the refresh failure."""
+        calls.append(argv)
+        if "update" in argv:
+            return subprocess.CompletedProcess(argv, rc, "", error)
+        return subprocess.CompletedProcess(argv, 0, "openssl/stable 2 amd64 [upgradable from: 1]\n", "")
+
+    monkeypatch.setattr(os_update, "_run", run)
+    check = os_update.check_updates()
+    assert check["count"] == 1 and check["apply_blocker"]
+    assert "fix_access" not in check["features"]
+    assert os_update.apply_updates(packages)["status"] == "ERROR"
+    assert not any("dist-upgrade" in cmd or "install" in cmd for cmd in calls)
+
+
+def test_lists_lock_retries_within_original_timeout(root_node, monkeypatch):
+    """A competing role can finish refreshing before this check retries."""
+    calls = []
+    now = [0]
+    monkeypatch.setattr(os_update.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(os_update.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+
+    def run(argv, timeout):
+        """Release the lists lock on the second attempt."""
+        calls.append(timeout)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(argv, 100, "", "E: Could not get lock /var/lib/apt/lists/lock")
+        return _OkRun()
+
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update._refresh_lists().returncode == 0
+    assert len(calls) == 2 and 0 < calls[1] < calls[0] <= os_update.CHECK_TIMEOUT_S
+
+
+def test_dpkg_journal_blocks_without_configuring(root_node, monkeypatch):
+    """An active or interrupted transaction is not permission to run maintainer scripts."""
+    calls = _recording_run(monkeypatch)
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["0000", "tmp.i"])
+    check = os_update.check_updates(refresh=False)
+    assert "dpkg --audit" in check["apply_blocker"] and "fix_access" not in check["features"]
+    assert os_update.apply_updates()["status"] == "ERROR"
+    assert not any("dist-upgrade" in cmd or "--configure" in cmd for cmd in calls)
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["tmp.i"])
+    assert not os_update.check_updates()["apply_blocker"]
+    monkeypatch.setattr(os_update.os, "listdir", Mock(side_effect=[[], ["0001"], PermissionError(), FileNotFoundError()]))
+    assert "could not be verified" in os_update.apply_updates()["message"]
+    assert "cannot inspect dpkg" in os_update.apply_updates()["message"]
+    assert "cannot inspect dpkg" in os_update.apply_updates(["openssl"])["message"]
+
+
+def test_failed_listing_is_not_a_successful_selective_skip(root_node, monkeypatch):
+    """A broken apt list cannot establish that a selected package is current."""
+    monkeypatch.setattr(os_update, "_run", lambda argv, timeout:
+                        subprocess.CompletedProcess(argv, 100 if "list" in argv else 0, "", ""))
+    assert os_update.apply_updates(["openssl"])["status"] == "ERROR"
