@@ -202,6 +202,10 @@ class ProxySpoke(BaseSpoke):
         self._runner = None
         self._site = None
         self._bind = None  # (host, port, cert, key) the running site used
+        self._royal_ssh = None
+        self._royal_config = None
+        self._royal_lock = asyncio.Lock()
+        self._royal_error = ""
 
     # ── SSL contexts ─────────────────────────────────────────────────────────
     def _ensure_bootstrap_cert(self) -> bool:
@@ -389,11 +393,25 @@ class ProxySpoke(BaseSpoke):
     # ── command dispatch (hub → spoke) ───────────────────────────────────────
     async def handle_command(self, command_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Handle a hub command: config updates and certificate installs."""
-        # Make sure the listener is up before handling any command.
-        await self._ensure_web_server()
         # Commands are case-insensitive.
         cmd = (command_type or "").upper()
         data = data or {}
+        if cmd == "ROYAL_SSH_CREDENTIAL":
+            accepted = self._royal_ssh and self._royal_ssh.accept_credential(data)
+            return {"status": "SUCCESS"} if accepted else {
+                "status": "ERROR", "message": "Royal SSH request is no longer pending"}
+        if cmd == "ROYAL_CONFIG_REFRESH":
+            if not self.control_plane:
+                return {"status": "ERROR", "message": "Hub connection unavailable"}
+            reply = await self.control_plane.request_to_hub("ROYAL_CONFIG_GET", {}, timeout=10)
+            if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
+                return {"status": "ERROR", "message": "Could not retrieve current Royal configuration"}
+            config = reply.get("config")
+            if not isinstance(config, dict):
+                return {"status": "ERROR", "message": "Invalid Royal configuration response"}
+            return await self._apply_config(config)
+        # A browser-listener restart must not delay an SSH credential acknowledgement.
+        await self._ensure_web_server()
         if cmd == "UPDATE_CONFIG":
             return await self._apply_config(data)
         if cmd in ("INSTALL_CERT", "PROXY_SET_CERT"):
@@ -404,8 +422,17 @@ class ProxySpoke(BaseSpoke):
         """Apply an UPDATE_CONFIG payload; re-bind the listener only if bind-related settings
         changed.
         """
-        # Tracks whether a re-bind is needed.
+        # Serialise tenant and Royal configuration changes against each other.
+        async with self._royal_lock:
+            return await self._apply_config_locked(data)
+
+    async def _apply_config_locked(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply one ordered configuration update and invalidate old tenant sessions."""
         changed = False
+        royal_tls_changed = any(key in data and data[key] is not None
+                                and getattr(self, key) != data[key]
+                                for key in ("tls_cert", "tls_key"))
+        previous_tenant = (self.tenant_id, self.tenant_shared)
         # Settings that take effect immediately without re-binding.
         if "relay_spoke_url" in data and data["relay_spoke_url"] is not None:
             self.relay_spoke_url = data["relay_spoke_url"]  # hot — no re-bind needed
@@ -430,13 +457,63 @@ class ProxySpoke(BaseSpoke):
             v = str(data["upstream_verify"]).strip().lower() in ("1", "true", "yes", "on")
             if v != self.upstream_verify:
                 self.upstream_verify = v
+        tenant_changed = previous_tenant != (self.tenant_id, self.tenant_shared)
+        result = None
+        if (tenant_changed or ("royal_sync" in data and data["royal_sync"] != self._royal_config)
+                or (royal_tls_changed and self._royal_ssh is not None)):
+            config = (data.get("royal_sync") if "royal_sync" in data else
+                      None if tenant_changed else self._royal_config)
+            result = await self._configure_royal(config)
         # Rebuild the listener with the new settings.
         if changed:
             await self._ensure_web_server()  # re-bind
-        return {"status": "SUCCESS", "rebound": changed}
+        return result or {"status": "SUCCESS", "rebound": changed}
+
+    async def on_hub_disconnect(self):
+        """Close all Royal connections until the hub supplies fresh configuration."""
+        async with self._royal_lock:
+            await self._configure_royal(None)
+
+    async def _configure_royal(self, config):
+        """Replace the tenant listener; malformed or unavailable config fails closed."""
+        if self._royal_ssh is not None:
+            await self._royal_ssh.stop()
+            self._royal_ssh = None
+        self._royal_config = None
+        self._royal_error = ""
+        if config is None or isinstance(config, dict) and config.get("enabled") is False:
+            return None
+        if not isinstance(config, dict) or config.get("enabled") is not True:
+            self._royal_error = "Invalid Royal SSH configuration"
+            return {"status": "ERROR", "message": self._royal_error}
+        try:
+            try:
+                from royal_ssh import RoyalSSHBroker
+            except ImportError:
+                from .royal_ssh import RoyalSSHBroker
+            broker = RoyalSSHBroker(self)
+            await broker.start(config)
+        except (ImportError, ValueError, OSError) as exc:
+            logger.warning("Royal SSH could not start (%s)", type(exc).__name__)
+            self._royal_error = "Royal SSH unavailable; check AsyncSSH, gateway networks and host keys"
+            return {"status": "ERROR", "message": self._royal_error}
+        self._royal_ssh = broker
+        self._royal_config = dict(config)
+        return None
+
+    def stop_background_loops(self):
+        """Close the Royal listener and its sessions when the proxy role unloads."""
+        if self._royal_ssh is not None:
+            return asyncio.create_task(self._royal_ssh.stop())
+        return None
 
     async def _apply_cert(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Install a TLS cert/key pushed by the le role and re-bind HTTPS with it."""
+        async with self._royal_lock:
+            return await self._apply_cert_locked(data)
+
+    async def _apply_cert_locked(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace the TLS identity without leaving Royal on an obsolete certificate."""
         # Accept either naming convention used by the cert-distribution pipeline.
         cert_pem = data.get("fullchain") or data.get("cert")
         key_pem = data.get("privkey") or data.get("key")
@@ -447,6 +524,9 @@ class ProxySpoke(BaseSpoke):
         cert_dir = Path(self._data_dir) / "tls"
         # Disk errors are returned to the hub as an ERROR result.
         try:
+            royal_config = self._royal_config
+            if self._royal_ssh is not None:
+                await self._configure_royal(None)
             cert_dir.mkdir(parents=True, exist_ok=True)
             # Write cert and key; the key is made owner-only.
             cp, kp = cert_dir / "fullchain.pem", cert_dir / "privkey.pem"
@@ -456,7 +536,12 @@ class ProxySpoke(BaseSpoke):
             # Switch to the real cert (no longer bootstrap) and re-bind.
             self.tls_cert, self.tls_key = str(cp), str(kp)
             self._using_bootstrap_cert = False
+            self._bind = None
             await self._ensure_web_server()  # re-bind HTTPS
+            if royal_config is not None:
+                result = await self._configure_royal(royal_config)
+                if result:
+                    return result
             return {"status": "SUCCESS"}
         except Exception as e:  # noqa: BLE001
             return {"status": "ERROR", "message": str(e)}
@@ -485,6 +570,9 @@ class ProxySpoke(BaseSpoke):
             "tenant_shared": self.tenant_shared,
             "probe_detection": self.probe_detection_enabled,
             "relay_sessions": len(self._console_relay_cache),
+            "royal_ssh": bool(self._royal_ssh and self._royal_ssh.running),
+            "royal_ssh_host_fingerprint": self._royal_ssh.fingerprint if self._royal_ssh else None,
+            "royal_ssh_error": self._royal_error or None,
         }
 
     def get_version(self) -> str:

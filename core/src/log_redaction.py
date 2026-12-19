@@ -73,6 +73,7 @@ _LOGSAFE_COMMANDS = frozenset({
 _FULLY_REDACT_COMMANDS = frozenset({
     "LLM_COMPLETE", "LLM_CHAT",
     "SET_PASSWORD", "SET_USER_PASSWORD", "RESET_PASSWORD", "CONSOLE_PUSH_CONFIG",
+    "ROYAL_SSH_REQUEST", "ROYAL_SSH_CREDENTIAL",
     # The AD connection (with its bind password) rides nested in ``ad``.
     "AD_DISCOVER", "AD_TEST", "AD_SEARCH_USERS",
 })

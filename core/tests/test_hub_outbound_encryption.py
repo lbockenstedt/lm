@@ -20,6 +20,7 @@ import os
 import time
 
 import main  # noqa: E402
+import pytest
 from security.key_manager import KeyManager, ManagedKey  # noqa: E402
 from security.signer import split_frame  # noqa: E402
 from security import frame_crypto as fc  # noqa: E402
@@ -94,6 +95,39 @@ def _parse_wire(ws):
     sig, body = split_frame(ws.sent[0])
     body_dict = json.loads(body)
     return sig, body, body_dict, body_dict["payload"]
+
+
+@pytest.mark.parametrize("capable,key,disabled", [
+    (False, "current-secret", False),
+    (True, None, False),
+    (True, "current-secret", True),
+])
+def test_royal_credential_never_uses_plaintext_fallback(monkeypatch, capable, key, disabled):
+    """Broker credentials are never sent when encryption cannot be established."""
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "0" if disabled else "1")
+    km = _make_km()
+    if key:
+        km.keys["s1"] = _key(key)
+    hub = _Hub(km)
+    hub.spoke_enc_capable["s1"] = capable
+    ws = hub.active_connections["s1"] = _FakeWS()
+    with pytest.raises(ConnectionError):
+        asyncio.run(_send(hub, _msg("ROYAL_SSH_CREDENTIAL", {"password": "marker"}, "s1")))
+    assert ws.sent == []
+
+
+def test_royal_credential_is_encrypted_before_send(monkeypatch):
+    """A capable peer receives the broker credential inside an encrypted frame."""
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "1")
+    km = _make_km()
+    km.keys["s1"] = _key("current-secret")
+    hub = _Hub(km)
+    hub.spoke_enc_capable["s1"] = True
+    ws = hub.active_connections["s1"] = _FakeWS()
+    asyncio.run(_send(hub, _msg("ROYAL_SSH_CREDENTIAL", {"password": "marker"}, "s1")))
+    _, body, _, payload = _parse_wire(ws)
+    assert "marker" not in body
+    assert fc.decrypt_payload_data("current-secret", payload["data"]) == {"password": "marker"}
 
 
 # ── encryption on for capable spoke ─────────────────────────────────────────

@@ -87,12 +87,18 @@ _INFO = b"lm-app-layer-enc-v1"
 _KEY_LEN = 32  # AES-256
 _NONCE_LEN = 12  # AES-GCM standard
 
+#: Royal broker frames must never use the legacy plaintext fallback.
+REQUIRED_ENCRYPTION_TYPES: FrozenSet[str] = frozenset({
+    "ROYAL_SSH_REQUEST",
+    "ROYAL_SSH_CREDENTIAL",
+})
+
 #: Frame types whose ``payload.data`` carries a secret worth hiding. The
 #: gate is ``type in ENCRYPTED_TYPES and peer-capable and key-available and
 #: enabled`` — non-secret frames (heartbeats, telemetry, commands, replies)
 #: hit only a cheap type-check and stay unchanged on the wire.
 # Built as a frozenset so membership checks are fast and the set cannot be modified.
-ENCRYPTED_TYPES: FrozenSet[str] = frozenset({
+ENCRYPTED_TYPES: FrozenSet[str] = REQUIRED_ENCRYPTION_TYPES | frozenset({
     "SPOKE_UPDATE_SESSION_KEY",
     "INSTALL_CERT",
     "SPOKE_SET_MTLS_MATERIALS",

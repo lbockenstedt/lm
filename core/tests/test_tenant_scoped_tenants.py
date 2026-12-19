@@ -324,6 +324,20 @@ def test_edit_as_global_admin_can_set_scoping_and_active():
     assert rec.get("active") is True
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/setup/tenant", {"tenant_id": "acme", "config": {"royal_sync": {"enabled": True}}}),
+    ("/api/tenant/acme", {"config": {"royal_sync": {"enabled": True}}}),
+    ("/setup/tenant", {"tenant_id": "acme", "config": [["royal_sync", {"enabled": True}]]}),
+    ("/api/tenant/acme", {"config": [["royal_sync", {"enabled": True}]]}),
+])
+def test_generic_tenant_writes_cannot_change_royal_settings(path, body):
+    """Royal approvals cannot be bypassed through generic tenant updates."""
+    c, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    assert c.post(path, json=body).status_code == 400
+    assert "royal_sync" not in hub.state.tenant_state["tenants"]["acme"]
+
+
 def test_edit_does_not_create_tenant_as_tenant_admin():
     """A tenant_admin editing a tenant it owns but that has no record yet is
     NOT silently created — edit is for an existing record (404). Creating a

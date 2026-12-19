@@ -1,0 +1,772 @@
+"""Exercise the Royal SSH broker with real local SSH clients and targets."""
+
+import asyncio
+import datetime
+import ipaddress
+import logging
+import ssl
+from pathlib import Path
+from types import SimpleNamespace
+
+import asyncssh
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.x509.oid import NameOID
+from proxy.royal_gateway_tunnel import _relay
+from proxy.src.proxy_spoke import ProxySpoke
+from proxy.src.royal_ssh import RoyalSSHBroker
+from royal_broker import RoyalBroker
+from royal_config import config_version
+
+
+@pytest.fixture
+def gateway_tls(tmp_path):
+    """Create a test CA, proxy identity and two distinct gateway identities."""
+    now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 - Python 3.9
+    ca_key = Ed25519PrivateKey.generate()
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+          .not_valid_before(now - datetime.timedelta(minutes=1))
+          .not_valid_after(now + datetime.timedelta(days=1))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .sign(ca_key, None))
+    ca_pem = ca.public_bytes(serialization.Encoding.PEM).decode()
+
+    def identity(name, san=False):
+        key = Ed25519PrivateKey.generate()
+        builder = (x509.CertificateBuilder()
+                   .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+                   .issuer_name(ca_name).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number())
+                   .not_valid_before(now - datetime.timedelta(minutes=1))
+                   .not_valid_after(now + datetime.timedelta(days=1)))
+        if san:
+            builder = builder.add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                critical=False)
+        cert = builder.sign(ca_key, None).public_bytes(serialization.Encoding.PEM)
+        key_path, cert_path = tmp_path / (name + ".key"), tmp_path / (name + ".crt")
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                               serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        cert_path.write_bytes(cert)
+        return str(cert_path), str(key_path), cert.decode()
+
+    return SimpleNamespace(ca=ca_pem, server=identity("proxy", True),
+                           client=identity("gateway"), other=identity("other"),
+                           ssh_key=asyncssh.generate_private_key("ssh-ed25519"))
+
+
+def _gateway_config(tls):
+    """Return the public gateway trust configuration."""
+    return {"gateway_ca": tls.ca, "gateway_certificates": tls.client[2],
+            "authorized_clients": [tls.ssh_key.get_fingerprint("sha256")]}
+
+
+def _client_username(tls):
+    """Select the device and the client's configured key fingerprint."""
+    return "device-id|" + tls.ssh_key.get_fingerprint("sha256")
+
+
+async def _gateway_listener(broker, tls, client=None, server_name="127.0.0.1"):
+    """Forward a local SSH connection over the mutual-TLS gateway transport."""
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=tls.ca)
+    context.load_cert_chain(*(client or tls.client)[:2])
+
+    return await asyncio.start_server(
+        lambda reader, writer: _relay(reader, writer, "127.0.0.1",
+                                      broker.listener.sockets[0].getsockname()[1],
+                                      server_name, context),
+        "127.0.0.1", 0)
+
+
+class Target(asyncssh.SSHServer):
+    """A fake device accepting only its configured password."""
+
+    def begin_auth(self, username):
+        return True
+
+    def password_auth_supported(self):
+        return True
+
+    def validate_password(self, username, password):
+        return username == "device-user" and password == "device-password-marker"
+
+
+class Client(asyncssh.SSHClient):
+    """Respond to the broker's approval prompt."""
+
+    def kbdint_auth_requested(self):
+        return ""
+
+    def kbdint_challenge_received(self, name, instructions, lang, prompts):
+        return [""] * len(prompts)
+
+
+@pytest.mark.asyncio
+async def test_approved_session_relays_and_credentials_are_one_use(tmp_path, monkeypatch, caplog, gateway_tls):
+    """Only the live challenge opens one verified target shell, without logging its login."""
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def target_process(process):
+        process.stdout.write(b"target-ready\n")
+        process.exit(0)
+
+    target = await asyncssh.create_server(Target, "127.0.0.1", 0,
+                                          server_host_keys=[host_key],
+                                          process_factory=target_process, encoding=None)
+    target_port = target.get_port()
+    key_text = host_key.export_public_key().decode().strip()
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    deliveries = []
+
+    class Control:
+        async def request_royal_ssh(self, data):
+            deliveries.append(data.copy())
+            assert broker.accept_credential({"challenge": data["challenge"],
+                                             "address": "127.0.0.1",
+                                             "username": "device-user",
+                                             "password": "device-password-marker"})
+            assert not broker.accept_credential({"challenge": data["challenge"],
+                                                 "address": "127.0.0.1",
+                                                 "username": "device-user",
+                                                 "password": "device-password-marker"})
+            return {"status": "SUCCESS"}
+
+    proxy.control_plane = Control()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+                        **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"[127.0.0.1]:{target_port} {key_text}\n"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    connect = asyncssh.connect
+
+    def connect_target(host, **kwargs):
+        return connect(host, port=target_port, **kwargs)
+
+    monkeypatch.setattr("proxy.src.royal_ssh.asyncssh.connect", connect_target)
+    caplog.set_level(logging.DEBUG, logger="asyncssh")
+    asyncssh.set_debug_level(3)
+    try:
+        async with connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                           username=_client_username(gateway_tls), client_factory=Client,
+                           known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None) as conn:
+            result = await conn.run(encoding=None)
+            assert b"target-ready" in result.stdout
+            assert result.exit_status == 0
+            with pytest.raises(asyncssh.ChannelOpenError):
+                await conn.open_connection("127.0.0.1", target_port)
+            with pytest.raises(asyncssh.ProcessError):
+                await conn.run(check=True, encoding=None)
+        assert len(deliveries) == 1
+        assert deliveries[0]["device_id"] == "device-id"
+        assert "device-password-marker" not in caplog.text
+        assert not any(hasattr(record, "packet") for record in caplog.records)
+        assert "Trying password auth" in caplog.text
+    finally:
+        asyncssh.set_debug_level(1)
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+        target.close()
+        await target.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_unknown_gateway_cannot_authenticate(tmp_path, gateway_tls):
+    """A client outside the configured gateway networks never submits a request."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    target_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+                        **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["192.0.2.1/32"],
+                        "known_hosts": f"device.example {target_key}"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    try:
+        with pytest.raises((asyncssh.Error, OSError)):
+            await asyncssh.connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                                   username=_client_username(gateway_tls), client_factory=Client,
+                                   known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None)
+        assert not broker.pending
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_gateway_certificate_must_be_explicitly_pinned(tmp_path, gateway_tls):
+    """A different valid certificate from the same CA cannot reach SSH."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    target_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {target_key}"})
+    gateway = await _gateway_listener(broker, gateway_tls, client=gateway_tls.other)
+    try:
+        with pytest.raises((asyncssh.Error, OSError)):
+            await asyncssh.connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                                   username=_client_username(gateway_tls), client_factory=Client,
+                                   known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None)
+        assert not broker.pending and not broker.connections
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_gateway_local_client_needs_the_selected_private_key(tmp_path, gateway_tls):
+    """Gateway-local access alone cannot register an approval challenge."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    target_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {target_key}"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    wrong_key = asyncssh.generate_private_key("ssh-ed25519")
+    try:
+        with pytest.raises(asyncssh.PermissionDenied):
+            await asyncssh.connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                                   username=_client_username(gateway_tls), client_keys=[wrong_key],
+                                   known_hosts=None, agent_path=None)
+        assert not broker.pending
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["missing_client_certificate", "wrong_proxy_name"])
+async def test_gateway_tls_rejects_missing_identity_or_wrong_proxy(tmp_path, gateway_tls, kind):
+    """Neither anonymous clients nor an unverified proxy can reach SSH."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    target_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {target_key}"})
+    gateway = None
+    try:
+        if kind == "missing_client_certificate":
+            context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=gateway_tls.ca)
+            try:
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", broker.listener.sockets[0].getsockname()[1],
+                    ssl=context, server_hostname="127.0.0.1")
+                writer.write(b"SSH-2.0-no-certificate\r\n")
+                await writer.drain()
+                assert await asyncio.wait_for(reader.read(1), 5) == b""
+                writer.close()
+                await writer.wait_closed()
+            except (OSError, ssl.SSLError):
+                pass
+        else:
+            gateway = await _gateway_listener(broker, gateway_tls, server_name="wrong.example")
+            with pytest.raises((asyncssh.Error, OSError)):
+                await asyncssh.connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                                       username=_client_username(gateway_tls), client_factory=Client,
+                                       known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None)
+        assert not broker.pending and not broker.connections
+    finally:
+        if gateway is not None:
+            gateway.close()
+            await gateway.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_invalidates_pending_approval(tmp_path, gateway_tls):
+    """A disconnected SSH connection cannot receive a late credential."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    registered = asyncio.Event()
+    request = {}
+
+    class Control:
+        async def request_royal_ssh(self, data):
+            request.update(data)
+            registered.set()
+            return {"status": "SUCCESS"}
+
+    proxy.control_plane = Control()
+    target_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+                        **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {target_key}"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    conn = await asyncssh.connect(
+        "127.0.0.1", gateway.sockets[0].getsockname()[1], username=_client_username(gateway_tls),
+        client_factory=Client, known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None)
+    try:
+        await conn.create_process(encoding=None)
+        await asyncio.wait_for(registered.wait(), 5)
+        conn.close()
+        await conn.wait_closed()
+        for _ in range(50):
+            if not broker.pending:
+                break
+            await asyncio.sleep(0.01)
+        assert not broker.accept_credential({"challenge": request["challenge"],
+                                             "address": "127.0.0.1",
+                                             "username": "device-user",
+                                             "password": "device-password-marker"})
+    finally:
+        conn.close()
+        await conn.wait_closed()
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_device_host_key_mismatch_never_sends_password(tmp_path, monkeypatch, gateway_tls):
+    """A device with an untrusted key is rejected before password authentication."""
+    attempts = []
+
+    class Untrusted(Target):
+        def validate_password(self, username, password):
+            attempts.append(username)
+            return True
+
+    target = await asyncssh.create_server(
+        Untrusted, "127.0.0.1", 0,
+        server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")])
+    target_port = target.get_port()
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+
+    class Control:
+        async def request_royal_ssh(self, data):
+            accepted = broker.accept_credential({"challenge": data["challenge"],
+                                                 "address": "127.0.0.1",
+                                                 "username": "device-user",
+                                                 "password": "device-password-marker"})
+            return {"status": "SUCCESS" if accepted else "ERROR"}
+
+    proxy.control_plane = Control()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+                        **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"[127.0.0.1]:{target_port} {trusted_key}\n"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    connect = asyncssh.connect
+    monkeypatch.setattr("proxy.src.royal_ssh.asyncssh.connect",
+                        lambda host, **kwargs: connect(host, port=target_port, **kwargs))
+    try:
+        async with connect("127.0.0.1", gateway.sockets[0].getsockname()[1],
+                           username=_client_username(gateway_tls), client_factory=Client,
+                           known_hosts=None, client_keys=[gateway_tls.ssh_key], agent_path=None) as conn:
+            result = await conn.run(encoding=None)
+            assert result.exit_status == 1
+        assert not attempts
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+        target.close()
+        await target.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_active_target_and_client_sessions(tmp_path, monkeypatch, gateway_tls):
+    """A completed shutdown leaves no live SSH bridge or target connection."""
+    ready = asyncio.Event()
+    closed = asyncio.Event()
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def target_process(process):
+        ready.set()
+        try:
+            await process.wait_closed()
+        finally:
+            closed.set()
+
+    target = await asyncssh.create_server(Target, "127.0.0.1", 0,
+                                          server_host_keys=[host_key],
+                                          process_factory=target_process, encoding=None)
+    target_port = target.get_port()
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+
+    class Control:
+        async def request_royal_ssh(self, data):
+            accepted = broker.accept_credential({"challenge": data["challenge"],
+                                                 "address": "127.0.0.1",
+                                                 "username": "device-user",
+                                                 "password": "device-password-marker"})
+            return {"status": "SUCCESS" if accepted else "ERROR"}
+
+    proxy.control_plane = Control()
+    key_text = host_key.export_public_key().decode().strip()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+                        **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"[127.0.0.1]:{target_port} {key_text}\n"})
+    gateway = await _gateway_listener(broker, gateway_tls)
+    connect = asyncssh.connect
+    monkeypatch.setattr("proxy.src.royal_ssh.asyncssh.connect",
+                        lambda host, **kwargs: connect(host, port=target_port, **kwargs))
+    try:
+        async with connect("127.0.0.1", gateway.sockets[0].getsockname()[1], username=_client_username(gateway_tls),
+                           client_factory=Client, known_hosts=None,
+                           client_keys=[gateway_tls.ssh_key], agent_path=None) as conn:
+            await conn.create_process(encoding=None)
+            await asyncio.wait_for(ready.wait(), 5)
+            await asyncio.wait_for(broker.stop(), 5)
+            await asyncio.wait_for(closed.wait(), 5)
+            assert not broker.sessions
+            assert conn.is_closed()
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await broker.stop()
+        target.close()
+        await target.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_cannot_acknowledge_unfinished_target_close(tmp_path):
+    """A later stop waits for target cleanup even if the first caller was cancelled."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False, _data_dir=str(tmp_path))
+    broker = RoyalSSHBroker(proxy)
+    started, release, session_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class DelayedTarget:
+        def close(self):
+            started.set()
+
+        async def wait_closed(self):
+            await release.wait()
+
+    async def session():
+        task = asyncio.current_task()
+        broker.sessions.add(task)
+        session_ready.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            broker.sessions.discard(task)
+            await asyncio.shield(broker._track_target_close(DelayedTarget()))
+
+    session_task = asyncio.create_task(session())
+    await session_ready.wait()
+    first = asyncio.create_task(broker.stop())
+    await asyncio.wait_for(started.wait(), 5)
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    second = asyncio.create_task(broker.stop())
+    await asyncio.sleep(0)
+    assert not second.done()
+    release.set()
+    await asyncio.wait_for(second, 5)
+    assert session_task.done() and not broker.target_closures
+
+
+@pytest.mark.asyncio
+async def test_stop_rejects_cancelled_client_and_target_close(tmp_path):
+    """A cancelled close is not evidence that either endpoint has disconnected."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False, _data_dir=str(tmp_path))
+
+    class CancelledClient:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            raise asyncio.CancelledError
+
+    broker = RoyalSSHBroker(proxy)
+    broker.connections.add(CancelledClient())
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        await broker.stop()
+
+    started = asyncio.Event()
+
+    class IncompleteTarget:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            started.set()
+            await asyncio.Event().wait()
+
+    broker = RoyalSSHBroker(proxy)
+    target_close = broker._track_target_close(IncompleteTarget())
+    await asyncio.wait_for(started.wait(), 5)
+    target_close.cancel()
+    await asyncio.gather(target_close, return_exceptions=True)
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_gateway_cleanup_remains_tracked(tmp_path):
+    """Tunnel cancellation cannot make shutdown skip a gateway close."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False, _data_dir=str(tmp_path))
+    broker = RoyalSSHBroker(proxy)
+    closed, release = asyncio.Event(), asyncio.Event()
+
+    class GatewayWriter:
+        def get_extra_info(self, name):
+            return None
+
+        def close(self):
+            closed.set()
+
+        async def wait_closed(self):
+            await release.wait()
+
+    tunnel = asyncio.create_task(broker._gateway_connection(None, GatewayWriter()))
+    await asyncio.wait_for(closed.wait(), 5)
+    tunnel.cancel()
+    await asyncio.gather(tunnel, return_exceptions=True)
+    stopping = asyncio.create_task(broker.stop())
+    await asyncio.sleep(0)
+    assert not stopping.done()
+    release.set()
+    await asyncio.wait_for(stopping, 5)
+    assert not broker.gateway_closures
+
+
+@pytest.mark.asyncio
+async def test_gateway_cleanup_closes_all_endpoints_and_reports_failure(tmp_path):
+    """One failed close does not prevent other endpoint closes or permit acknowledgement."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False, _data_dir=str(tmp_path))
+    broker = RoyalSSHBroker(proxy)
+    closed = []
+
+    class Endpoint:
+        def __init__(self, fail):
+            self.fail = fail
+
+        def close(self):
+            closed.append(self)
+            if self.fail:
+                raise OSError("close failed")
+
+        async def wait_closed(self):
+            if self.fail:
+                raise asyncio.CancelledError
+
+    endpoints = [Endpoint(True), Endpoint(False), Endpoint(False)]
+    cleanup = broker._track_gateway_close(*endpoints)
+    await asyncio.gather(cleanup, return_exceptions=True)
+    assert closed == endpoints
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_tenant_reassignment_closes_pending_sessions(tmp_path, gateway_tls):
+    """Reconfiguration is idempotent, but a tenant change invalidates pending requests."""
+    proxy = ProxySpoke("proxy", {"data_dir": str(tmp_path)})
+    proxy.tls_cert, proxy.tls_key = gateway_tls.server[:2]
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    config = {"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+              **_gateway_config(gateway_tls),
+              "gateway_cidrs": ["127.0.0.1/32"],
+              "known_hosts": f"device.example {trusted_key}"}
+    assert (await proxy._apply_config({"tenant_id": "tenant-a", "royal_sync": config}))["status"] == "SUCCESS"
+    broker = proxy._royal_ssh
+    future = asyncio.get_running_loop().create_future()
+    broker.pending["x" * 32] = future
+    assert (await proxy._apply_config({"tenant_id": "tenant-a", "royal_sync": config}))["status"] == "SUCCESS"
+    assert proxy._royal_ssh is broker and not future.cancelled()
+    assert (await proxy._apply_config({"tenant_id": "tenant-b"}))["status"] == "SUCCESS"
+    assert proxy._royal_ssh is None and future.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_hub_disconnect_stops_listener_until_fresh_configuration(tmp_path, gateway_tls):
+    """Disconnect revokes pending work and requires a fresh reconnect push."""
+    proxy = ProxySpoke("proxy", {"data_dir": str(tmp_path)})
+    proxy.tls_cert, proxy.tls_key = gateway_tls.server[:2]
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    config = {"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+              **_gateway_config(gateway_tls),
+              "gateway_cidrs": ["127.0.0.1/32"],
+              "known_hosts": f"device.example {trusted_key}"}
+    payload = {"tenant_id": "tenant-a", "royal_sync": config}
+    assert (await proxy._apply_config(payload))["status"] == "SUCCESS"
+    old = proxy._royal_ssh
+    future = asyncio.get_running_loop().create_future()
+    old.pending["x" * 32] = future
+    await proxy.on_hub_disconnect()
+    assert proxy._royal_ssh is None and future.cancelled() and not old.running
+    assert (await proxy._apply_config(payload))["status"] == "SUCCESS"
+    assert proxy._royal_ssh is not old and proxy._royal_ssh.running
+    await proxy.on_hub_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_certificate_rotation_restarts_royal_with_new_tls_identity(tmp_path, gateway_tls, monkeypatch):
+    """Certificate installs and path changes replace the running Royal TLS context."""
+    proxy = ProxySpoke("proxy", {"data_dir": str(tmp_path)})
+    proxy.tls_cert, proxy.tls_key = gateway_tls.server[:2]
+
+    async def no_web():
+        pass
+
+    monkeypatch.setattr(proxy, "_ensure_web_server", no_web)
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    config = {"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+              **_gateway_config(gateway_tls), "gateway_cidrs": ["127.0.0.1/32"],
+              "known_hosts": f"device.example {trusted_key}"}
+    assert (await proxy._apply_config({"tenant_id": "tenant-a", "royal_sync": config}))["status"] == "SUCCESS"
+    old = proxy._royal_ssh
+    pending = asyncio.get_running_loop().create_future()
+    old.pending["x" * 32] = pending
+    _, key, pem = gateway_tls.other
+    key_pem = await asyncio.to_thread(Path(key).read_text, encoding="utf-8")
+    result = await proxy._apply_cert({"cert": pem, "key": key_pem})
+    assert result["status"] == "SUCCESS"
+    assert pending.cancelled() and not old.running and proxy._royal_ssh is not old
+
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cadata=gateway_tls.ca)
+    context.check_hostname = False
+    context.load_cert_chain(*gateway_tls.client[:2])
+    port = proxy._royal_ssh.listener.sockets[0].getsockname()[1]
+    _, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context)
+    assert writer.get_extra_info("ssl_object").getpeercert(binary_form=True) == ssl.PEM_cert_to_DER_cert(pem)
+    writer.close()
+    await writer.wait_closed()
+
+    old = proxy._royal_ssh
+    result = await proxy._apply_config({"tls_cert": gateway_tls.server[0], "tls_key": gateway_tls.server[1]})
+    assert result["status"] == "SUCCESS" and proxy._royal_ssh is not old and not old.running
+    assert (await proxy._apply_cert({"cert": "invalid", "key": "invalid"}))["status"] == "ERROR"
+    assert proxy._royal_ssh is None
+
+
+@pytest.mark.asyncio
+async def test_queued_refresh_fetches_current_settings_from_hub(tmp_path):
+    """A queued refresh applies fresh hub state, never an old queued snapshot."""
+    proxy = ProxySpoke("proxy", {"data_dir": str(tmp_path)})
+    received = []
+
+    class Control:
+        async def request_to_hub(self, kind, data, timeout):
+            received.append((kind, data))
+            return {"status": "SUCCESS", "config": {
+                "tenant_id": "tenant-b", "tenant_shared": False,
+                "royal_sync": {"enabled": False}}}
+
+    proxy.control_plane = Control()
+    result = await proxy.handle_command("ROYAL_CONFIG_REFRESH", {})
+    assert result["status"] == "SUCCESS"
+    assert proxy.tenant_id == "tenant-b"
+    assert received == [("ROYAL_CONFIG_GET", {})]
+
+
+@pytest.mark.asyncio
+async def test_hub_approval_to_verified_device_end_to_end(tmp_path, monkeypatch, gateway_tls):
+    """A real SSH client reaches a fake device only after the hub approves its request."""
+    import royal_broker
+
+    monkeypatch.setenv("LM_APP_ENCRYPTION", "1")
+    key = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def target_process(process):
+        process.stdout.write(b"approved-device\n")
+        process.exit(0)
+
+    target = await asyncssh.create_server(Target, "127.0.0.1", 0, server_host_keys=[key],
+                                          process_factory=target_process, encoding=None)
+    target_port = target.get_port()
+    trusted = f"[127.0.0.1]:{target_port} {key.export_public_key().decode().strip()}"
+    settings = {"enabled": True, "port": 2222, "bind_host": "127.0.0.1",
+                **_gateway_config(gateway_tls),
+                "proxy_host": "proxy.example.test", "gateway_cidrs": ["127.0.0.1/32"],
+                "authorized_clients": [{"fingerprint": gateway_tls.ssh_key.get_fingerprint("sha256"),
+                                        "user_id": "operator"}],
+                "known_hosts": trusted, "device_bindings": [{
+                    "device_id": "device-id", "address": "127.0.0.1",
+                    "vault_credential": {"bucket": "acme", "name": "device-login"},
+                }]}
+    socket = object()
+    state = SimpleNamespace(
+        tenant_state={"tenants": {"acme": {"royal_sync": settings}}},
+        system_state={"users": {"operator": {}}, "global_config": {"nw_devices": [{
+            "id": "device-id", "tenant_id": "acme", "name": "Switch", "address": "127.0.0.1",
+            "vault_credential": {"bucket": "acme", "name": "device-login"},
+        }]}},
+        get_spoke_tenant=lambda pk: "acme",
+    )
+    hub = SimpleNamespace(
+        state=state, spoke_module_types={"proxy": "proxy"}, approved_modules={"proxy": True},
+        spoke_authenticated={"proxy": True}, active_connections={"proxy": socket},
+        spoke_enc_capable={"proxy": True},
+    )
+    hub_broker = RoyalBroker(hub)
+    hub_broker.set_bindings("acme", settings, hub_broker.prepare_bindings("acme", settings))
+    proxy = SimpleNamespace(tenant_id="acme", tenant_shared=False, _data_dir=str(tmp_path),
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    listener = RoyalSSHBroker(proxy)
+    challenge = {}
+
+    class Control:
+        async def request_royal_ssh(self, data):
+            challenge.update(data)
+            accepted = hub_broker.begin(SimpleNamespace(pk="proxy", websocket=socket), data)
+            if accepted:
+                pending = hub_broker.peek(data["challenge"])
+                accepted = await hub_broker.approve(data["challenge"], pending, lambda: True, "operator")
+            return {"status": "SUCCESS" if accepted else "ERROR"}
+
+    async def vault(*args):
+        return {"username": "device-user", "password": "device-password-marker"}
+
+    async def deliver(sid, command, data, timeout):
+        return {"status": "SUCCESS" if listener.accept_credential(data) else "ERROR"}
+
+    monkeypatch.setattr(royal_broker.cred_vault, "automation_get", vault)
+    hub.request_response = deliver
+    proxy.control_plane = Control()
+    await listener.start({**settings, "port": 0, "config_version": config_version("acme", settings),
+                          "authorized_clients": [gateway_tls.ssh_key.get_fingerprint("sha256")]})
+    gateway = await _gateway_listener(listener, gateway_tls)
+    connect = asyncssh.connect
+    monkeypatch.setattr("proxy.src.royal_ssh.asyncssh.connect",
+                        lambda host, **kwargs: connect(host, port=target_port, **kwargs))
+    try:
+        async with connect("127.0.0.1", gateway.sockets[0].getsockname()[1], username=_client_username(gateway_tls),
+                           client_factory=Client, known_hosts=None,
+                           client_keys=[gateway_tls.ssh_key], agent_path=None) as conn:
+            result = await conn.run(encoding=None)
+            assert result.exit_status == 0 and b"approved-device" in result.stdout
+        assert hub_broker.peek(challenge["challenge"]) is None
+    finally:
+        gateway.close()
+        await gateway.wait_closed()
+        await listener.stop()
+        target.close()
+        await target.wait_closed()
