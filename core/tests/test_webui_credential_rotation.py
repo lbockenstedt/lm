@@ -1,0 +1,87 @@
+"""Exercise tenant rotation controls under the existing Node UI harness."""
+import json
+
+from test_webui_safe_html import _run
+from webui_src import WEBUI
+
+
+def test_rotation_controls_stage_write_only_values_and_escape_report():
+    """Policy, staging and checks use the tenant API without rendering secrets."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.lmViews = {{}};
+        globalThis.showToast = () => {{}};
+        const root = {{ isConnected: true, innerHTML: '', addEventListener() {{}} }};
+        const report = {{
+            policy: {{ period_days: 30, enabled: true }},
+            groups: [{{name: '<network>'}}],
+            counts: {{current: 0, unknown: 1}},
+            targets: [{{ id: 'd1', target: '<switch>', credential: '<network>',
+                status: 'unknown', desired_version: 2, check_supported: true, reset_supported: true }}],
+        }};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.body && JSON.parse(options.body)]);
+            return {{ok: true, json: async () => options.method === 'GET' ? report : {{status: 'ok'}}}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', [{{fields: ['password']}}]);
+        await new Promise(setImmediate);
+        const escaped = root.innerHTML.includes('&lt;switch&gt;');
+        const checked = root.innerHTML.includes('checked');
+        const password = {{value: 'new-synthetic-password'}};
+        const psk = {{value: 'synthetic-passphrase'}};
+        const form = {{
+            elements: {{name: {{value: '<network>'}}, field: {{value: 'password'}},
+                value: password, psk}},
+            querySelectorAll: () => [password, psk],
+        }};
+        root._lmActions.stage(form);
+        await new Promise(setImmediate);
+        const cleared = password.value === '' && psk.value === '';
+        const hidden = !root.innerHTML.includes('new-synthetic-password')
+            && !root.innerHTML.includes('synthetic-passphrase');
+        root._lmActions.policy({{elements: {{period: {{value: '60'}}, enabled: {{checked: true}}}},
+            querySelectorAll: () => []}});
+        await new Promise(setImmediate);
+        root._lmActions.check({{dataset: {{name: '<network>', device: 'd1'}}}});
+        await new Promise(setImmediate);
+        root._lmActions.apply({{dataset: {{name: '<network>', device: 'd1'}}}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{escaped, checked, cleared, hidden, calls}}));
+    """)
+    assert all(result[k] for k in ("escaped", "checked", "cleared", "hidden"))
+    writes = [body for _, body in result["calls"] if body]
+    assert writes == [
+        {"bucket": "t1", "name": "<network>", "value": {"password": "new-synthetic-password"},
+         "psk": "synthetic-passphrase"},
+        {"bucket": "t1", "period_days": 60, "enabled": True},
+        {"bucket": "t1", "name": "<network>", "device_id": "d1"},
+        {"bucket": "t1", "name": "<network>", "device_id": "d1"},
+    ]
+
+
+def test_rotation_ignores_stale_bucket_reply():
+    """Switching buckets discards a slow prior response."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.lmViews = {{}};
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const pending = [];
+        globalThis.fetch = (url, options) => new Promise(resolve => pending.push(resolve));
+        await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', []);
+        lmViews.credentialRotation(root, 't2', []);
+        pending[0]({{ok: true, json: async () => ({{
+            policy: {{period_days: 7}}, groups: [], counts: {{}},
+            targets: [{{target: 'OLD TENANT', status: 'unknown'}}],
+        }})}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{hidden: !root.innerHTML.includes('OLD TENANT')}}));
+    """)
+    assert result["hidden"]

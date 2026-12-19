@@ -28,6 +28,8 @@ from fastapi.responses import JSONResponse
 from api import HTTPException, Request, access, logger
 # The vault itself (storage, encryption, audit).
 import cred_vault as _cv
+import credential_rotation as _rotation
+import password_generator as _passwords
 
 # Headers that stop browsers and proxies from caching a revealed secret.
 _NO_STORE = {
@@ -113,12 +115,39 @@ def register(app, hub, ctx):
         if not _reachable(sess, bucket):
             raise HTTPException(status_code=404, detail="bucket not found")
 
+    def _rotation_tenant(request, bucket):
+        """Require an assigned tenant admin and an exact live tenant bucket.
+
+        Global-admin vault reach does not grant rotation authority over tenant
+        devices. A tenant administrator must own this operation.
+        """
+        sess = _sess(request)
+        if (not access.is_tenant_admin(sess) or access.is_admin(sess) or access.is_read_only(sess)
+                or bucket == _cv.ADMIN_BUCKET or bucket not in _acting_tenants(sess)
+                or bucket not in _all_tenants(hub)):
+            raise HTTPException(status_code=404, detail="tenant not found")
+        return sess
+
+    def _protect_rotation_ref(bucket, name):
+        """Refuse ordinary edits that would erase a credential recovery version."""
+        if _rotation.managed_ref(hub, bucket, name):
+            raise HTTPException(status_code=409, detail="Use Rotation to stage a new credential version")
+
     async def _body(request: Request) -> dict:
         """Read the JSON body (defaulting to {})."""
         try:
             return await request.json() or {}
         except Exception:
             return {}
+
+    async def _rotation_body(request):
+        """Validate rotation payload shape before touching tenant or vault state."""
+        body = await _body(request)
+        if not isinstance(body, dict) or any(
+                key in body and not isinstance(body[key], str)
+                for key in ("bucket", "name", "psk", "device_id")):
+            raise HTTPException(status_code=400, detail="rotation identity fields must be strings")
+        return body
 
     def _guard(fn):
         """Map domain/vault errors to clean HTTP codes."""
@@ -175,6 +204,9 @@ def register(app, hub, ctx):
             name = ("Global Admin slot" if is_admin_slot else labels.get(b, b))
             out.append({**rec, "name": name, "is_admin_slot": is_admin_slot,
                         "is_orphan": is_orphan,
+                        "can_rotate": access.is_tenant_admin(sess) and not access.is_admin(sess)
+                                      and not access.is_read_only(sess)
+                                      and b in _acting_tenants(sess) and b in _all_tenants(hub),
                         # Secrets encrypted under the bucket pass-phrase — these
                         # are what a pass-phrase reset would have to discard.
                         "psk_secret_count": _cv.count_psk_secrets(hub, b)})
@@ -234,6 +266,7 @@ def register(app, hub, ctx):
         to_bucket = (body.get("to_bucket") or "").strip()
         _require_reach(sess, bucket)
         _require_reach(sess, to_bucket)
+        _protect_rotation_ref(bucket, (body.get("name") or "").strip())
         # Move it.
         res = await _cv.move_secret(
             hub, bucket, (body.get("name") or "").strip(), to_bucket,
@@ -336,6 +369,73 @@ def register(app, hub, ctx):
         return {"status": "ok", "bucket": bucket}
 
     # ── secret CRUD ─────────────────────────────────────────────────────────
+    @app.post("/tenant/cred-vault/password/generate")
+    async def cv_generate_password(request: Request):
+        """Generate an unsaved password without reading or changing vault contents."""
+        body = await _body(request)
+        if (not isinstance(body, dict) or set(body) - {"bucket", "length", "numbers", "specials"}
+                or not isinstance(body.get("bucket"), str)):
+            raise HTTPException(status_code=400, detail="Invalid password generator options")
+        _require_reach(_sess(request), body["bucket"].strip())
+        try:
+            password = _passwords.generate_password(
+                body.get("length", 24), body.get("numbers", True), body.get("specials", True))
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return JSONResponse({"password": password}, headers=_NO_STORE)
+
+    @app.get("/tenant/cred-vault/rotation")
+    async def cv_rotation_report(request: Request):
+        """Return this tenant's policy and secret-free compliance report."""
+        bucket = (request.query_params.get("bucket") or "").strip()
+        _rotation_tenant(request, bucket)
+        return JSONResponse(_rotation.report(hub, bucket), headers=_NO_STORE)
+
+    @app.post("/tenant/cred-vault/rotation/policy")
+    @_guard
+    async def cv_rotation_policy(request: Request):
+        """Set this tenant's rotation period without initiating device writes."""
+        body = await _rotation_body(request)
+        bucket = (body.get("bucket") or "").strip()
+        sess = _rotation_tenant(request, bucket)
+        result = await _rotation.set_policy(
+            hub, bucket, body.get("period_days"), body.get("enabled"), _actor(sess))
+        return {"status": "ok", "policy": result}
+
+    @app.post("/tenant/cred-vault/rotation/stage")
+    @_guard
+    async def cv_rotation_stage(request: Request):
+        """Stage a new password or API credential in this tenant's vault."""
+        body = await _rotation_body(request)
+        bucket = (body.get("bucket") or "").strip()
+        sess = _rotation_tenant(request, bucket)
+        result = await _rotation.stage(
+            hub, bucket, body.get("name"), body.get("value"), body.get("psk") or "",
+            _actor(sess))
+        return {"status": "ok", **result}
+
+    @app.post("/tenant/cred-vault/rotation/check")
+    @_guard
+    async def cv_rotation_check(request: Request):
+        """Verify a tenant-owned NW target, with a bounded login-attempt budget."""
+        body = await _rotation_body(request)
+        bucket = (body.get("bucket") or "").strip()
+        _rotation_tenant(request, bucket)
+        result = await _rotation.check(
+            hub, bucket, body.get("name"), body.get("device_id"))
+        return {"status": "ok", **result}
+
+    @app.post("/tenant/cred-vault/rotation/apply")
+    @_guard
+    async def cv_rotation_apply(request: Request):
+        """Reset a supported own-tenant account to its staged vault password."""
+        body = await _rotation_body(request)
+        bucket = (body.get("bucket") or "").strip()
+        _rotation_tenant(request, bucket)
+        result = await _rotation.check(hub, bucket, body.get("name"),
+                                       body.get("device_id"), apply=True)
+        return {"status": "ok", **result}
+
     @app.post("/tenant/cred-vault/secret")
     @_guard
     async def cv_put_secret(request: Request):
@@ -345,6 +445,7 @@ def register(app, hub, ctx):
         body = await _body(request)
         bucket = (body.get("bucket") or "").strip()
         _require_reach(sess, bucket)
+        _protect_rotation_ref(bucket, (body.get("name") or "").strip())
         # The secret value must be an object of fields.
         value = body.get("value")
         if not isinstance(value, dict):
@@ -399,6 +500,7 @@ def register(app, hub, ctx):
         body = await _body(request)
         bucket = (body.get("bucket") or "").strip()
         _require_reach(sess, bucket)
+        _protect_rotation_ref(bucket, (body.get("name") or "").strip())
         # Delete it and log it.
         await _cv.delete_secret(hub, bucket, body.get("name") or "",
                                 psk=body.get("psk") or "", actor=_actor(sess))

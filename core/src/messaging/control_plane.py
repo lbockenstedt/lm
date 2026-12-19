@@ -140,6 +140,7 @@ _KEEPALIVE_CMDS = {
     "NW_POLL", "NW_PROBE", "NW_LIST_DEVICES", "NW_GET_DEVICE_INFO",
     "NW_GET_MAC_TABLE", "NW_GET_ARP", "NW_GET_INTERFACES", "NW_GET_ENDPOINTS",
     "NW_GET_VLANS", "NW_RUN_CONFIG", "NW_SCAN", "NW_DISCOVER", "INSTALL_CERT",
+    "NW_AUDIT_FIREWALL", "NW_RESET_CREDENTIAL",
     # Console (serial console server): every one of these does live serial I/O
     # to attached gear (enumerate USB-serial adapters, cycle baud rates, log in
     # and read a banner to fingerprint a device, collect diagnostics). A host

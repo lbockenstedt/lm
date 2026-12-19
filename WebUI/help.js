@@ -23,6 +23,7 @@
     // module aliases; unknown views fall back to the doc index.
     const REGISTRY = {
         dashboard: 'architecture-topology',
+        compliance: 'compliance',
         setup: 'lm-hub',
         settings: 'lm-hub',
         system: 'lm-hub',

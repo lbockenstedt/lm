@@ -60,7 +60,7 @@ function _nwCategoryOf(objectType) {
             return 'Gateways';
         case 'aos_switch': case 'cx_switch': case 'ex_switch':
             return 'Switches';
-        case 'firewall': case 'opnsense':
+        case 'firewall': case 'opnsense': case 'pfsense':
             return 'Firewalls';
         case 'ipmi':
             return 'IPMI';

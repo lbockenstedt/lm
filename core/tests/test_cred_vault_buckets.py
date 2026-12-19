@@ -24,9 +24,10 @@ _ADMIN = "__admin__"
 
 
 def _load(ns_extra):
+    import access
     src = open(_CV_ROUTES).read()
     tree = ast.parse(src)
-    ns = {"Request": object, "HTTPException": Exception}
+    ns = {"Request": object, "HTTPException": Exception, "access": access}
     ns.update(ns_extra)
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _WANTED:
