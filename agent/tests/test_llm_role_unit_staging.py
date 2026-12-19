@@ -46,8 +46,10 @@ def _redirect_systemd(monkeypatch, unit_dir):
     monkeypatch.setattr(agent_spoke, "Path", redirect)
 
 
-def test_llm_role_post_install_stages_only_missing_units(tmp_path, monkeypatch):
-    """Loading LLM restores missing units once, without starting either service."""
+def test_llm_role_post_install_stages_missing_and_refreshes_drifted_units(
+        tmp_path, monkeypatch):
+    """Loading LLM installs missing units and refreshes drifted ones in place,
+    restarting each refreshed service so a changed Environment= takes effect."""
     lm_root = tmp_path / "lm"
     agent_dir = lm_root / "agent"
     agent_dir.mkdir(parents=True)
@@ -61,9 +63,17 @@ def test_llm_role_post_install_stages_only_missing_units(tmp_path, monkeypatch):
 
     calls = []
 
+    class _Result:
+        """Minimal completed-process stand-in for subprocess.run."""
+
+        returncode = 0
+        stderr = b""
+        stdout = b""
+
     def fake_run(args, **kwargs):
         """Record systemd calls without invoking the host service manager."""
         calls.append((args, kwargs))
+        return _Result()
 
     _redirect_systemd(monkeypatch, unit_dir)
     monkeypatch.setattr(agent_spoke.subprocess, "run", fake_run)
@@ -75,14 +85,26 @@ def test_llm_role_post_install_stages_only_missing_units(tmp_path, monkeypatch):
         target = unit_dir / name
         assert target.read_text(encoding="utf-8") == (agent_dir / name).read_text(encoding="utf-8")
         assert target.stat().st_mode & 0o777 == 0o644
+    # First pass: units were missing → installed, only daemon-reload ran.
     assert [args for args, _ in calls] == [["systemctl", "daemon-reload"]]
 
+    # Drift: an installed unit that differs from the repo template is
+    # refreshed in place and its service restarted so the new Environment
+    # takes effect without an installer re-run.
     serving = unit_dir / names[0]
     serving.write_text("operator-managed\n", encoding="utf-8")
     agent._role_post_install("llm")
 
-    assert serving.read_text(encoding="utf-8") == "operator-managed\n"
-    assert len(calls) == 2
+    assert serving.read_text(encoding="utf-8") == (agent_dir / names[0]).read_text(encoding="utf-8")
+    assert [args for args, _ in calls] == [
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "try-restart", names[0]],
+    ]
+    # A third pass sees matching content: no refresh, no restart.
+    agent._role_post_install("llm")
+    assert [args for args, _ in calls][-1] == ["systemctl", "daemon-reload"]
+    assert len(calls) == 4
 
 
 def test_llm_symlink_preserved_during_staging(tmp_path, monkeypatch):
