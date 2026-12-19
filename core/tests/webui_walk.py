@@ -59,6 +59,10 @@ def walk_ui(page, url, pause_ms=250, check_uuids=True):
     page.evaluate("window.__lmCertMonEnabled = true")
     views = page.evaluate("Object.keys(VIEW_SUBMENUS)") + STANDALONE_VIEWS
     for view in views:
+        # The fake-hub walk intentionally opens opt-in views (like Cert Monitor above),
+        # so it enables the Budget flag itself; production still gates on the real flag.
+        if view == 'budget':
+            page.evaluate('_budgetModuleEnabled = true')
         step(view, f"setView({json.dumps(view)})")
         if page.evaluate("currentView") != view:
             failures.append(f"{view}: setView did not open the view")

@@ -339,14 +339,16 @@ async function _refreshCertMonFlag(force = false) {
 
 // ── Budget (opt-in) ─────────────────────────────────────────────────────────
 // Backed by routes/budget.py (/api/budget/*). The left-nav item only renders
-// for users with budget access (canSeeBudget) while window.__lmBudgetEnabled
+// for users with budget access (canSeeBudget) while _budgetModuleEnabled
 // is true (refreshed on each status poll, throttled); the toggle lives in
 // System → General. Mirrors the Cert Monitor flag above — without it the
 // Budget nav never appears after enabling. /api/budget/settings serves
 // module_enabled to any signed-in user, so the flag is read for everyone.
 let _budgetFlagAt = 0;
+// Refreshes the opt-in Budget navigation state (_budgetModuleEnabled) and
+// rebuilds the nav when it changes; redirects away from Budget when disabled.
 async function _refreshBudgetFlag(force = false) {
-    if (!currentUser) { window.__lmBudgetEnabled = false; return; }
+    if (!currentUser) { _budgetModuleEnabled = false; return; }
     const now = Date.now();
     if (!force && now - _budgetFlagAt < 60000) return;
     _budgetFlagAt = now;
@@ -355,8 +357,8 @@ async function _refreshBudgetFlag(force = false) {
         if (!r.ok) return;
         const d = await r.json();
         const on = !!d.module_enabled;
-        if (on !== !!window.__lmBudgetEnabled) {
-            window.__lmBudgetEnabled = on;
+        if (on !== !!_budgetModuleEnabled) {
+            _budgetModuleEnabled = on;
             if (window.__lmNavArgs) _rebuildMainNav(...window.__lmNavArgs);
             if (!on && currentView === 'budget') setView('dashboard');
         }

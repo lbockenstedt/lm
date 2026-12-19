@@ -707,6 +707,9 @@ let currentSubGrandchild = '';
 let _opnFirewalls = [];
 let showHiddenOnlyFirewallRules = false;
 let currentUser = null;
+// Budget module opt-in flag (from /api/budget/settings), refreshed by
+// _refreshBudgetFlag in js/reports-alerts-security.js. Lexical, not window.*.
+let _budgetModuleEnabled = false;
 // Cached outerHTML of the admin-only nav items (Setup/Logs/System), captured
 // from the static HTML on first sight. Lets _rebuildMainNav restore them after
 // a rebuild that ran while isAdmin() was momentarily false dropped them from
@@ -4499,10 +4502,10 @@ function _rebuildMainNav(allSpokes, connections) {
         </div>`;
     // Budget — hub-side purchase tracking (routes/budget.py, /api/budget/*).
     // Global Admin only, and only once enabled in System → General
-    // (window.__lmBudgetEnabled, from /api/budget/settings) — same gating as
+    // (_budgetModuleEnabled, from /api/budget/settings) — same gating as
     // the Cert Monitor above. Banknotes icon.
     const _budgetNavHtml = () => `
-        <div onclick="setView('budget')" id="nav-budget" class="nav-item p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium">
+        <div data-action="nav-budget" id="nav-budget" class="nav-item p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium">
             <div><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v2.25C3 9.662 4.09 10.5 5.25 10.5h13.5c1.16 0 2.25-.838 2.25-2.25V6.75m-2.25-2.25v.75a.75.75 0 00.75.75h.75m-.75-.75V4.5m0 0V3.75c0-.754-.726-1.295-1.453-1.096A60.07 60.07 0 013.75 4.5h16.5"></path></svg></div>
             <span>Budget</span>
         </div>`;
@@ -4537,7 +4540,7 @@ function _rebuildMainNav(allSpokes, connections) {
         ${isAdmin() ? _llmNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _osUpdatesNavHtml() : ''}
         ${(isAdmin() && window.__lmCertMonEnabled) ? _certMonNavHtml() : ''}
-        ${(canSeeBudget() && window.__lmBudgetEnabled) ? _budgetNavHtml() : ''}
+        ${(canSeeBudget() && _budgetModuleEnabled) ? _budgetNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _credVaultNavHtml() : ''}
         ${isAdmin() ? _templateRepoNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _bugReportNavHtml() : ''}
@@ -4545,6 +4548,7 @@ function _rebuildMainNav(allSpokes, connections) {
         ${(!isAdmin() && isTenantAdmin()) ? _myDevicesNavHtml() : ''}
     `;
     mainNav.querySelector('#nav-llm')?.addEventListener('click', () => setView('llm'));
+    mainNav.querySelector('#nav-budget')?.addEventListener('click', () => setView('budget'));
     if (isAdmin() || isTenantAdmin()) {
         const button = document.createElement('button');
         button.id = 'nav-compliance';
@@ -4873,7 +4877,7 @@ async function setView(viewId) {
     }
     // Budget — only for users with budget access, and only while enabled
     // (the server also 403s every /api/budget/* route while the module is off).
-    if (viewId === 'budget' && !(canSeeBudget() && window.__lmBudgetEnabled)) {
+    if (viewId === 'budget' && !(canSeeBudget() && _budgetModuleEnabled)) {
         return;
     }
     // Directory (LDAP) has no MODULE_CLASSES entry (standalone view), so gate its
