@@ -38,7 +38,7 @@ CONF=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
 case "$1" in
   update)
-    exec apt-get update -qq -o DPkg::Lock::Timeout=120 ;;
+    exec apt-get update -qq -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=120 ;;
   dist-upgrade)
     exec apt-get dist-upgrade -y "${CONF[@]}" -o DPkg::Lock::Timeout=600 ;;
   upgrade-only)
