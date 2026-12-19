@@ -8,7 +8,7 @@ keywords: [compliance, pfsense, firewall, ports, api_keys, rotation]
 **Compliance** in the left menu reports evidence for the selected tenant.
 Tenant administrators see their own tenant's report. Global administrators can
 read a selected tenant's report, but cannot initiate SSH audits on its devices.
-This first iteration does not change firewall policies or rotate provider API
+The Overview tab does not change firewall policies or rotate provider API
 keys. The separate Credential Vault action can explicitly reset an existing
 local account on an SSH-managed AOS-CX switch or a named AOS-S manager using its
 staged password.
@@ -95,6 +95,76 @@ Repeated latest-password requests do not reassign the password or reset its age.
 The generic `NW_RUN_CONFIG` method and resets on other device families remain
 unsupported. There is no scheduled automatic reset.
 
+## Accounts: GreenLake / Central workspace access
+
+Open **Compliance → Accounts** for the selected tenant. Tenant administrators
+can add multiple named instances using automation-readable credentials already
+stored in their own Credential Vault. Global administrators and read-only users
+can read reports, but cannot change policies or remove accounts.
+The global Setup configuration API excludes these tenant policies and rejects
+attempts to replace them; account-removal approval must use the tenant-only routes.
+
+Use a GreenLake identity API bearer token, or a generic vault credential with
+`client_id`, `client_secret`, and `workspace_id`. Paired `api_key` / `api_secret`
+fields are also accepted for workspace OAuth when `workspace_id` is present.
+The workspace ID must be a valid UUID. Central Classic monitoring tokens are
+not interchangeable with GreenLake identity authorization. The credential
+needs **User view all** permission for complete audits and permission to remove
+workspace users for purge; verify these permissions on the intended workspace.
+Never paste a token into the Accounts page.
+
+New instances are **audit only**. **Audit now** reads all bounded pages of users
+and GreenLake's reported `lastLogin`, without removing anyone. Reports render
+from the persisted tenant cache; refreshing the page does not query GreenLake.
+Successful audits run daily; failed collections are retried on a five-minute
+floor. Manual audits also have a five-minute cooldown. The identity API defines
+its pagination offset as pages to skip. Inconsistent or incomplete pagination,
+more than 10,000 users, authentication failures and unsupported credentials
+block removal rather than silently treating a partial list as complete.
+
+Select and save **protected accounts**, especially essential administrators,
+break-glass accounts, automation identities and the API credential owner.
+Protection matches the account ID or case-insensitive username, survives
+renames/recreation, and applies across every account-audit instance in this
+tenant. Accounts absent from a later audit retain their saved protection.
+Changing protections cannot cancel a vendor removal already submitted.
+
+The default inactivity period is **90 days**; the tenant administrator can set
+1–3,650 days. Exactly the configured period is eligible. Missing, malformed,
+timezone-less or implausibly future login dates are **Unknown**, never removal
+candidates. `lastLogin` is GreenLake's reported login timestamp, not proof of
+all Central activity or API-key usage. Confirm that this signal covers your
+organization's login paths before enabling automatic purge.
+
+Enabling automatic purge requires a complete audit less than five minutes old,
+at least one protected account, and explicit approval for future workspace
+removals. Credential changes invalidate removal approval; a new audit and
+approval are required. Adding protections without widening an already approved
+policy is allowed without another fresh audit. Disabling purge remains possible
+even if its vault credential is unavailable.
+
+**Removal affects membership in the selected GreenLake workspace and all its
+applications, not just Central. It does not delete the global HPE identity.**
+An account unused for the configured period must request access again after
+removal; LM does not automatically re-invite it.
+
+Scheduled removal runs serial bounded batches of at most 100 accounts on a
+five-minute floor. **Purge named batch now** submits only the displayed eligible
+names under the saved, enabled policy. Before each removal LM rechecks current
+membership, identity, last login, protections and policy. It durably journals
+intent before DELETE and verifies membership disappearance afterward. DELETE
+is never retried. A timeout or accepted-but-unverified removal stays **pending**
+and the account becomes Unknown, not successful or eligible for another
+automatic DELETE. A later complete audit can resolve an absent membership;
+if it remains present, investigate the vendor outcome before taking action
+outside this initial release. Unstarted rows are **not_attempted**, distinct
+from uncertain removals. Removal history records the initiating policy/admin,
+timestamp and individual outcome.
+
+Cached evidence older than five minutes is labeled cached; failed, changed or
+24-hour-old sources are Unknown. Protected accounts remain protected even when
+evidence is unavailable. No live accounts were removed during development.
+
 ## After the initial release
 
 Support for passwords governed by **Aruba Central configuration management and
@@ -108,6 +178,11 @@ not merely change their local passwords.
 - `GET /tenant/compliance?tenant=<selected tenant>`: cached report and metadata.
 - `POST /tenant/compliance/audit`: `{tenant, device_id}`; explicit read-only NW collection.
 - `POST /tenant/compliance/keys`: `{tenant, provider, name, vault_name, issued_at, expires_at}`.
+- `GET /tenant/compliance/accounts?tenant=<selected tenant>`: cached account reports.
+- `POST /tenant/compliance/accounts/instances`: `{tenant, name, vault_credential: {bucket, name}}`.
+- `POST /tenant/compliance/accounts/policy`: `{tenant, instance_id, period_days, protected_ids, auto_purge, confirm_workspace_removal}`.
+- `POST /tenant/compliance/accounts/audit`: `{tenant, instance_id}`; read-only collection.
+- `POST /tenant/compliance/accounts/purge`: `{tenant, instance_id, user_ids}`; named approved batch.
 
 Dates are UTC epoch seconds or `null`. Collection and key-metadata writes
 require an owning, non-read-only tenant administrator.

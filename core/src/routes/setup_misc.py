@@ -1,6 +1,7 @@
 """Setup misc: subnet-filter, common VRFs, delete-user, GitHub repos/branches, global config."""
 # Regular expressions implement the charset allowlists for config values below.
 import re
+from account_compliance import STORE as ACCOUNT_COMPLIANCE_STORE
 
 # The common-VRF setting (lm#1992): its global_config key, the check both
 # write routes apply, and the card's data.
@@ -330,7 +331,9 @@ def register(app, hub, ctx):
     async def get_global_config():
         """Return the hub's stored global configuration dict."""
         hub = app.state.hub
-        return {"global_config": hub.state.system_state.get("global_config", {})}
+        # Tenant removal approvals are not editable global settings or browser capabilities.
+        config = hub.state.system_state.get("global_config", {})
+        return {"global_config": {k: v for k, v in config.items() if k != ACCOUNT_COMPLIANCE_STORE}}
 
     # Merge settings into the global configuration.
     @app.post("/setup/config")
@@ -344,6 +347,9 @@ def register(app, hub, ctx):
             # Read the body and take its "config" dict.
             data = await request.json()
             config = data.get("config", {})
+            # Global admins must not bypass the tenant-only Compliance policy routes.
+            if ACCOUNT_COMPLIANCE_STORE in config:
+                raise _ConfigValidationError("Account policies must be managed through tenant Compliance")
 
             # SECURITY: validate the fields that flow into the hub self-update
             # git argv (update_sources.* URLs + global_branch). They are
