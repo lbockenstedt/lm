@@ -50,6 +50,7 @@ def _load(put_calls, body_value):
         "_sess": lambda request: {"user": {"name": "admin"}},
         "_body": _fake_body,
         "_require_reach": lambda sess, bucket: None,
+        "_protect_rotation_ref": lambda bucket, name: None,
         "_actor": lambda sess: "admin",
         "_cv": types.SimpleNamespace(put_secret=_fake_put),
     }

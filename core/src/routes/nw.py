@@ -4051,7 +4051,7 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=400, detail="Missing device name or object_type")
             _validate_nw_address(new_dev.get("address"))
             if new_dev.get("object_type") not in ("aos_switch", "cx_switch",
-                                                   "ex_switch", "gateway", "ipmi"):
+                                                   "ex_switch", "gateway", "ipmi", "pfsense"):
                 raise HTTPException(status_code=400, detail="Invalid object_type")
             # Bind it to the caller's tenant and check its vault reference.
             _enforce_tenant_bind(request, new_dev, "network device")

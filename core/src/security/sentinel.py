@@ -69,7 +69,7 @@ class SentinelViolation(RuntimeError):
 _ALLOW: Dict[str, Set[str]] = {
     # Unattended (hub-mode) automation reads — background infra loops only.
     "vault.automation_get": {
-        "instance_vault", "henet_sync", "le_cache",
+        "instance_vault", "henet_sync", "le_cache", "credential_rotation",
         "routes.console", "routes.net_services",
         # ldap-server cert auto-issue: the HE.NET login for the ACME DNS-01 challenge.
         "routes.agents",

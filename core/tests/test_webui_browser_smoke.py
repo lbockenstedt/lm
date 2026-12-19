@@ -111,6 +111,51 @@ def test_uuid_check_sees_visible_text_only():
             browser.close()
 
 
+def test_vault_generator_fills_unsaved_password_with_selected_options(hub_url_and_session):
+    """Exercise the real vault dialog and generator API without saving a credential."""
+    base, token = hub_url_and_session
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            errors, writes = [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("request", lambda request: writes.append(request.url)
+                    if request.method == "POST" and request.url.split("?")[0].endswith(
+                        ("/tenant/cred-vault/secret", "/tenant/cred-vault/rotation/stage")) else None)
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.wait_for_function("typeof lmViews.passwordGenerator === 'function'")
+            page.evaluate("""() => {
+                currentView = 'credvault';
+                _cvCurrentBucket = 't1';
+                _cvBuckets = [{bucket: 't1', has_psk: true}];
+                _cvAddSecretModal();
+            }""")
+            root = page.locator("#cv-password-generator")
+            assert root.locator('[name="generator_length"]').input_value() == "24"
+            assert root.locator('[name="generator_numbers"]').is_checked()
+            assert root.locator('[name="generator_specials"]').is_checked()
+            root.get_by_role("button", name="Generate password").click()
+            page.wait_for_function("document.getElementById('cv-f-password').value.length === 24")
+            assert page.evaluate("""() => {
+                const value = document.getElementById('cv-f-password').value;
+                return /[a-z]/.test(value) && /[A-Z]/.test(value) && /[0-9]/.test(value)
+                    && /[^A-Za-z0-9]/.test(value);
+            }""")
+            root.locator('[name="generator_length"]').fill("32")
+            root.locator('[name="generator_numbers"]').uncheck()
+            root.locator('[name="generator_specials"]').uncheck()
+            root.get_by_role("button", name="Generate password").click()
+            page.wait_for_function("document.getElementById('cv-f-password').value.length === 32")
+            assert page.evaluate("/^[A-Za-z]+$/.test(document.getElementById('cv-f-password').value)")
+            assert not writes and not errors
+        finally:
+            browser.close()
+
+
 def test_llm_dashboard_shows_worker_status_badges_and_tooltips(hub_url_and_session):
     """Exercise the actual LLM page: worker status mapping, tooltips, and no Settings/Qualify controls."""
     base, token = hub_url_and_session
