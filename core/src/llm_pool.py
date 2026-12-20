@@ -1243,8 +1243,12 @@ class LlmPool:
             job["elapsed_s"] = round(time.monotonic() - started, 3)
             self._finish(job)
 
-    def _tenant_workers(self, tenant):
-        """Select the tenant's own pool even if it is entirely disconnected."""
+    def _tenant_worker_pools(self, tenant):
+        """Split the tenant's approved LLM workers into (own, shared), each sorted.
+
+        ``own`` is the tenant's own pool even when it is entirely disconnected;
+        ``shared`` is the Shared-tenant pool the tenant may overflow into.
+        """
         metadata = self.hub.state.system_state.get("module_metadata", {})
         own, shared = [], []
         for key, record in metadata.items():
@@ -1257,7 +1261,36 @@ class LlmPool:
                 own.append(key)
             elif tenant_is_shared(owner):
                 shared.append(key)
-        return sorted(own or shared)
+        return sorted(own), sorted(shared)
+
+    def _tenant_workers(self, tenant):
+        """The workers a request may dispatch to: own first, then Shared overflow.
+
+        A tenant with its own pool may overflow into the Shared pool when its own
+        workers cannot serve; a tenant with no own pool uses Shared right away.
+        """
+        own, shared = self._tenant_worker_pools(tenant)
+        return own + shared
+
+    def _routing_workers(self, tenant, model, digest, minimums=(0, 0), sampling=(),
+                         chat=False):
+        """The workers a request for one artifact may dispatch to, in priority order.
+
+        Own workers come first (least-recently-dispatched first). The Shared pool is
+        appended only when the own pool cannot serve the artifact now or once a busy
+        own worker frees up: overflow is a fallback for a tenant whose own workers are
+        unavailable, undersized, or do not hold the model, not a way to preempt the
+        queue while the own pool is merely busy. A tenant with no own pool uses Shared
+        right away.
+        """
+        own, shared = self._tenant_worker_pools(tenant)
+        own_first = sorted(own, key=lambda key: (self.last_dispatch.get(key, 0), key))
+        if not own or not any(self._eligible(key, tenant, model, digest, minimums,
+                                             sampling, busy_ok=True, chat=chat)
+                              for key in own):
+            own_first = own_first + sorted(
+                shared, key=lambda key: (self.last_dispatch.get(key, 0), key))
+        return own_first
 
     async def complete(self, tenant, data, *, on_status=None, max_wait_s=None):
         """Route a validated job without touching the durable message mailbox."""
@@ -1447,7 +1480,8 @@ class LlmPool:
         """True when some tenant worker can take this artifact right now."""
         model, digest, minimums, sampling = artifact
         return any(self._eligible(key, tenant, model, digest, minimums, sampling, chat=chat)
-                   for key in self._tenant_workers(tenant))
+                   for key in self._routing_workers(tenant, model, digest, minimums,
+                                                     sampling, chat=chat))
 
     def _could_serve_soon(self, tenant, artifacts, chat=False):
         """True when a connected approved worker holds an artifact but is busy or provisioning.
@@ -1457,7 +1491,8 @@ class LlmPool:
         """
         return any(self._eligible(key, tenant, model, digest, minimums, sampling, busy_ok=True, chat=chat)
                    for model, digest, minimums, sampling in artifacts
-                   for key in self._tenant_workers(tenant))
+                   for key in self._routing_workers(tenant, model, digest, minimums,
+                                                     sampling, chat=chat))
 
     def _job_models(self, data):
         """Resolve an exact request or the operator's ordered local task profile."""
@@ -1501,10 +1536,9 @@ class LlmPool:
         request.update({"chat": prompt} if chat else {"prompt": prompt, "format": output_format})
         if sampling:
             request["options"] = dict(sampling)
-        # Least-recently-dispatched first (never-used = 0), so idle workers win and
-        # load spreads; recheck all claims before each dispatch.
-        workers = sorted(self._tenant_workers(tenant),
-                         key=lambda key: (self.last_dispatch.get(key, 0), key))
+        # Own workers first, then Shared overflow only when the own pool cannot
+        # serve; recheck all claims before each dispatch.
+        workers = self._routing_workers(tenant, model, digest, minimums, sampling, chat=chat)
         for key in workers:
             if (not self._eligible(key, tenant, model, digest, minimums, sampling, chat=chat)
                     or self._older_waiter_wants(key, ticket)):

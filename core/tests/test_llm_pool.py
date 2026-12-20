@@ -207,25 +207,29 @@ def test_qualification_reserves_only_shared_test_worker_and_handles_old_reply():
         "cpu": {"worker": "c", "label": "CPU trial"},
         "owned": {"worker": "a", "label": "Not a test worker"},
     }}
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    # Python 3.9 binds an Event to the loop current at construction, while
+    # asyncio.run() uses a different loop, so the events are built inside the
+    # running coroutine and shared with the side effect through this holder.
+    holder = {}
 
     async def old_peer(*args, **kwargs):
         """Hold the slot until the older spoke's error arrives."""
-        entered.set()
-        await release.wait()
+        holder["entered"].set()
+        await holder["release"].wait()
         return {"payload": {"data": {"status": "ERROR", "message": "Unknown command"}}}
 
     async def exercise():
         """Verify reservation and the resulting terminal state."""
+        holder["entered"] = asyncio.Event()
+        holder["release"] = asyncio.Event()
         assert not pool.start_qualification("owned")
         assert pool.start_qualification("cpu")
         assert not pool.start_qualification("cpu")
-        await entered.wait()
+        await holder["entered"].wait()
         assert pool.dashboard()["jobs"][0]["state"] == "running"
         assert (await pool.complete("tenant-without-workers", JOB))["code"] == "no_capacity"
         task = next(t for t in asyncio.all_tasks() if t.get_coro().__name__ == "_qualify")
-        release.set()
+        holder["release"].set()
         await task
 
     pool.hub.request_response.side_effect = old_peer
@@ -401,8 +405,8 @@ def test_bootstrap_rejects_success_with_missing_or_invalid_options(options):
     assert job["state"] == "failed" and job["code"] == "unsupported_or_invalid_reply"
 
 
-def test_pool_tries_second_own_worker_and_never_spills_to_shared():
-    """A busy refusal can be retried; an offline own pool still hides Shared."""
+def test_pool_tries_second_own_worker_then_overflows_to_shared():
+    """A busy refusal retries the next own worker; an offline own pool overflows to Shared."""
     pool = make_pool()
     pool.hub.request_response.side_effect = [
         {"payload": {"data": {"status": "ERROR", "code": "busy"}}},
@@ -412,12 +416,15 @@ def test_pool_tries_second_own_worker_and_never_spills_to_shared():
     result = asyncio.run(pool.complete("Tenant-A", JOB))
     assert result["metrics"]["eval_duration"] == 120_000_000_000
     assert [call.args[0] for call in pool.hub.request_response.call_args_list] == ["a", "b"]
+    # Own workers offline: the request overflows to the Shared worker instead of giving up.
     for key in ("a", "b"):
         pool.hub.active_connections.pop(key)
         pool.hub.spoke_module_types.pop(key)
+    pool.hub.request_response.side_effect = None
+    pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "shared overflow"}
     result = asyncio.run(pool.complete("tenant-a", JOB))
-    assert result["code"] == "no_capacity"
-    assert pool.hub.request_response.call_count == 2
+    assert result["status"] == "SUCCESS"
+    assert pool.hub.request_response.call_args.args[0] == "c"
 
 
 @pytest.mark.parametrize(("payload", "expected"), [
@@ -447,7 +454,7 @@ def test_completion_diagnostics_forward_only_safe_metadata(payload, expected):
 
 
 def test_task_routes_only_to_workers_meeting_reported_guest_capacity():
-    """Skip old peers and undersized workers without spilling into Shared."""
+    """Skip undersized own workers by overflowing to a Shared worker that meets the minimum."""
     pool = make_pool()
     gib = 1024**3
     pool.hub.state.get_global_config = lambda: {"llm_task_models": {"coding": [
@@ -459,13 +466,18 @@ def test_task_routes_only_to_workers_meeting_reported_guest_capacity():
             "capabilities": {"mode": "cpu", "vcpus": 8, "ram_bytes": ram},
         })
     job = {"task": "coding", "prompt": JOB["prompt"]}
-    assert asyncio.run(pool.complete("tenant-a", job))["code"] == "no_capacity"
-    pool.hub.request_response.assert_not_called()
+    # Own workers a (no capacity report) and b (8 GiB < 16 GiB minimum) cannot serve;
+    # the request overflows to Shared worker c (32 GiB), which meets the minimum.
+    pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "valid"}
+    assert asyncio.run(pool.complete("tenant-a", job))["status"] == "SUCCESS"
+    assert pool.hub.request_response.call_args.args[0] == "c"
     pool.report("b", pool.hub.active_connections["b"], {
         "status": "SUCCESS", "models": {JOB["model"]: DIGEST}, "available": True,
         "capabilities": {"mode": "cpu", "vcpus": 8, "ram_bytes": 16 * gib,
                          "arch": "x86_64", "cpu_model": "Test CPU", "extra": "ignored"},
     })
+    # Once own worker b meets the minimum, it is preferred over the Shared overflow.
+    pool.hub.request_response.reset_mock()
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "valid"}
     assert asyncio.run(pool.complete("tenant-a", job))["status"] == "SUCCESS"
     assert pool.hub.request_response.call_args.args[0] == "b"
@@ -795,8 +807,10 @@ def test_slow_cpu_reply_is_advisory_not_failure(monkeypatch):
     import llm_pool
 
     start = pool.inventory["a"][0]
-    # The first value serves the pre-dispatch queue-capability probe.
-    clock = iter((start, start, start, start, start + 700, start + 700))
+    # The leading values serve the queue-capability and routing probes plus the
+    # dispatch clock; the jump to +700 s pushes elapsed past the slow-CPU advisory
+    # threshold. The margin keeps the sequence valid as probes are added or removed.
+    clock = iter(tuple([start] * 6) + tuple([start + 700] * 6))
     monkeypatch.setattr(llm_pool, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "preserved"}
     result = asyncio.run(pool.complete("tenant-a", JOB))
@@ -1116,7 +1130,11 @@ def test_least_recently_dispatched_idle_worker_goes_first():
     """Never-used workers win, then the one idle longest; ties break by key."""
     pool = make_pool()
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "ok"}
-    pool.last_dispatch["a"] = 5.0
+    # Seed "a" as recently dispatched from the live clock rather than a fixed
+    # timestamp: the monotonic() base is near boot on a fresh Mac, so a hardcoded
+    # value could land in the future and invert the ordering under test. "a" is
+    # then the oldest-dispatched worker relative to the next two dispatches.
+    pool.last_dispatch["a"] = llm_pool.time.monotonic()
     for _ in range(3):
         asyncio.run(pool.complete("tenant-a", JOB))
     assert [call.args[0] for call in pool.hub.request_response.call_args_list] == ["b", "a", "b"]
@@ -1304,7 +1322,8 @@ def test_no_queueing_when_no_worker_holds_the_model(monkeypatch):
     pool.reserved.update("ab")
     other = {"model": "other:latest", "digest": "c" * 64, "prompt": "x"}
     assert asyncio.run(pool.complete("tenant-a", other))["code"] == "no_capacity"
-    for key in "ab":
+    # Drop the own workers AND the Shared overflow so no connected worker remains.
+    for key in "abc":
         pool.hub.active_connections.pop(key)
     assert asyncio.run(pool.complete("tenant-a", JOB))["code"] == "no_capacity"
     assert pool.queued == 0
@@ -1759,25 +1778,29 @@ def test_backoff_doubles_and_is_capped(monkeypatch):
 def test_provisioner_runs_at_most_two_workers_at_once(monkeypatch):
     """A third worker waits for the next pass while two are busy."""
     pool = prov_pool(monkeypatch, workers="abc")
-    gate = asyncio.Event()
     seen = set()
+    # Python 3.9 binds an Event to the loop current at construction, while
+    # asyncio.run() uses a different loop, so the gate is built inside the
+    # running coroutine and shared with the side effect through this holder.
+    holder = {}
 
     async def slow(worker, command, data, timeout=None):
         """Hold every PREPARE until released, noting which workers are in flight."""
         seen.add(worker)
-        await gate.wait()
+        await holder["gate"].wait()
         return {"status": "ERROR", "code": "candidate_pull_failed"}
 
     pool.hub.request_response.side_effect = slow
 
     async def go():
         """Start a pass, let the pulls begin, then release them."""
+        holder["gate"] = asyncio.Event()
         await pool.provision_once()
         await asyncio.sleep(0.05)
         assert len(pool.provisioning) == 2 and len(seen) == 2
         await pool.provision_once()
         assert len(pool.provisioning) == 2
-        gate.set()
+        holder["gate"].set()
         await asyncio.gather(*list(pool.provision_tasks))
 
     asyncio.run(go())
@@ -1796,17 +1819,21 @@ def test_provisioner_knob_off_does_nothing(monkeypatch):
 def test_dashboard_shows_provisioning_with_model_label(monkeypatch):
     """While a model is being prepared the worker is 'provisioning', not 'busy'."""
     pool = prov_pool(monkeypatch)
-    gate = asyncio.Event()
+    # Python 3.9 binds an Event to the loop current at construction, while
+    # asyncio.run() uses a different loop, so the gate is built inside the
+    # running coroutine and shared with the side effect through this holder.
+    holder = {}
 
     async def slow(*args, **kwargs):
         """Hold the pull open so the dashboard can be sampled."""
-        await gate.wait()
+        await holder["gate"].wait()
         return {"status": "ERROR", "code": "candidate_pull_failed"}
 
     pool.hub.request_response.side_effect = slow
 
     async def go():
         """Sample the dashboard mid-pull."""
+        holder["gate"] = asyncio.Event()
         await pool.provision_once()
         await asyncio.sleep(0.05)
         row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
@@ -1814,7 +1841,7 @@ def test_dashboard_shows_provisioning_with_model_label(monkeypatch):
         assert row["detail"] == "Preparing " + CANDIDATES["gemma4-12b"]["label"]
         states = {c["key"]: c["state"] for c in row["catalog"]}
         assert states["gemma4-12b"] == "preparing" and set(states) == set(CANDIDATES)
-        gate.set()
+        holder["gate"].set()
         await asyncio.gather(*list(pool.provision_tasks))
 
     asyncio.run(go())
