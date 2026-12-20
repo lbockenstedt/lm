@@ -252,9 +252,8 @@ def strip_inline_secrets(record, storage_key):
 
 async def resolve_value(hub, record):
     """Resolve the record's referenced vault secret to its value dict, or
-    ``None`` when the record carries no reference. Raises nothing on a resolve
-    failure — returns ``None`` and logs — so a transient vault miss degrades to
-    'push whatever inline remains' rather than crashing the push loop."""
+    ``None`` when the record carries no reference. Named resolve failures log
+    and return ``None``; Current Password failures raise without inline fallback."""
     # No reference means nothing to resolve.
     ref = _normalize_ref(record)
     if ref is None:

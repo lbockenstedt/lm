@@ -1,4 +1,6 @@
 """Explicit Console current-password sources must follow versions without fallback."""
+import time
+
 import pytest
 
 import credential_rotation
@@ -64,6 +66,74 @@ def test_current_source_follows_latest_version_without_reselection(current_conso
         "t1": "current_password"}
 
 
+@pytest.mark.parametrize("failure", ["unavailable", "timeout"])
+def test_current_seed_failure_does_not_break_another_tenants_ports(
+        monkeypatch, caplog, failure):
+    """A failed current seed remains isolated and never falls back or leaks its error."""
+    # The existing auth fake pins its selected tenant to the first entry.
+    app, client = _client(role="admin", tenants=("t2", "t1"))
+    hub = app.state.hub
+    hub.state.system_state["global_config"]["console_credential_sources"] = {
+        "t1": "current_password"}
+    hub.get_all_spokes_by_type = lambda _kind: ["own", "foreign"]
+    hub.state.get_spoke_tenant = lambda sid: {"own": "t1", "foreign": "t2"}[sid]
+    hub.state.get_module_name = lambda sid: sid
+    hub.active_connections = {"own", "foreign"}
+    hub._primary_key = lambda sid: sid
+    hub.warm_get = lambda _kind, _sid: [
+        {"id": "port", "name": "Available port", "connected": True}]
+    hub.warm_fetched_at = lambda _kind, _sid: time.time()
+    password = "test-private-seed-password"
+
+    async def current(_hub, bucket):
+        """Fail only the opted-in tenant's current resolution."""
+        assert bucket == "t1"
+        if failure == "unavailable":
+            raise HTTPException(503, password)
+        return {"username": "current-admin", "password": password}
+
+    async def request(sid, command, payload, **kwargs):
+        """Return ports independently from a failed credential acknowledgement."""
+        hub.sent.append((sid, command, payload))
+        if command == "CONSOLE_SET_CREDENTIALS":
+            assert sid == "own"
+            raise TimeoutError(password)
+        return {"status": "SUCCESS", "data": {"ports": [
+            {"id": "port", "name": "Available port", "connected": True}]}}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    hub.request_response = request
+    response = client.get("/api/console/ports?tenant=t2")
+    assert response.status_code == 200, response.text
+    assert any(port["spoke_id"] == "foreign" for port in response.json()["ports"])
+    assert "own" not in hub._console_creds_seeded
+    attempted = [payload for sid, command, payload in hub.sent
+                 if sid == "own" and command == "CONSOLE_SET_CREDENTIALS"]
+    assert attempted == ([] if failure == "unavailable" else [
+        {"credentials": [{"username": "current-admin", "password": password}]}])
+    assert password not in response.text + caplog.text
+
+
+def test_current_source_reconnect_resolves_equivalent_spoke_tenant(current_console):
+    """A case/whitespace-equivalent spoke owner cannot trigger named credential fallback."""
+    hub, client, value, calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    hub._console_creds_seeded.clear()
+    hub.sent.clear()
+    calls.clear()
+    hub.state.get_spoke_tenant = lambda sid: {"own": " T1 ", "foreign": "t2"}[sid]
+    hub.state.get_module_name = lambda sid: sid
+    hub.active_connections = {"own", "foreign"}
+    hub._primary_key = lambda sid: sid
+    hub.warm_get = lambda _kind, _sid: [
+        {"id": "port", "name": "Available port", "connected": True}]
+    hub.warm_fetched_at = lambda _kind, _sid: time.time()
+    response = client.get("/api/console/ports?tenant=t1")
+    assert response.status_code == 200, response.text
+    assert ("own", "CONSOLE_SET_CREDENTIALS", {"credentials": [value]}) in hub.sent
+    assert set(calls) == {"t1"}
+
+
 def test_unavailable_current_source_does_not_use_named_or_legacy_credentials(
         current_console, monkeypatch, caplog):
     """Unavailable current data remains an explicit error and never seeds old accounts."""
@@ -107,6 +177,17 @@ def test_switch_back_to_named_accounts_is_explicit_and_tenant_scoped(current_con
     assert hub.sent == [("own", "CONSOLE_SET_CREDENTIALS", {
         "credentials": [{"username": "u1", "password": "p1"}]})]
     assert not credential_rotation.console_uses_current(hub, "t1")
+
+
+def test_named_source_switch_clears_an_equivalent_stored_tenant_key(current_console):
+    """A deliberate named switch cannot leave an equivalent current-source flag behind."""
+    hub, client, _value, _calls = current_console
+    hub.state.system_state["global_config"]["console_credential_sources"] = {
+        " T1 ": "current_password"}
+    result = client.post("/api/console/credentials/selection",
+                         json={"source": "named", "selected": ["primary"]})
+    assert result.status_code == 200, result.text
+    assert hub.state.system_state["global_config"]["console_credential_sources"] == {}
 
 
 def test_refresh_resolution_failure_is_explicit_pending(current_console, monkeypatch, caplog):

@@ -798,6 +798,7 @@ def register(app, hub, ctx):
     async def _console_current_credentials(hub, bucket):
         """Resolve one current tenant login without named, shared or legacy fallbacks."""
         import credential_rotation
+        bucket = credential_rotation.console_current_tenant(hub, bucket) or bucket
         try:
             value = await credential_rotation.current_credential(hub, bucket)
         except Exception as error:  # noqa: BLE001 -- provider errors can contain credentials
@@ -1131,8 +1132,13 @@ def register(app, hub, ctx):
             except Exception:  # noqa: BLE001
                 pass
 
-        # Seed all of them at once.
-        await asyncio.gather(*(_seed_one(sid) for sid in todo))
+        # A failed seed stays pending without breaking another tenant's data page.
+        results = await asyncio.gather(*(_seed_one(sid) for sid in todo),
+                                       return_exceptions=True)
+        for sid, result in zip(todo, results):
+            if isinstance(result, Exception):
+                logger.warning("console: credential seed pending for %r (%s)",
+                               sid, type(result).__name__)
 
     async def _console_refresh_current_credentials(tenant):
         """Re-seed only this tenant's consoles, retaining explicit delivery failures."""
@@ -2506,6 +2512,7 @@ def register(app, hub, ctx):
     async def _console_commit_selection(hub, bucket, body):
         """Validate then save one source under the tenant's existing rotation lock."""
         import cred_vault as _cv
+        import credential_rotation
         # Current Password is an explicit alternative to the old named-account sweep.
         source = body.get("source", "named")
         if source not in ("named", "current_password"):
@@ -2517,19 +2524,21 @@ def register(app, hub, ctx):
                 raise HTTPException(400, "Current Password cannot include named credentials")
             await _console_current_credentials(hub, bucket)
             config = hub.state.system_state.setdefault("global_config", {})
-            config.setdefault("console_credential_sources", {})[bucket] = source
+            sources = config.setdefault("console_credential_sources", {})
+            sources.pop(credential_rotation.console_current_tenant(hub, bucket) or bucket, None)
+            sources[bucket] = source
             hub.state._mark_dirty()
-            import credential_rotation
             refresh = await credential_rotation.refresh_current_bindings(hub, bucket)
             return {"status": "ok", "bucket": bucket, "source": source,
                     "selection_active": True, "module_refresh": refresh}
         # Switching back to named mode is deliberate, not an unavailable-current fallback.
         sources = hub.state.system_state.get("global_config", {}).get("console_credential_sources", {})
-        was_current = sources.get(bucket) == "current_password"
+        current_key = credential_rotation.console_current_tenant(hub, bucket) or bucket
+        was_current = credential_rotation.console_uses_current(hub, bucket)
         # No selection clears it back to "use everything".
         selected = body.get("selected", None)
         if selected is None:
-            sources.pop(bucket, None)
+            sources.pop(current_key, None)
             _console_set_selection(hub, bucket, [])
             if was_current:
                 refresh = await _console_refresh_current_credentials(bucket)
@@ -2547,7 +2556,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400,
                                 detail="none of the selected names are valid console/login "
                                        "secrets in this bucket")
-        sources.pop(bucket, None)
+        sources.pop(current_key, None)
         _console_set_selection(hub, bucket, names)
         if was_current:
             refresh = await _console_refresh_current_credentials(bucket)

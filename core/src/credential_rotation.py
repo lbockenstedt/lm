@@ -215,10 +215,16 @@ async def set_current_password(hub, tenant, name, psk, actor):
     return {"name": name or None, "module_refresh": refresh}
 
 
+def console_current_tenant(hub, tenant):
+    """Resolve the stored current-source bucket for an equivalent spoke tenant."""
+    config = hub.state.system_state.get("global_config", {}) or {}
+    return next((key for key, source in (config.get("console_credential_sources") or {}).items()
+                 if source == "current_password" and access.same_tenant(key, tenant)), None)
+
+
 def console_uses_current(hub, tenant):
     """Read the explicit Console source; an absent source preserves named selections."""
-    config = hub.state.system_state.get("global_config", {}) or {}
-    return (config.get("console_credential_sources") or {}).get(tenant) == "current_password"
+    return console_current_tenant(hub, tenant) is not None
 
 
 def current_bindings(hub, tenant):
