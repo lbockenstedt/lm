@@ -155,6 +155,60 @@ def test_second_read_served_from_cache_without_live_fetch():
     assert len(hub.live_calls) == 1  # fresh entry: no refresh fired
 
 
+def test_stale_status_follows_visible_vms_without_hiding_cache_failure():
+    """A filtered-out stale source must not badge a tenant's live VM."""
+    hub = _Hub()
+    data = {
+        "vms": [
+            {"unique_id": "live/100", "spoke_id": "live"},
+            {"unique_id": "cached/101", "spoke_id": "cached"},
+        ],
+        "stale": True,
+        "_pxmx_stale_spokes": ["cached"],
+        "spoke_connected": True,
+    }
+    hub.seed_warm("pxmx_vms", "_all_|agent=", data)
+    ctx = _ctx()
+
+    async def visible_only(request, data, module, ip_fields, explicit=None, **_kw):
+        """Return only the VM visible in this scope."""
+        return {**data, "vms": [vm for vm in data["vms"] if vm["spoke_id"] == "live"]}
+
+    ctx._filter_tenant = visible_only
+    app = FastAPI()
+    app.state.hub = hub
+    pxmx.register(app, hub, ctx)
+    client = TestClient(app)
+
+    body = client.get("/api/pxmx/vms").json()
+    assert [vm["unique_id"] for vm in body["vms"]] == ["live/100"]
+    assert body.get("stale") is not True
+    assert "_pxmx_stale_spokes" not in body
+    assert hub.warm_cache["pxmx_vms"]["_all_|agent="]["data"]["stale"] is True
+
+    hub.warm_cache["pxmx_vms"]["_all_|agent="]["error_at"] = time.time() + 1
+    body = client.get("/api/pxmx/vms").json()
+    assert body["stale"] is True
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_vm_list_uses_live_vm_without_cached_duplicate_warning():
+    """A fresh VM report is not badged because another spoke has a cached copy."""
+    hub = _Hub()
+    hub.get_all_spokes_by_type = lambda kind: ["cached", "live"] if kind == "hypervisor" else []
+
+    async def replies(sid, cmd, payload, timeout=30):
+        """Return one VM from both sources."""
+        vm = {"unique_id": "cluster/host/100", "node": "host",
+              "telemetry_ts": 100 if sid == "cached" else 200}
+        return {"payload": {"data": {"vms": [vm], "stale": sid == "cached"}}}
+
+    hub.request_response = replies
+    body = _build(hub).get("/api/pxmx/vms").json()
+    assert body["vms"][0]["spoke_id"] == "live"
+    assert body.get("stale") is not True
+
+
 def test_spoke_down_serves_warm_snapshot_stale():
     """The reboot warm-load path: spoke disconnected, but a prior live fetch
     left an (old) entry in the hub cache → serve it, badged stale, instead of

@@ -160,6 +160,42 @@ def test_admin_no_tenant_uses_global_spoke():
     assert hub.relayed_to == "pxmx-global"
 
 
+def test_hidden_cached_node_does_not_badge_visible_live_nodes():
+    """The banner reflects the nodes actually returned after hidden-node filtering."""
+    hub = _Hub()
+    hub.state.system_state["pxmx_hidden_nodes"] = ["old-host"]
+    hub.seed_warm("pxmx_nodes", "_all_", {
+        "nodes": [
+            {"node": "live-host", "status": "online", "spoke_id": "live"},
+            {"node": "old-host", "status": "offline", "spoke_id": "cached"},
+        ],
+        "stale": True,
+        "_pxmx_stale_spokes": ["cached"],
+        "spoke_connected": True,
+    })
+
+    body = _build(hub).get("/api/pxmx/nodes").json()
+    assert [node["node"] for node in body["nodes"]] == ["live-host"]
+    assert body.get("stale") is not True
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_overview_uses_live_node_without_cached_duplicate_warning():
+    """A fresh cluster report clears the banner despite a cached duplicate."""
+    hub = _Hub()
+    hub.get_all_spokes_by_type = lambda kind: ["cached", "live"] if kind == "hypervisor" else []
+
+    async def replies(sid, cmd, payload, timeout=30):
+        """Return the same host from an older cached and a fresh live spoke."""
+        node = {"node": "host", "status": "online", "telemetry_ts": 100 if sid == "cached" else 200}
+        return {"payload": {"data": {"nodes": [node], "stale": sid == "cached"}}}
+
+    hub.request_response = replies
+    body = _build(hub).get("/api/pxmx/nodes").json()
+    assert body["nodes"][0]["spoke_id"] == "live"
+    assert body.get("stale") is not True
+
+
 def test_admin_default_tenant_sees_its_own_unbound_global_spoke():
     """The ADMIN (``default``) tenant is scoped exactly like any other tenant:
     an UNBOUND (truly unassigned) global hypervisor spoke is visible to it —
