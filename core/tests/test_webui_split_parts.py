@@ -16,6 +16,7 @@ def test_index_html_loads_main_js_first_and_every_js_part():
     assert parts[0] == "main.js"
     assert len(parts) == len(set(parts))
     assert set(parts[1:]) == on_disk
+    assert parts.index("js/icons-heroicons.js") < parts.index("js/settings.js")
 
 
 def test_last_classic_script_marks_the_core_loaded_for_the_error_guard():
