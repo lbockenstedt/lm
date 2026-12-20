@@ -7,6 +7,7 @@ from pathlib import Path
 import access
 import cred_vault as cv
 import credential_rotation as rotation
+import instance_vault
 import pytest
 from _fakes import FakeHub, FakeState
 
@@ -168,6 +169,144 @@ async def test_current_password_selection_snapshots_without_device_changes(hub):
     await rotation.set_current_password(hub, "t1", "", "", "admin")
     assert rotation.report(hub, "t1")["current_password"] is None
     assert rotation.managed_ref(hub, "t1", context["current"]["version_name"])
+
+
+@pytest.mark.asyncio
+async def test_current_binding_follows_versions_and_preserves_device_identity(hub):
+    """A live binding follows staging without changing stored refs or account names."""
+    await seed(hub)
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    record = {"tenant_id": "t1", "username": "device-operator",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    before = copy.deepcopy(record)
+    first = await instance_vault.overlay(hub, record, "nw_devices")
+    assert first == {"tenant_id": "t1", "username": "device-operator",
+                     "password": "old-test-password"}
+    await rotation.stage(hub, "t1", "network", {"password": "new-test-password"},
+                         "test-passphrase", "admin")
+    assert (await instance_vault.overlay(hub, record, "nw_devices"))["password"] == "new-test-password"
+    assert record == before
+    assert "test-password" not in str(hub.state.system_state)
+
+
+@pytest.mark.asyncio
+async def test_current_binding_keeps_ancillary_secrets_and_exact_password(hub):
+    """Following a password must not lose same-entry SNMP/enable secrets or rename a login."""
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "network", {
+        "password": " exact-test-password ", "username": "vault-user",
+        "snmp_community": "test-community", "enable_secret": "test-enable"},
+        mode="hub", sec_type="login", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    record = {"tenant_id": "t1", "username": "device-user", "api_token": "stale-inline",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    result = await instance_vault.overlay(hub, record, "nw_devices")
+    assert result == {"tenant_id": "t1", "username": "device-user",
+                      "password": " exact-test-password ",
+                      "snmp_community": "test-community", "enable_secret": "test-enable"}
+    assert record["api_token"] == "stale-inline"
+
+
+@pytest.mark.asyncio
+async def test_current_binding_fails_closed_without_selection_or_for_another_tenant(hub):
+    """No inline or retained fallback may satisfy an unavailable dynamic binding."""
+    from fastapi import HTTPException
+    await seed(hub)
+    record = {"tenant_id": "t1", "username": "operator", "password": "unsafe-inline",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    with pytest.raises(HTTPException) as failure:
+        await instance_vault.overlay(hub, record, "nw_devices")
+    assert failure.value.status_code == 503
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    record["tenant_id"] = "t2"
+    with pytest.raises(HTTPException):
+        await instance_vault.overlay(hub, record, "nw_devices")
+
+
+@pytest.mark.asyncio
+async def test_current_binding_rejects_an_obsolete_inflight_vault_read(hub, monkeypatch):
+    """An asynchronously changed designation never supplies a stale module password."""
+    await seed(hub)
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    async def changed(*args):
+        """Change selection while the provider is returning its old value."""
+        hub.state.system_state["global_config"]["credential_rotation"]["t1"]["current_password"] = None
+        return {"password": "old-test-password"}
+    monkeypatch.setattr(cv, "automation_get", changed)
+    with pytest.raises(cv.CredVaultError, match="changed"):
+        await rotation.current_credential(hub, "t1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_selected_stage_refreshes_own_bindings_and_reports_partial_delivery(hub, failed, caplog):
+    """A saved version drives refresh, but delivery failure is not a failed vault save."""
+    await seed(hub)
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    device = hub.state.system_state["global_config"]["nw_devices"][0]
+    device.update(username="device-user", vault_credential={"bucket": "t1", "source": "current_password"})
+    seen = []
+
+    async def refresh(tenant):
+        """Inspect the newly saved immutable source without calling a vendor."""
+        value = await rotation.current_credential(hub, tenant)
+        seen.append((tenant, value["password"]))
+        if failed:
+            raise RuntimeError(value["password"])
+        return {"status": "queued", "spokes": 1}
+
+    hub.nw_refresh_current_credentials = refresh
+    result = await rotation.stage(hub, "t1", "network", {"password": "next-test-password"},
+                                  "test-passphrase", "admin")
+    assert seen == [("t1", "next-test-password")]
+    assert result["desired_version"] == 2
+    assert result["module_refresh"]["status"] == ("pending" if failed else "queued")
+    assert (await rotation.current_credential(hub, "t1"))["password"] == "next-test-password"
+    assert device["vault_credential"] == {"bucket": "t1", "source": "current_password"}
+    assert rotation.report(hub, "t1")["targets"][0]["last_verified_rotation_at"] is None
+    assert "next-test-password" not in str(result) + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_current_designation_cannot_be_cleared_while_modules_use_it(hub):
+    """Do not leave an active dynamic binding with an absent current password."""
+    await seed(hub)
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    hub.state.system_state["global_config"]["nw_devices"][0]["vault_credential"] = {
+        "bucket": "t1", "source": "current_password"}
+    with pytest.raises(cv.CredVaultError, match="change NW and Console bindings"):
+        await rotation.set_current_password(hub, "t1", "", "", "admin")
+    assert rotation._current_password(hub, "t1")["name"] == "network"
+
+
+@pytest.mark.asyncio
+async def test_selected_password_group_rejects_api_rotation_without_creating_versions(hub):
+    """Current Password cannot silently turn into a mixed/API-only rotation group."""
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "network", {"password": "old-test-password", "api_key": "old-api"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    hub.state.system_state["global_config"]["nw_devices"][0]["vault_credential"] = {
+        "bucket": "t1", "source": "current_password"}
+    before = copy.deepcopy(rotation._state(hub, "t1"))
+    with pytest.raises(cv.CredVaultError, match="only the password"):
+        await rotation.stage(hub, "t1", "network", {"api_key": "new-api"},
+                             "test-passphrase", "admin")
+    assert rotation._state(hub, "t1") == before
+
+
+@pytest.mark.asyncio
+async def test_current_scan_designation_preserves_existing_api_staging(hub):
+    """The new binding restriction does not change legacy scan-only rotation."""
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "network", {"password": "old-test-password", "api_key": "old-api"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    result = await rotation.stage(hub, "t1", "network", {"api_key": "new-api"},
+                                  "test-passphrase", "admin")
+    assert result["desired_version"] == 2
+    assert (await rotation.current_credential(hub, "t1"))["password"] == "old-test-password"
+    assert rotation.report(hub, "t1")["targets"][0]["check_supported"] is False
 
 
 @pytest.mark.asyncio

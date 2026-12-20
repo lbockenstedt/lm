@@ -795,6 +795,21 @@ def register(app, hub, ctx):
                         "password": str(d.get("password", ""))})
         return out
 
+    async def _console_current_credentials(hub, bucket):
+        """Resolve one current tenant login without named, shared or legacy fallbacks."""
+        import credential_rotation
+        bucket = credential_rotation.console_current_tenant(hub, bucket) or bucket
+        try:
+            value = await credential_rotation.current_credential(hub, bucket)
+        except Exception as error:  # noqa: BLE001 -- provider errors can contain credentials
+            logger.warning("console: Current Password unavailable for %r (%s)",
+                           bucket, type(error).__name__)
+            raise HTTPException(503, "Current tenant password is unavailable") from None
+        username = value.get("username")
+        if not isinstance(username, str) or not username.strip():
+            raise HTTPException(409, "Current Password needs a login username for Console")
+        return [{"username": username.strip(), "password": value["password"]}]
+
     async def _console_creds_for_tenant(hub, tenant, stats=None):
         """Aggregate console auto-login credentials from the Credential Vault for
         a console spoke bound to ``tenant``. Secrets typed ``console`` OR ``login``
@@ -814,6 +829,10 @@ def register(app, hub, ctx):
         API-key-shaped ``login`` holding client_id/client_secret). The seed path
         uses it to explain WHY a console spoke got no logins instead of
         retrying silently forever."""
+        # An explicit current source never inherits other accounts or stale fallbacks.
+        import credential_rotation
+        if credential_rotation.console_uses_current(hub, tenant):
+            return await _console_current_credentials(hub, tenant)
         # Collected logins and the (username, password) pairs already seen; set up stats.
         creds, seen = [], set()
         if stats is not None:
@@ -863,11 +882,14 @@ def register(app, hub, ctx):
                            exc_info=True)
         return creds
 
-    async def _console_creds_in_bucket(hub, bucket):
+    async def _console_creds_in_bucket(hub, bucket, *, named_only=False):
         """Console auto-login creds from ONE explicit vault bucket only — no
         ``__admin__`` fallback and no legacy list secret. Used to show a tenant
         admin exactly the logins it manages (its own tenant bucket), kept
         separate from the inherited global logins it may not enumerate."""
+        import credential_rotation
+        if not named_only and credential_rotation.console_uses_current(hub, bucket):
+            return await _console_current_credentials(hub, bucket)
         # Collected logins and the pairs already seen.
         creds, seen = [], set()
 
@@ -950,6 +972,8 @@ def register(app, hub, ctx):
             creds = await _console_creds_for_tenant(hub, tenant, stats=stats)
             if creds:
                 return creds
+        except HTTPException:
+            raise
         except Exception:  # noqa: BLE001 — not configured / absent / unreadable
             pass
         return _console_load_credentials(hub)
@@ -1094,6 +1118,13 @@ def register(app, hub, ctx):
                 _console_warn_no_credentials(hub, sid, tenant, stats)
                 return
             # Send them to the spoke; on success mark it seeded and clear any old warning.
+            import credential_rotation
+            if credential_rotation.console_uses_current(hub, tenant):
+                _console_unwrap(await hub.request_response(
+                    sid, "CONSOLE_SET_CREDENTIALS", {"credentials": creds}, timeout=15))
+                _console_mark_seeded(hub, sid)
+                _console_clear_no_credentials(hub, sid)
+                return
             try:
                 await hub.send_to_spoke_command(sid, "CONSOLE_SET_CREDENTIALS", {"credentials": creds})
                 _console_mark_seeded(hub, sid)
@@ -1101,8 +1132,43 @@ def register(app, hub, ctx):
             except Exception:  # noqa: BLE001
                 pass
 
-        # Seed all of them at once.
-        await asyncio.gather(*(_seed_one(sid) for sid in todo))
+        # A failed seed stays pending without breaking another tenant's data page.
+        results = await asyncio.gather(*(_seed_one(sid) for sid in todo),
+                                       return_exceptions=True)
+        for sid, result in zip(todo, results):
+            if isinstance(result, Exception):
+                logger.warning("console: credential seed pending for %r (%s)",
+                               sid, type(result).__name__)
+
+    async def _console_refresh_current_credentials(tenant):
+        """Re-seed only this tenant's consoles, retaining explicit delivery failures."""
+        spokes = [sid for sid in hub.get_all_spokes_by_type("console") or []
+                  if access.same_tenant(hub.state.get_spoke_tenant(sid), tenant)]
+        seeded = getattr(hub, "_console_creds_seeded", set())
+        for sid in spokes:
+            seeded.discard(sid)
+        hub._console_creds_seeded = seeded
+        try:
+            credentials = await _console_load_credentials_resolved(hub, tenant)
+        except Exception as error:  # noqa: BLE001 -- selection is saved; delivery remains pending
+            logger.warning("console: saved source could not be resolved (%s)", type(error).__name__)
+            return {"status": "pending", "spokes": len(spokes),
+                    "reason": "Console credential resolution is unavailable"}
+        # Offline consoles resolve the latest source on their next connection/API seed.
+        failed = 0
+        for sid in spokes:
+            try:
+                _console_unwrap(await hub.request_response(
+                    sid, "CONSOLE_SET_CREDENTIALS", {"credentials": credentials}, timeout=15))
+                _console_mark_seeded(hub, sid)
+            except Exception as error:  # noqa: BLE001 -- never expose credential-bearing errors
+                failed += 1
+                logger.warning("console: credential refresh failed for %r (%s)",
+                               sid, type(error).__name__)
+        return {"status": "pending" if failed or not spokes else "queued",
+                "consoles": len(spokes), "failed": failed}
+
+    hub.console_refresh_current_credentials = _console_refresh_current_credentials
 
     async def _console_push_llm_flag(hub, spokes, enabled):
         """Push the LLM-identify runtime gate to console spokes (fire-and-forget,
@@ -2147,6 +2213,8 @@ def register(app, hub, ctx):
         # A specific tenant: show its own logins plus a count of the shared ones.
         if scoped_tenant:
             tenant = scoped_tenant
+            import credential_rotation
+            current_source = credential_rotation.console_uses_current(hub, tenant)
             # Show ONLY the tenant's own vault-bucket logins (the ones actually
             # managed for THIS tenant). The inherited global ``__admin__`` logins
             # are also pushed to this tenant's console spokes, but a tenant admin
@@ -2154,10 +2222,16 @@ def register(app, hub, ctx):
             # aggregate count only (no usernames), matching the vault's reach
             # model (tenant-admin → own bucket; __admin__ is Global-Admin-only).
             import asyncio
-            own, combined = await asyncio.gather(
-                _console_creds_in_bucket(hub, tenant),
-                _console_creds_for_tenant(hub, tenant),
-            )
+            credential_error = ""
+            try:
+                own, combined = await asyncio.gather(
+                    _console_creds_in_bucket(hub, tenant),
+                    _console_creds_for_tenant(hub, tenant),
+                )
+            except HTTPException as error:
+                # Metadata remains editable, but no old credential is substituted.
+                credential_error = error.detail
+                own, combined = [], []
             own_keys = {(c.get("username", ""), c.get("password", "")) for c in own}
             # ``combined`` is everything actually pushed to this tenant's console
             # spokes (its own bucket + __admin__ + the legacy list secret,
@@ -2170,10 +2244,12 @@ def register(app, hub, ctx):
             # Return the tenant-scoped (editable) view.
             return {"credentials": [{"username": c.get("username", ""),
                                      "has_password": bool(c.get("password"))} for c in own],
-                    "source": "cred_vault", "read_only": False, "creation_disabled": False,
+                    "source": "current_password" if current_source else "cred_vault",
+                    "read_only": current_source, "creation_disabled": current_source,
                     "can_manage": True, "bucket_has_psk": _cv_bucket_has_psk(hub, tenant),
                     "vault_enabled": _vault_enabled(hub),
                     "local_passwords_present": False, "migrate_warning": "",
+                    "credential_error": credential_error,
                     "local_credentials": [], "tenant": tenant,
                     "shared_global_count": shared_global_count,
                     "vault_bucket": tenant, "vault_secret": _CONSOLE_VAULT_SECRET}
@@ -2319,7 +2395,7 @@ def register(app, hub, ctx):
         # Merge blank passwords with the currently-stored login (a kept row
         # submits an empty password because secrets are never echoed back).
         # Build the new list: one row per username, blank passwords keep the stored one.
-        existing = await _console_creds_in_bucket(hub, bucket)
+        existing = await _console_creds_in_bucket(hub, bucket, named_only=True)
         existing_pw = {c.get("username", ""): c.get("password", "") for c in existing}
         creds, seen = [], set()
         for c in ((body or {}).get("credentials") or []):
@@ -2404,8 +2480,23 @@ def register(app, hub, ctx):
         else:
             bucket = req_tenant or _cv.ADMIN_BUCKET
         # Read the bucket's candidates and its current selection.
-        recs = await _cv.automation_list_by_type(hub, _CONSOLE_CRED_TYPES, [bucket])
         selection = _console_get_selection(hub, bucket)
+        import credential_rotation
+        current = {"selected": credential_rotation.console_uses_current(hub, bucket),
+                   "available": False, "reason": "Select a current tenant password in Credential Vault"}
+        if credential_rotation._current_password(hub, bucket):
+            try:
+                await _console_current_credentials(hub, bucket)
+                current.update(available=True, reason="")
+            except HTTPException as error:
+                current["reason"] = error.detail
+        candidate_error = ""
+        try:
+            recs = await _cv.automation_list_by_type(hub, _CONSOLE_CRED_TYPES, [bucket])
+        except Exception as error:  # noqa: BLE001 -- keep independent current-source metadata usable
+            logger.warning("console: named credential candidates unavailable (%s)", type(error).__name__)
+            recs = []
+            candidate_error = "Named Console credential candidates are unavailable"
         candidates = []
         # Report each secret's name, first username and whether it is selected.
         for r in recs:
@@ -2414,42 +2505,53 @@ def register(app, hub, ctx):
             username = v.get("username") or (items[0].get("username") if items else "") or ""
             candidates.append({"name": r.get("name"), "username": username,
                                "selected": True if selection is None else (r.get("name") in selection)})
-        return {"bucket": bucket, "candidates": candidates, "selection_active": selection is not None}
+        return {"bucket": bucket, "candidates": candidates, "selection_active": selection is not None,
+                "current_password": current, "candidate_error": candidate_error,
+                "status": "partial" if candidate_error else "ok"}
 
-    # Save which vault secrets the console sweep may use.
-    @app.post("/api/console/credentials/selection")
-    async def console_set_credentials_selection(request: Request):
-        """Persist which of the bucket's vault-backed ``console``/``login``
-        secrets the console auto-identify sweep may use. Pass ``selected: null``
-        (or omit it) to revert the bucket to the default "use every candidate"
-        behavior. A non-null ``selected`` naming zero VALID candidates in the
-        bucket is rejected — a silent all-off sweep is almost certainly a
-        mistake; clear the selection explicitly instead."""
-        # Global admins and tenant admins only.
-        sess = _session_user(request)
-        is_global = _is_admin(sess)
-        is_ta = (not is_global) and _is_tenant_admin(sess)
-        if not is_global and not is_ta:
-            raise HTTPException(status_code=403, detail="admin only")
-        hub = app.state.hub
-        # Read the JSON body (defaulting to {}).
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
+    async def _console_commit_selection(hub, bucket, body):
+        """Validate then save one source under the tenant's existing rotation lock."""
         import cred_vault as _cv
-        # Pick the bucket: a tenant admin's own tenant, else the posted tenant or the admin slot.
-        if is_ta:
-            bucket = _effective_tenant(request, (body or {}).get("tenant"))
-            if not bucket:
-                raise HTTPException(status_code=403,
-                                    detail="no tenant scope — select one of your tenants")
-        else:
-            bucket = str((body or {}).get("tenant") or "").strip() or _cv.ADMIN_BUCKET
+        import credential_rotation
+        # Current Password is an explicit alternative to the old named-account sweep.
+        source = body.get("source", "named")
+        if source not in ("named", "current_password"):
+            raise HTTPException(400, "Invalid Console credential source")
+        if "source" in body and set(body) - {"source", "tenant", "selected"}:
+            raise HTTPException(400, "Invalid Console source fields")
+        if source == "current_password":
+            if body.get("selected") not in (None, []):
+                raise HTTPException(400, "Current Password cannot include named credentials")
+            await _console_current_credentials(hub, bucket)
+            config = hub.state.system_state.setdefault("global_config", {})
+            sources = config.setdefault("console_credential_sources", {})
+            sources.pop(credential_rotation.console_current_tenant(hub, bucket) or bucket, None)
+            sources[bucket] = source
+            hub.state._mark_dirty()
+            refresh = await credential_rotation.refresh_current_bindings(hub, bucket)
+            return {"status": "ok", "bucket": bucket, "source": source,
+                    "selection_active": True, "module_refresh": refresh}
+        # Switching back to named mode is deliberate, not an unavailable-current fallback.
+        sources = hub.state.system_state.get("global_config", {}).get("console_credential_sources", {})
+        current_key = credential_rotation.console_current_tenant(hub, bucket) or bucket
+        was_current = credential_rotation.console_uses_current(hub, bucket)
+        if "source" in body and "selected" not in body:
+            selection_active = _console_get_selection(hub, bucket) is not None
+            result = {"status": "ok", "bucket": bucket, "selection_active": selection_active}
+            if was_current:
+                sources.pop(current_key, None)
+                hub.state._mark_dirty()
+                result["module_refresh"] = await _console_refresh_current_credentials(bucket)
+            return result
         # No selection clears it back to "use everything".
         selected = body.get("selected", None)
         if selected is None:
+            sources.pop(current_key, None)
             _console_set_selection(hub, bucket, [])
+            if was_current:
+                refresh = await _console_refresh_current_credentials(bucket)
+                return {"status": "ok", "bucket": bucket, "selection_active": False,
+                        "module_refresh": refresh}
             hub._console_creds_seeded = set()
             return {"status": "ok", "bucket": bucket, "selection_active": False}
         # Keep only names that are real candidates; a list with none valid is a 400.
@@ -2462,7 +2564,12 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400,
                                 detail="none of the selected names are valid console/login "
                                        "secrets in this bucket")
+        sources.pop(current_key, None)
         _console_set_selection(hub, bucket, names)
+        if was_current:
+            refresh = await _console_refresh_current_credentials(bucket)
+            return {"status": "ok", "bucket": bucket, "selected": names,
+                    "selection_active": True, "module_refresh": refresh}
         # Re-seed this bucket's console spokes so the narrowed/widened selection
         # takes effect immediately (same pattern as /api/console/credentials/set).
         # Forget who's been seeded; push the new logins to each affected spoke (best effort).
@@ -2482,6 +2589,33 @@ def register(app, hub, ctx):
             except Exception:  # noqa: BLE001
                 pass
         return {"status": "ok", "bucket": bucket, "selected": names, "selection_active": True}
+
+    # Save which vault secrets the console sweep may use.
+    @app.post("/api/console/credentials/selection")
+    async def console_set_credentials_selection(request: Request):
+        """Save a named selection or explicit Current Password source for an authorized bucket."""
+        sess = _session_user(request)
+        is_global = _is_admin(sess)
+        is_ta = (not is_global) and _is_tenant_admin(sess)
+        if not is_global and not is_ta:
+            raise HTTPException(status_code=403, detail="admin only")
+        # Validate the request and authorize its bucket before taking the rotation lock.
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Invalid credential selection JSON") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Credential selection must be an object")
+        import cred_vault as _cv
+        import credential_rotation
+        if is_ta:
+            bucket = _effective_tenant(request, body.get("tenant"))
+            if not bucket:
+                raise HTTPException(403, "no tenant scope — select one of your tenants")
+        else:
+            bucket = str(body.get("tenant") or "").strip() or _cv.ADMIN_BUCKET
+        async with credential_rotation._lock(app.state.hub, bucket):
+            return await _console_commit_selection(app.state.hub, bucket, body)
 
     # Open a serial console session on a port.
     @app.post("/api/console/open")
