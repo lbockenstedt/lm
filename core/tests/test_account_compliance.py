@@ -172,7 +172,7 @@ async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
         if request.method == "POST":
             env.calls.append(request)
             assert str(request.url) == (
-                f"https://global.api.greenlake.hpe.com/authorization/v2/oauth2/{workspace}/token")
+                f"https://global.api.greenlake.hpe.com/authorization/v2/oauth2/{uuid.UUID(workspace).hex}/token")
             assert parse_qs(request.content.decode()) == {
                 "grant_type": ["client_credentials"], "client_id": [client_id],
                 "client_secret": ["fake-greenlake-secret"],
