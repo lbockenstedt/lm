@@ -261,6 +261,7 @@ async def test_report_distinguishes_failure_origin_without_authorizing_deletion(
 async def test_report_reads_do_not_repeat_corrupt_retry_warnings_or_mutate_cache(env, caplog):
     """Read-only polling cannot flood logs; background validation still diagnoses invalid metadata."""
     await inventory(env)
+    caplog.clear()
     audit = env.service.cache["t1"][env.instance_id]
     audit.update(attempted_at="bad timestamp", retry_at="bad retry")
     before, calls = copy.deepcopy(audit), len(env.calls)
