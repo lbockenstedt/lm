@@ -1754,6 +1754,7 @@ function _nwtParseList(str) {
 }
 function _nwtScanConfigBody() {
     const field = document.getElementById('nwt-exclusions');
+    const distribution = document.getElementById('nwt-distributed');
     const exclusions = field?.value.split('\n').map(s => s.trim()).filter(Boolean).map(line => {
         const cidr = line.split(/\s/, 1)[0];
         return { cidr, reason: line.slice(cidr.length).trim() };
@@ -1762,7 +1763,7 @@ function _nwtScanConfigBody() {
         ...(field ? { exclusions, previous_exclusions: window._nwScanCfg.scan.exclusions || [] } : {}),
         ...(!document.getElementById('nwt-crawl')?.disabled ? { crawl: !!document.getElementById('nwt-crawl')?.checked } : {}),
         try_snmp: !!document.getElementById('nwt-snmp')?.checked,
-        distributed: !!document.getElementById('nwt-distributed')?.checked,
+        ...(distribution ? { distributed: !!distribution.checked } : {}),
         spoke_id: document.getElementById('nwt-spoke')?.value || '',
         auto_add: !!document.getElementById('nwt-autoadd')?.checked,
         credential_ids: _nwtSelectedCreds(),
@@ -1930,6 +1931,7 @@ async function nwtSweepAction(body) {
 
 async function runNwTenantScan(btn, dryRun) {
     const field = document.getElementById('nwt-exclusions');
+    const distribution = document.getElementById('nwt-distributed');
     if (field && field.value !== (field.defaultValue ?? '')) {
         showToast('Save the exclusion changes before scanning.', 'warning');
         return;
@@ -1942,7 +1944,7 @@ async function runNwTenantScan(btn, dryRun) {
         dry_run: !!dryRun,
         auto_add: !dryRun,
         crawl: !!document.getElementById('nwt-crawl')?.checked,
-        distributed: !!document.getElementById('nwt-distributed')?.checked,
+        ...(distribution ? { distributed: !!distribution.checked } : {}),
         credential_ids: _nwtSelectedCreds(),
         ip_sources: _nwtSources(),
         subnets: _nwtParseList(document.getElementById('nwt-subnets')?.value),
@@ -1950,7 +1952,7 @@ async function runNwTenantScan(btn, dryRun) {
         max_targets: parseInt(document.getElementById('nwt-maxtargets')?.value, 10) || 1024,
     };
     const _sp = document.getElementById('nwt-spoke')?.value;
-    if (_sp && !body.distributed) body.spoke_id = _sp;
+    if (_sp && !(distribution ? body.distributed : window._nwScanCfg?.scan?.distributed)) body.spoke_id = _sp;
     if (currentTenant) body.tenant = currentTenant;
     try {
         const r = await setupFetch('/setup/nw-scan/run', {
