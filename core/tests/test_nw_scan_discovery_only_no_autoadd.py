@@ -48,6 +48,7 @@ def _run(identified, *, push_creds, dry_run_req=True, auto_add=False, by_name=No
         "push_creds": push_creds,
         "chosen": push_creds,
         "by_cred": {c.get("id"): c for c in push_creds},
+        "scan_users": {c.get("id"): c.get("username") or c.get("user") for c in push_creds},
         "known": set(),
         "devices": [],
         "tenant_id": "tenant-lrb",

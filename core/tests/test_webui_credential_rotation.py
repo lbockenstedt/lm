@@ -85,3 +85,50 @@ def test_rotation_ignores_stale_bucket_reply():
         console.log(JSON.stringify({{hidden: !root.innerHTML.includes('OLD TENANT')}}));
     """)
     assert result["hidden"]
+
+
+def test_current_password_selector_and_shared_scan_report_are_write_only():
+    """The control selects a vault entry; evidence and names are safely escaped."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.lmViews = {{}};
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const report = {{policy: {{period_days: 30}}, groups: [{{name: '<network>'}}],
+            counts: {{}}, targets: [], current_password: '<network>',
+            scan_credentials: [{{target: '<switch>', credential: '<login>',
+                status: 'non_compliant', reason: '<reason>', last_checked_at: 100000}}]}};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            if (options.body) calls.push([url, JSON.parse(options.body)]);
+            return {{ok: true, json: async () => report}};
+        }};
+        const module = await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', []);
+        await new Promise(setImmediate);
+        const psk = {{value: ''}}, button = {{}};
+        const form = {{elements: {{name: {{value: '<network>'}}, psk}},
+            querySelector: () => button, querySelectorAll: () => [psk]}};
+        root._lmActions.currentInput({{form}});
+        const requiresPsk = button.disabled === true;
+        psk.value = 'synthetic-passphrase';
+        root._lmActions.currentInput({{form}});
+        const enabled = button.disabled === false;
+        form.elements.name.value = ''; psk.value = '';
+        root._lmActions.currentInput({{form}});
+        const clearingAllowed = button.disabled === false;
+        form.elements.name.value = '<network>'; psk.value = 'synthetic-passphrase';
+        root._lmActions.current(form);
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{calls, requiresPsk, enabled, clearingAllowed, cleared: psk.value === '',
+            hidden: !root.innerHTML.includes('synthetic-passphrase'),
+            escaped: root.innerHTML.includes('&lt;switch&gt;') && root.innerHTML.includes('&lt;login&gt;'),
+            evidence: root.innerHTML.includes('Non-compliant'),
+            shared: String(module.scanPasswordMarkup(report)).includes('NW scan password evidence')}}));
+    """)
+    assert all(result[key] for key in ("requiresPsk", "enabled", "clearingAllowed", "cleared", "hidden", "escaped", "evidence", "shared"))
+    assert result["calls"] == [[
+        "/tenant/cred-vault/rotation/current",
+        {"bucket": "t1", "name": "<network>", "psk": "synthetic-passphrase"}]]
