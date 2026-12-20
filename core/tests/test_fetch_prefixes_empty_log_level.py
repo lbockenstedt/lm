@@ -44,6 +44,57 @@ async def test_error_reply_still_warns(caplog):
     assert logging.WARNING in _levels(caplog)
 
 
+@pytest.mark.asyncio
+async def test_failed_prefix_fetch_is_unknown_until_a_successful_empty_reply(monkeypatch):
+    import access
+    hub = _Hub({"status": "ERROR", "message": "offline"})
+    assert await fetch_tenant_prefixes(hub, "acme") == []
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+    now = access.time.time()
+    monkeypatch.setattr(access.time, "time", lambda: now + access._PREFIX_FAIL_TTL + 1)
+    hub._reply = {"status": "SUCCESS", "prefixes": []}
+    assert await fetch_tenant_prefixes(hub, "acme") == []
+    assert access.tenant_prefix_snapshot_available(hub, "acme")
+
+
+@pytest.mark.asyncio
+async def test_failed_fetch_does_not_trust_invalidated_prefix_feed():
+    import access
+    hub = _Hub({"status": "ERROR", "message": "offline"})
+    hub.warm_get = lambda ns, key: {"prefixes": [{"prefix": "10.1.0.0/24"}]}
+    hub.warm_fetched_at = lambda ns, key: None
+    await fetch_tenant_prefixes(hub, "acme")
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+
+
+@pytest.mark.asyncio
+async def test_error_response_cannot_stamp_untrusted_prefix_or_vrf():
+    import access
+    hub = _Hub({"status": "ERROR", "prefixes": [{"prefix": "10.1.0.0/24", "vrf_id": 7}]})
+    assert await fetch_tenant_prefixes(hub, "acme") == []
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+    assert "acme" not in getattr(hub, "_tenant_prefix_vrfs", {})
+
+
+@pytest.mark.asyncio
+async def test_statusless_prefixes_remain_readable_but_not_authoritative():
+    import access
+    hub = _Hub({"prefixes": [{"prefix": "10.1.0.0/24", "vrf_id": 7}]})
+    assert await fetch_tenant_prefixes(hub, "acme") == ["10.1.0.0/24"]
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+
+
+@pytest.mark.asyncio
+async def test_disconnected_spoke_does_not_trust_malformed_warm_feed():
+    import access
+    hub = _Hub({})
+    hub.get_spoke_by_type = lambda module_type: None
+    hub.warm_get = lambda ns, key: {"prefixes": [{}]}
+    hub.warm_fetched_at = lambda ns, key: 1
+    await fetch_tenant_prefixes(hub, "acme")
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+
+
 class _CountingHub(_Hub):
     def __init__(self, reply):
         super().__init__(reply)
