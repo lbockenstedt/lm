@@ -221,7 +221,8 @@ value.
   maps each product's secret fields to the vault-secret aliases: **ClearPass**
   (`nac_instances`) → `client_secret` / `user` / `password`; **network devices**
   (`nw_devices`) → `password` / `enable_secret` / `api_token` / `snmp_community`;
-  **NetBox/IPAM** (`ipam_instances`) → `api_token`; **firewalls**
+  **NetBox/IPAM** (`ipam_instances`) → `api_token`; **SNMPv3 firewalls**
+  use a dedicated tenant API pair (key = authentication passphrase, secret = privacy passphrase, each at least 8 characters). The hub resolves these only for validation and live read-only requests to the selected local LM Agent. **OPNsense firewalls**
   (`firewalls`) → `api_key` / `api_secret` (an "API key + secret" secret,
   or a "Login" secret whose `username`/`password` alias onto them); **TrueNAS**
   (`truenas_appliances`) → `api_key`; **Active Directory connections**

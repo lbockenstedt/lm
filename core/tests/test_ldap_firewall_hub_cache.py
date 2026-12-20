@@ -10,7 +10,9 @@
 """
 import asyncio
 import tempfile
+import pytest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -180,6 +182,98 @@ def _fw_hub():
             {"id": "fw-1", "spoke_id": "sp-1"}, {"id": "fw-10", "spoke_id": "sp-10"}]}},
         spokes=["sp-1", "sp-10"])
     return hub, rules
+
+
+@pytest.mark.parametrize("model", ["juniper", "pfsense"])
+def test_agent_firewall_snapshot(monkeypatch, model):
+    """Only the selected approved base agent can receive the live vault pair."""
+    from routes import firewall
+    from log_redaction import _redact
+
+    hub, _ = _fw_hub()
+    hub.approved_modules = {"local": True}
+    hub.spoke_module_types = {"local": "agent"}
+    hub.state.is_module_decommissioned = Mock(return_value=False)
+    meta = {"tenant_id": "lab"}
+    hub.state.system_state["module_metadata"] = {"local": meta}
+    hub.active_connections["local"] = object()
+    hub.state.tenant_state["tenants"]["lab"] = {"name": "Lab"}
+    admin = {"user": {**_ADMIN["user"], "tenant_id": "lab"}}
+    client = _fw_client(hub, admin)
+    vault = AsyncMock(return_value={"api_key": "test-auth", "api_secret": "test-privacy"})
+    monkeypatch.setattr(firewall.instance_vault.cred_vault, "automation_get", vault)
+    monkeypatch.setattr(hub, "cache_fetch_later", Mock(return_value=True))
+    command = ("local", "AGENT_FIREWALL_SNMP")
+    sample = {"uptime": "0:00:01", "api_key": "test-auth", "interfaces": [
+        {"index": 7, "description": "WAN", "status": "unknown"},
+        {"index": 12, "description": "LAN", "status": "up"}]}
+    hub.replies[command] = {"payload": {"data": {"status": "SUCCESS", "data": sample}}}
+    source = {"name": "Edge", "model": model, "host": "192.0.2.10", "tenant_id": "lab",
+              "snmp_agent_id": "local",
+              "snmp_user": "observer", "vault_credential": {"bucket": "lab", "name": "pair"}}
+    resp = client.post("/setup/firewalls", json={"firewall": source})
+    assert resp.status_code == 200 and "test-auth" not in resp.text, resp.text
+    fw = resp.json()["firewall"]
+    assert "spoke_id" not in fw and fw["port"] == 161
+    path = "/api/firewall/" + fw["id"]
+    assert client.get(path + "/overview").status_code == 503 and not hub.calls
+    assert client.get(path + "/refresh").status_code == 200
+    overview = client.get(path + "/overview").json()["data"]
+    assert overview["version"] is None and overview["uptime"] == "0:00:01"
+    assert client.get(path + "/interfaces").json()["data"] == [
+        {"index": 7, "description": "WAN", "status": "unknown"},
+        {"index": 12, "description": "LAN", "status": "up"}]
+    assert "api_key" not in overview
+    assert len(hub.calls) == 1 and hub.calls[0][:2] == command
+    payload = hub.calls[0][2]
+    assert payload["api_key"] == "test-auth" and payload["api_secret"] == "test-privacy"
+    assert "test-" not in str(_redact(command[1], payload))
+    assert client.get(path + "/overview?tenant=other").status_code == 403
+    assert client.get(path + "/rules").status_code == 400
+    assert client.post(path + "/rules", json={}).status_code == 405
+    assert len(hub.calls) == 1 and not hub.sent
+
+    # No fallback, including when an agent changes tenant or role between polls.
+    meta["tenant_id"] = "other"
+    assert client.get(path + "/refresh").status_code == 403
+    meta["tenant_id"] = "lab"
+    hub.spoke_module_types["local"] = "proxy"
+    assert client.get(path + "/refresh").status_code == 403
+    hub.spoke_module_types["local"] = "agent"
+    hub.approved_modules["local"] = False
+    assert client.get(path + "/refresh").status_code == 403
+    hub.approved_modules["local"] = True
+    del hub.active_connections["local"]
+    assert client.get(path + "/refresh").status_code == 503
+    assert len(hub.calls) == 1
+    hub.active_connections["local"] = object()
+    hub.replies[command] = {"status": "ERROR", "message": "Unknown agent command"}
+    assert "Update the selected LM Agent" in client.get(path + "/refresh").text
+    hub.replies[command] = {"status": "ERROR", "message": "test-privacy"}
+    failed = client.get(path + "/refresh")
+    assert failed.status_code == 502 and "test-privacy" not in failed.text
+    assert client.get(path + "/overview").json()["stale"]
+    vault.return_value = {"api_key": "test-auth"}
+    edit = "/setup/firewalls/" + fw["id"]
+    assert client.put(edit, json={"config": {"name": "Bad"}}).status_code == 400
+    assert firewall._fw_record(hub, fw["id"]) == fw
+    assert client.delete(edit).status_code == 200
+    assert hub.warm_get("fw_snmp", fw["snmp_revision"]) is None
+
+
+def test_agent_firewall_rejects_unapproved_targets():
+    """Neither a non-admin, a foreign vault nor a local endpoint can start a poll."""
+    hub, _ = _fw_hub()
+    hub.state.tenant_state["tenants"]["lab"] = {"name": "Lab"}
+    source = {"name": "Edge", "model": "juniper", "host": "192.0.2.10", "tenant_id": "lab",
+              "snmp_user": "observer", "vault_credential": {"bucket": "other", "name": "pair"}}
+    tenant = _fw_client(hub, {"user": {"tenant_id": "lab", "tenants": ["lab"]}})
+    assert tenant.post("/setup/firewalls", json={"firewall": source}).status_code == 403
+    admin = _fw_client(hub, _ADMIN)
+    assert admin.post("/setup/firewalls", json={"firewall": source}).status_code == 400
+    source.update(host="127.0.0.1", vault_credential={"bucket": "lab", "name": "pair"})
+    assert admin.post("/setup/firewalls", json={"firewall": source}).status_code == 400
+    assert not hub.calls
 
 
 def test_firewall_list_cached_once_per_firewall():
@@ -449,6 +543,18 @@ def _pair_hub():
 def _pushed_lists(hub):
     """Spoke -> firewall ids in each UPDATE_CONFIG the hub sent."""
     return [(sid, [f["id"] for f in d["firewalls"]]) for sid, t, d in hub.sent if t == "UPDATE_CONFIG"]
+
+
+@pytest.mark.parametrize("model", ["opnsense", "fortigate"])
+def test_masked_firewall_resave_preserves_credentials(model):
+    """Editing a label must not require retyping or erase legacy secrets."""
+    hub = _pair_hub()
+    rows = hub.state.system_state["global_config"]["firewalls"]
+    rows[0]["model"] = model
+    response = _fw_client(hub, _ADMIN).put("/setup/firewalls/fw-a", json={
+        "config": {"name": "Updated", "api_key": "", "api_secret": ""}})
+    assert response.status_code == 200
+    assert (rows[0]["name"], rows[0]["api_key"], rows[0]["api_secret"]) == ("Updated", "k", "s")
 
 
 def test_editing_one_box_of_a_pair_pushes_both():
