@@ -580,6 +580,24 @@ def list_secrets(hub, bucket: str) -> List[Dict[str, Any]]:
     return out
 
 
+async def update_description(hub, bucket: str, name: str, description: str, *,
+                             psk: str, actor: str = "") -> Dict[str, Any]:
+    """Edit non-secret metadata without rewriting ciphertext or credential dates."""
+    if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
+        raise CredVaultError("secret name and description must be strings")
+    # Keep the existing write gate, without decrypting or replacing any secret.
+    await asyncio.to_thread(_require_psk, hub, bucket, psk)
+    name = name.strip()
+    metadata = _meta(hub)["secrets"].get(bucket, {}).get(name)
+    if metadata is None:
+        raise CredVaultError("secret not found")
+    # Description timestamps are distinct from secret edits and rotation evidence.
+    metadata.update(description=description, description_updated_at=_now(),
+                    description_updated_by=actor)
+    _save(hub)
+    return {"bucket": bucket, "name": name, "description": description}
+
+
 async def put_secret(hub, bucket: str, name: str, value: Dict[str, Any], *,
                      mode: str = _MODE_PSK, sec_type: str = "generic",
                      description: str = "", psk: str = "", actor: str = "") -> Dict[str, Any]:

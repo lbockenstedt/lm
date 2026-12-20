@@ -484,6 +484,15 @@ front door, so many console servers are reachable through one address.
    later is picked up automatically; **Use all** clears the restriction explicitly. Saving
    re-seeds the affected console agents immediately. See
    [credential-vault.md](credential-vault.md) for where the secrets themselves live.
+8. **Follow the tenant's Current Password.** In the same Credentials dialog, choose
+   **Current Password** as the Console credential source. Console uses that vault
+   login's username/password and follows its latest staged version without account
+   re-selection. It does not try named/shared/legacy accounts in this mode, rename
+   a device account or reset a password. A missing username or unavailable current
+   source is an explicit error. Saving/staging refreshes only this tenant's consoles;
+   pending delivery is shown separately, and offline agents use the latest source
+   on reconnect/next seed. Choose **Named credentials** to return to the existing
+   selection/sweep behavior. Delivery alone is not proof of device-password rotation.
 
 ## Troubleshooting / common questions
 

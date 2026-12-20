@@ -1306,7 +1306,8 @@ def register(app, hub, ctx):
         # Devices bound to this spoke, else all unbound devices.
         devices = (hub.state.system_state.get("global_config", {})
                    .get("nw_devices", []) or [])
-        mine = [d for d in devices if isinstance(d, dict) and d.get("spoke_id") == spoke_id]
+        mine = [d for d in devices if isinstance(d, dict) and d.get("spoke_id")
+                and hub._primary_key(d["spoke_id"]) == hub._primary_key(spoke_id)]
         if not mine:
             mine = [d for d in devices if isinstance(d, dict) and not d.get("spoke_id")]
         return mine
@@ -1320,13 +1321,16 @@ def register(app, hub, ctx):
     async def _nw_push_fleet(hub, spoke_id: str):
         """Re-push the bound device slice to a connected nw spoke."""
         # Nothing to push when the spoke is not connected.
+        spoke_id = hub._primary_key(spoke_id) if spoke_id else None
         if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
             return False
         # Overlay any per-device Credential Vault secret (password / enable
         # secret / API token / SNMP community) just before the push, so the
         # plaintext lives only in the vault, not in global_config.
-        slice_ = await instance_vault.overlay_many(
-            hub, _nw_devices_for_spoke(hub, spoke_id), "nw_devices")
+        tenant = access.nw_spoke_tenant(hub, spoke_id)
+        devices = [device for device in _nw_devices_for_spoke(hub, spoke_id)
+                   if instance_vault.allow_current_on_spoke(device, tenant)]
+        slice_ = await instance_vault.overlay_many(hub, devices, "nw_devices")
         # Per-tenant poll knobs overlaid on the global defaults for the spoke's
         # owning tenant (see access.nw_poll_cfg_for_tenant).
         poll_cfg = access.nw_poll_cfg_for_tenant(hub, access.nw_spoke_tenant(hub, spoke_id))
@@ -3136,6 +3140,13 @@ def register(app, hub, ctx):
         # Fill in each set's secrets from the vault and shape them for the spoke.
         import copy
         import credential_rotation
+        if any(not instance_vault.allow_current_on_spoke(
+                record, access.nw_spoke_tenant(hub, spoke_id)) for record in chosen):
+            reason = "Current Password scan credentials require an own-tenant NW spoke"
+            if system:
+                return {"status": "error", "reason": reason, "tenant": tenant_id,
+                        "added": [], "identified": []}
+            raise HTTPException(503, reason)
         chosen = copy.deepcopy(chosen)
         overlaid = await instance_vault.overlay_many(hub, chosen, "nw_scan_credentials")
         rotation_context = credential_rotation.scan_context(hub, tenant_id)
@@ -4080,6 +4091,34 @@ def register(app, hub, ctx):
     # Expose the scheduled scan, fleet push and schedule reader to the hub.
     hub.run_nw_scheduled_scan = _run_nw_scheduled_scan
     hub.nw_push_fleet = lambda sid: _nw_push_fleet(hub, sid)
+
+    async def _nw_refresh_current_credentials(tenant):
+        """Queue current device passwords only to the owning tenant's NW spokes."""
+        devices = [device for device in hub.state.get_global_config().get("nw_devices", []) or []
+                   if isinstance(device, dict) and access.same_tenant(device.get("tenant_id"), tenant)
+                   and isinstance(device.get("vault_credential"), dict)
+                   and device["vault_credential"].get("source") == "current_password"]
+        # Scan credential sets already resolve the live source at each scan.
+        if not devices:
+            return {"status": "queued", "spokes": 0}
+        spokes = [sid for sid in hub.get_all_spokes_by_type("nw") or []
+                  if access.same_tenant(access.nw_spoke_tenant(hub, sid), tenant)
+                  and any(not device.get("spoke_id") or hub._primary_key(device["spoke_id"])
+                          == hub._primary_key(sid) for device in devices)]
+        queued = set()
+        for sid in spokes:
+            try:
+                if await _nw_push_fleet(hub, sid):
+                    queued.add(hub._primary_key(sid))
+            except Exception as error:  # noqa: BLE001 -- never expose credential-bearing errors
+                logger.warning("NW current credential refresh failed for %r (%s)",
+                               sid, type(error).__name__)
+        complete = bool(queued) and all(
+            not device.get("spoke_id") or hub._primary_key(device["spoke_id"]) in queued
+            for device in devices)
+        return {"status": "queued" if complete else "pending", "spokes": len(queued)}
+
+    hub.nw_refresh_current_credentials = _nw_refresh_current_credentials
     hub.nw_scan_schedule_for_tenant = lambda tid: _nw_scan_schedule(hub, tid)
 
     @app.post("/setup/nw-scan/run")

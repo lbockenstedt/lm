@@ -25,7 +25,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 _CV_ROUTES = os.path.join(os.path.dirname(__file__), "..", "src", "routes", "cred_vault.py")
-_WANTED = {"_reachable", "_require_reach", "cv_reveal"}
+_WANTED = {"_reachable", "_require_reach", "cv_reveal", "cv_update_description"}
 _ADMIN = "__admin__"
 
 
@@ -41,10 +41,16 @@ class _FakeCV:
 
     def __init__(self):
         self.revealed = []  # records every (bucket, name) actually decrypted
+        self.described = []
 
     async def reveal_secret(self, hub, bucket, name, psk="", actor="?"):
         self.revealed.append((bucket, name))
         return "PLAINTEXT-" + bucket
+
+    async def update_description(self, hub, bucket, name, description, *, psk, actor):
+        """Record metadata-only writes without ever decrypting."""
+        self.described.append((bucket, name, description))
+        return {"bucket": bucket, "name": name, "description": description}
 
 
 def _load(ns_extra):
@@ -82,6 +88,35 @@ def _ns(cv, sess, is_ga, body):
 
 async def _coro(v):
     return v
+
+
+def test_description_route_rejects_foreign_bucket_before_metadata_write():
+    """A tenant administrator cannot edit another tenant's credential metadata."""
+    cv = _FakeCV()
+    body = {"bucket": "foreign", "name": "login", "description": "After", "psk": "guess"}
+    ns = _load(_ns(cv, {"user": {"tenants": ["own"]}}, False, body))
+    try:
+        _run(ns["cv_update_description"](object()))
+        assert False, "foreign metadata write succeeded"
+    except _HTTPException as error:
+        assert error.status_code == 404
+    assert cv.described == []
+
+
+def test_description_route_allows_owned_metadata_but_rejects_secret_fields():
+    """The metadata route accepts no value, name-change or rotation bypass payload."""
+    cv = _FakeCV()
+    body = {"bucket": "own", "name": "login", "description": "", "psk": "passphrase"}
+    ns = _load(_ns(cv, {"user": {"tenants": ["own"]}}, False, body))
+    assert _run(ns["cv_update_description"](object()))["status"] == "ok"
+    assert cv.described == [("own", "login", "")]
+    body["value"] = {"password": "test-only"}
+    try:
+        _run(ns["cv_update_description"](object()))
+        assert False, "secret replacement payload succeeded"
+    except _HTTPException as error:
+        assert error.status_code == 400
+    assert len(cv.described) == 1
 
 
 # ── the pure predicate ──────────────────────────────────────────────────────

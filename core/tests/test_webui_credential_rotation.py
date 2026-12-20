@@ -5,6 +5,79 @@ from test_webui_safe_html import _run
 from webui_src import WEBUI
 
 
+def test_console_current_source_is_write_only_and_reports_pending():
+    """Saving a source sends no secret and distinguishes pending delivery."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        const toasts = [], calls = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        globalThis.openConsoleCredentialsModal = () => {{}};
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, JSON.parse(options.body)]);
+            return {{ok: true, json: async () => ({{module_refresh: {{status: 'pending'}}}})}};
+        }};
+        const root = {{isConnected: true, addEventListener() {{}},
+            querySelector: () => ({{value: 'current_password'}}),
+            querySelectorAll: () => [{{checked: true, dataset: {{name: 'old-account'}}}}],
+            remove() {{this.isConnected = false;}}}};
+        const module = await import({json.dumps(module)});
+        module.bindConsoleSource(root, () => true);
+        await root._lmActions.saveConsoleSource({{dataset: {{tenant: 't1'}}}});
+        console.log(JSON.stringify({{calls, toasts, removed: !root.isConnected}}));
+    """)
+    assert result["calls"] == [["/api/console/credentials/selection",
+                               {"tenant": "t1", "source": "current_password", "selected": None}]]
+    assert result["toasts"][0][1] == "warning"
+    assert result["removed"]
+
+
+def test_console_source_escapes_unavailable_reason_and_keeps_selection():
+    """Unavailable current mode remains identifiable without injecting provider text."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        const module = await import({json.dumps(module)});
+        const html = module.consoleSourceMarkup({{
+            selected: true, available: false, reason: '<script>provider</script>',
+        }}, 't1');
+        console.log(JSON.stringify({{html: String(html)}}));
+    """)
+    assert "&lt;script&gt;provider&lt;/script&gt;" in result["html"]
+    assert "<script>" not in result["html"]
+    assert 'value="current_password" selected' in result["html"]
+    assert "disabled" in result["html"]
+
+
+def test_console_source_ignores_changed_or_detached_scope():
+    """A stale modal cannot write or reopen another tenant's modal."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        let calls = 0, toasts = 0, reopened = 0, resolve;
+        globalThis.showToast = () => toasts++;
+        globalThis.openConsoleCredentialsModal = () => reopened++;
+        globalThis.fetch = () => {{calls++; return new Promise(done => resolve = done);}};
+        const root = {{isConnected: true, addEventListener() {{}},
+            querySelector: () => ({{value: 'current_password'}}), querySelectorAll: () => [],
+            remove() {{throw Error('stale modal removed');}}}};
+        let active = false;
+        const module = await import({json.dumps(module)});
+        module.bindConsoleSource(root, () => active);
+        await root._lmActions.saveConsoleSource({{dataset: {{tenant: 't1'}}}});
+        active = true;
+        const pending = root._lmActions.saveConsoleSource({{dataset: {{tenant: 't1'}}}});
+        root.isConnected = false;
+        resolve({{ok: true, json: async () => ({{}})}});
+        await pending;
+        console.log(JSON.stringify({{calls, toasts, reopened}}));
+    """)
+    assert result == {"calls": 1, "toasts": 0, "reopened": 0}
+
+
 def test_rotation_controls_stage_write_only_values_and_escape_report():
     """Policy, staging and checks use the tenant API without rendering secrets."""
     module = (WEBUI / "js/views/credential-rotation.js").as_uri()

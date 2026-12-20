@@ -157,9 +157,11 @@ function renderRotation(root, bucket, secrets) {
         if (view.state.busy) return;
         view.setState({ busy: true, error: '' });
         try {
-            await request(path, { bucket, ...body }, controller.signal);
+            const result = await request(path, { bucket, ...body }, controller.signal);
             if (active()) {
-                showToast('Rotation action completed', 'success');
+                showToast(result.module_refresh?.status === 'pending'
+                    ? 'Saved; module credential refresh is pending. Device passwords are unchanged.'
+                    : 'Rotation action completed', result.module_refresh?.status === 'pending' ? 'warning' : 'success');
                 await load();
             }
         } catch (error) {
@@ -216,3 +218,142 @@ function renderRotation(root, bucket, secrets) {
 }
 
 lmViews.credentialRotation = renderRotation;
+
+// Choose a live tenant password source without sending password values to Console.
+export function consoleSourceMarkup(current, tenant) {
+    if (!tenant) return '';
+    return safeHtml`<div class="pt-2 border-t border-slate-100">
+        <label class="block text-xs font-semibold text-slate-600 mb-1">Console credential source</label>
+        <select data-console-source data-change="consoleSourceChanged" class="border border-slate-300 rounded px-2 py-1 text-sm">
+            <option value="named" ${!current?.selected ? safeHtml`selected` : ''}>Named credentials</option>
+            <option value="current_password" ${current?.selected ? safeHtml`selected` : ''}
+                ${!current?.available ? safeHtml`disabled` : ''}>Current Password</option>
+        </select>
+        <p class="text-xs text-slate-500 my-2">Current Password follows the tenant's latest vault version
+            and uses its login username. Named accounts are ignored in this mode; no device account is renamed.</p>
+        ${current?.reason ? safeHtml`<p class="text-xs text-amber-700">${current.reason}</p>` : ''}
+        <div class="flex justify-end"><button data-action="saveConsoleSource" data-tenant="${tenant}"
+            ${current?.selected && !current?.available ? safeHtml`disabled` : ''}
+            title="Save the Console credential source and refresh this tenant's connected consoles"
+            class="text-xs px-3 py-1 rounded-full border border-[#01A982] text-[#01A982]">Save source</button></div>
+    </div>`;
+}
+
+// Ignore detached or changed-tenant forms and report saved-but-pending delivery.
+export function bindConsoleSource(root, scopeActive) {
+    return delegate(root, {
+        // A disabled current option cannot be saved; named mode remains selectable.
+        consoleSourceChanged(select) {
+            if (!root.isConnected || !scopeActive()) return;
+            root.querySelector('[data-action="saveConsoleSource"]').disabled = !!select.selectedOptions[0]?.disabled;
+        },
+        // Save only the explicit source and existing named selection, never a password.
+        async saveConsoleSource(button) {
+            if (!root.isConnected || !scopeActive() || button.disabled) return;
+            const source = root.querySelector('[data-console-source]').value;
+            const boxes = [...root.querySelectorAll('.console-cred-sel')];
+            const names = boxes.filter(box => box.checked).map(box => box.dataset.name);
+            if (source === 'named' && boxes.length && !names.length) {
+                showToast('Select a named account or use Current Password', 'error');
+                return;
+            }
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/console/credentials/selection', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tenant: button.dataset.tenant, source,
+                        selected: source === 'current_password' || names.length === boxes.length ? null : names }),
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.detail || 'Could not save the Console source');
+                if (!root.isConnected || !scopeActive()) return;
+                const pending = result.module_refresh?.status === 'pending';
+                showToast(pending ? 'Source saved; Console credential refresh is pending'
+                    : 'Console credential source saved', pending ? 'warning' : 'success');
+                root.remove();
+                openConsoleCredentialsModal();
+            } catch (error) {
+                if (root.isConnected && scopeActive()) showToast(error.message, 'error');
+            } finally {
+                if (root.isConnected) button.disabled = false;
+            }
+        },
+    });
+}
+
+lmViews.consoleSourceMarkup = consoleSourceMarkup;
+lmViews.bindConsoleSource = bindConsoleSource;
+
+// Metadata editing never reveals or replaces the credential value.
+function descriptionButton(name) {
+    return safeHtml`<button data-action="editDescription" data-name="${name}"
+        title="Edit only the description; retain the password, keys and rotation history"
+        class="px-2 py-1 text-xs rounded-full border border-slate-300 hover:bg-slate-50">Description</button>`;
+}
+
+// Bind the existing vault table without adding inline handlers to classic markup.
+function bindDescriptions(root, bucket, secrets, reload) {
+    const active = () => root.isConnected && currentView === 'credvault' && _cvCurrentBucket === bucket;
+    delegate(root, {
+        // Show metadata and a blank pass-phrase input, never a revealed password.
+        editDescription(button) {
+            if (!active()) return;
+            const secret = secrets.find(item => item.name === button.dataset.name);
+            if (!secret) return;
+            openModal('cv-description-modal', safeHtml`<form data-submit="saveDescription" class="space-y-3">
+                <h3 class="text-lg font-bold">Edit description — ${secret.name}</h3>
+                <p class="text-xs text-slate-500">Only the description changes. Passwords, keys and rotation dates stay unchanged.</p>
+                <label class="block text-sm">Description
+                    <textarea name="description" class="w-full border rounded px-3 py-2">${secret.description || ''}</textarea></label>
+                <label class="block text-sm">Bucket pass-phrase
+                    <input name="psk" type="password" data-input="descriptionReady" autocomplete="off"
+                        required class="w-full border rounded px-3 py-2"></label>
+                <div class="flex justify-end gap-2">
+                    <button type="button" data-action="cancelDescription" title="Close without changing metadata"
+                        class="border rounded px-3 py-1">Cancel</button>
+                    <button type="submit" disabled title="Save only this credential's description"
+                        class="bg-primary text-white rounded px-3 py-1">Save description</button>
+                </div></form>`, { backdropClose: true });
+            const modal = document.getElementById('cv-description-modal');
+            let busy = false;
+            delegate(modal, {
+                // Require a pass-phrase before enabling the metadata write.
+                descriptionReady(input) {
+                    input.form.querySelector('button[type="submit"]').disabled = busy || !input.value;
+                },
+                // Cancel never sends the pass-phrase or a write request.
+                cancelDescription() { modal.remove(); },
+                // Reject stale bucket forms and clear the pass-phrase after every outcome.
+                async saveDescription(form) {
+                    if (!active() || busy) return;
+                    busy = true;
+                    form.querySelector('button[type="submit"]').disabled = true;
+                    try {
+                        const response = await fetch('/tenant/cred-vault/secret/description', {
+                            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ bucket, name: secret.name,
+                                description: form.elements.description.value, psk: form.elements.psk.value }),
+                        });
+                        const data = await response.json();
+                        if (!response.ok) throw new Error(data.detail || 'Description update failed');
+                        if (active()) {
+                            modal.remove();
+                            showToast('Credential description saved', 'success');
+                            await reload();
+                        }
+                    } catch (error) {
+                        if (active()) showToast(error.message, 'error');
+                    } finally {
+                        form.elements.psk.value = '';
+                        busy = false;
+                    }
+                },
+            });
+        },
+    });
+}
+
+lmViews.credentialDescriptionButton = descriptionButton;
+lmViews.credentialDescriptions = bindDescriptions;

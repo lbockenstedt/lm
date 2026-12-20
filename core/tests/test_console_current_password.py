@@ -1,0 +1,151 @@
+"""Explicit Console current-password sources must follow versions without fallback."""
+import pytest
+
+import credential_rotation
+from fastapi import HTTPException
+
+from test_console_credentials_selection import _client, _fake_modules  # noqa: F401
+
+
+@pytest.fixture
+def current_console(monkeypatch):
+    """Provide a current login and two consoles in different tenant scopes."""
+    app, client = _client(role="tenant_admin")
+    hub = app.state.hub
+    value = {"username": "current-admin", "password": "test-current-password"}
+    calls = []
+
+    async def current(_hub, bucket):
+        """Resolve only the requested tenant's fake immutable password."""
+        calls.append(bucket)
+        assert bucket == "t1"
+        return dict(value)
+
+    async def request(sid, command, payload, **kwargs):
+        """Acknowledge the actual credential payload without a live console."""
+        hub.sent.append((sid, command, payload))
+        return {"status": "SUCCESS"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    hub.get_all_spokes_by_type = lambda kind: ["own", "foreign"]
+    hub.state.get_spoke_tenant = lambda sid: {"own": "t1", "foreign": "t2"}[sid]
+    hub.request_response = request
+    hub._console_creds_seeded = {"foreign"}
+    return hub, client, value, calls
+
+
+def test_current_source_masks_values_and_reseeds_only_own_console(current_console):
+    """Current mode excludes named accounts and does not invalidate another tenant."""
+    hub, client, value, calls = current_console
+    result = client.post("/api/console/credentials/selection",
+                         json={"tenant": "t1", "source": "current_password"})
+    assert result.status_code == 200
+    assert result.json()["module_refresh"]["status"] == "queued"
+    assert hub.sent == [("own", "CONSOLE_SET_CREDENTIALS", {"credentials": [value]})]
+    assert hub._console_creds_seeded == {"own", "foreign"}
+    report = client.get("/api/console/credentials?tenant=t1").json()
+    assert report["source"] == "current_password"
+    assert report["read_only"] is True
+    assert report["shared_global_count"] == 0
+    assert report["credentials"] == [{"username": "current-admin", "has_password": True}]
+    assert value["password"] not in str(report)
+    assert set(calls) == {"t1"}
+
+
+def test_current_source_follows_latest_version_without_reselection(current_console):
+    """A module refresh resolves the latest password while keeping the source stable."""
+    hub, client, value, _calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    value["password"] = "test-next-password"
+    import asyncio
+    asyncio.run(hub.console_refresh_current_credentials("t1"))
+    assert hub.sent[-1][2] == {"credentials": [value]}
+    assert hub.state.system_state["global_config"]["console_credential_sources"] == {
+        "t1": "current_password"}
+
+
+def test_unavailable_current_source_does_not_use_named_or_legacy_credentials(
+        current_console, monkeypatch, caplog):
+    """Unavailable current data remains an explicit error and never seeds old accounts."""
+    hub, client, value, _calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    hub.sent.clear()
+
+    async def unavailable(_hub, _bucket):
+        """Simulate a credential-bearing provider error that must be sanitized."""
+        raise HTTPException(503, value["password"])
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    report = client.get("/api/console/credentials?tenant=t1").json()
+    assert report["credentials"] == []
+    assert report["credential_error"] == "Current tenant password is unavailable"
+    result = client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    assert result.status_code == 503
+    assert hub.sent == []
+    assert value["password"] not in str(report) + result.text + caplog.text
+
+
+def test_invalid_named_selection_cannot_clear_current_mode(current_console):
+    """Validate a source change before mutating the existing current binding."""
+    hub, client, _value, _calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    result = client.post("/api/console/credentials/selection",
+                         json={"source": "named", "selected": ["missing"]})
+    assert result.status_code == 400
+    assert hub.state.system_state["global_config"]["console_credential_sources"] == {
+        "t1": "current_password"}
+
+
+def test_switch_back_to_named_accounts_is_explicit_and_tenant_scoped(current_console):
+    """A deliberate named selection replaces the current source with the chosen account."""
+    hub, client, _value, _calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    hub.sent.clear()
+    result = client.post("/api/console/credentials/selection",
+                         json={"source": "named", "selected": ["primary"]})
+    assert result.status_code == 200
+    assert hub.sent == [("own", "CONSOLE_SET_CREDENTIALS", {
+        "credentials": [{"username": "u1", "password": "p1"}]})]
+    assert not credential_rotation.console_uses_current(hub, "t1")
+
+
+def test_refresh_resolution_failure_is_explicit_pending(current_console, monkeypatch, caplog):
+    """A saved source reports delivery failure without returning private provider text."""
+    import asyncio
+    hub, client, value, _calls = current_console
+    client.post("/api/console/credentials/selection", json={"source": "current_password"})
+    hub.sent.clear()
+
+    async def unavailable(_hub, _bucket):
+        """Simulate a provider failure after the source was saved."""
+        raise HTTPException(503, value["password"])
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    result = asyncio.run(hub.console_refresh_current_credentials("t1"))
+    assert result["status"] == "pending"
+    assert result["reason"] == "Console credential resolution is unavailable"
+    assert hub.sent == []
+    assert value["password"] not in str(result) + caplog.text
+
+
+def test_named_candidate_failure_keeps_current_metadata_available(
+        current_console, monkeypatch, caplog):
+    """An independent named-account outage does not hide the current source."""
+    import cred_vault
+    _hub, client, value, _calls = current_console
+    monkeypatch.setattr(credential_rotation, "_current_password",
+                        lambda _hub, _tenant: {"version_name": "network-v1"})
+
+    async def unavailable(*args, **kwargs):
+        """Never expose a credential-bearing provider error."""
+        raise RuntimeError(value["password"])
+
+    monkeypatch.setattr(cred_vault, "automation_list_by_type", unavailable)
+    result = client.get("/api/console/credentials/candidates?tenant=t1")
+    assert result.status_code == 200
+    report = result.json()
+    assert report["status"] == "partial"
+    assert report["candidate_error"] == "Named Console credential candidates are unavailable"
+    assert report["current_password"]["available"] is True
+    assert report["candidates"] == []
+    assert value["password"] not in result.text + caplog.text

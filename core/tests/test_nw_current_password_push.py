@@ -1,0 +1,162 @@
+"""Dynamic password references stay inside their owning spoke's tenant."""
+import ast
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import access
+import credential_rotation
+import instance_vault
+from test_push_config_instance_no_cross_spoke_leak import _FakeHub, _config_pushed, _push
+from test_nw_tenant_scoping import _build, _mint
+
+
+def _route_push():
+    """Load the real nested push helpers without unrelated API registration."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    names = {"_nw_devices_for_spoke", "_project_nw_devices_for_push", "_nw_push_fleet"}
+    nodes = [node for node in ast.walk(ast.parse(path.read_text()))
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
+    namespace = {"access": access, "instance_vault": instance_vault,
+                 "_hub_msg": lambda sid, command, data: SimpleNamespace(
+                     payload=SimpleNamespace(type=command, data=data))}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace["_nw_push_fleet"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize("spoke_tenant", ["t1", "t2", None])
+async def test_current_push_never_resolves_foreign_tenant(reconnect, spoke_tenant, monkeypatch):
+    """Both normal pushes and reconnects filter before reading any password."""
+    devices = [{"id": tenant, "tenant_id": tenant, "username": "device-user",
+                "vault_credential": {"bucket": tenant, "source": "current_password"}}
+               for tenant in ("t1", "t2")]
+    hub = _FakeHub({"nw_devices": devices}, module_type="nw")
+    hub.spoke_module_types["network"] = "nw"
+    hub.active_connections = {"network": object()}
+    hub.state.system_state = {"global_config": {"nw_devices": devices},
+                              "module_metadata": {"network": {"tenant_id": spoke_tenant}}}
+    hub.state.get_spoke_tenant = lambda sid: spoke_tenant
+    calls = []
+
+    async def current(_hub, tenant):
+        """Fail if a foreign password is resolved, even if it would not be sent."""
+        calls.append(tenant)
+        assert tenant == spoke_tenant
+        return {"password": "test-current-password", "username": "vault-user"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    if reconnect:
+        await _push(hub, "network")
+    else:
+        await _route_push()(hub, "network")
+    payload = _config_pushed(hub)
+    expected = [spoke_tenant] if spoke_tenant else []
+    assert [device["id"] for device in payload["devices"]] == expected
+    assert calls == expected
+    for device in payload["devices"]:
+        assert device["username"] == "device-user"
+        assert device["password"] == "test-current-password"
+        assert "vault_credential" not in device
+    assert "test-current-password" not in str(devices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_bound_current_device_matches_primary_spoke_alias(reconnect, monkeypatch):
+    """A migrated spoke still receives its explicitly bound dynamic credential."""
+    device = {"id": "own", "tenant_id": "t1", "spoke_id": "legacy",
+              "username": "device-user",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    hub = _FakeHub({"nw_devices": [device]}, module_type="nw", alias={"legacy": "primary"})
+    hub.spoke_module_types["primary"] = "nw"
+    hub.active_connections = {"primary": object()}
+    hub.state.system_state = {"global_config": {"nw_devices": [device]},
+                              "module_metadata": {"primary": {"tenant_id": "t1"}}}
+    hub.state.get_spoke_tenant = lambda sid: "t1"
+
+    async def current(_hub, tenant):
+        """Return the owning tenant's password only."""
+        assert tenant == "t1"
+        return {"password": "test-current-password"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    await instance_vault.validate_ref(hub, device, {"user": {"tenants": ["t1"]}},
+                                      is_admin=False, storage_key="nw_devices")
+    if reconnect:
+        await _push(hub, "primary")
+    else:
+        await _route_push()(hub, "legacy")
+    assert [row["id"] for row in _config_pushed(hub)["devices"]] == ["own"]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_current_scan_refuses_shared_spoke_before_resolving_password(
+        scheduled, monkeypatch, tmp_path):
+    """Interactive and scheduled scans cannot send a tenant's current source to shared."""
+    import asyncio
+    source = {"id": "current", "name": "Current Password", "tenant_id": "beta",
+              "username": "device-user",
+              "vault_credential": {"bucket": "beta", "source": "current_password"}}
+    client, hub = _build(monkeypatch, tmp_path, shared=True,
+                         gc_extra={"nw_scan_credentials": [source]})
+    resolved = []
+
+    async def current(_hub, tenant):
+        """Record an attempted resolution that the spoke guard must prevent."""
+        resolved.append(tenant)
+        return {"password": "test-current-password"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    if scheduled:
+        result = asyncio.run(hub.run_nw_scheduled_scan("beta", targets=["10.0.0.6"], dry_run=True))
+        assert result["status"] == "error"
+        assert "own-tenant NW spoke" in result["reason"]
+    else:
+        token = _mint(hub, "operator", ["beta"], role="tenant_admin")
+        response = client.post("/setup/nw-scan/run?tenant=beta",
+                               cookies={"lm_session": token},
+                               json={"credential_ids": ["current"], "targets": ["10.0.0.6"],
+                                     "ip_sources": ["explicit"], "dry_run": True})
+        assert response.status_code == 503, response.text
+        assert "own-tenant NW spoke" in response.json()["detail"]
+    assert resolved == []
+    assert not any(command == "NW_SCAN" for _sid, command, _payload in hub.calls)
+
+
+@pytest.mark.parametrize(("tenant", "dynamic", "spoke"), [
+    ("acme", True, "nw-acme"), ("beta", False, "nw-shared")])
+def test_current_own_scan_and_legacy_named_shared_scan_remain_available(
+        tenant, dynamic, spoke, monkeypatch, tmp_path):
+    """The new source guard preserves own-current and existing named/shared scanning."""
+    source = {"id": "chosen", "name": "chosen", "tenant_id": tenant,
+              "username": "device-user"}
+    if dynamic:
+        source["vault_credential"] = {"bucket": tenant, "source": "current_password"}
+    else:
+        source["password"] = "test-scan-password"
+    client, hub = _build(monkeypatch, tmp_path, shared=True,
+                         gc_extra={"nw_scan_credentials": [source]})
+
+    for name in ("get_dns_spoke_for_tenant", "get_dhcp_spoke_for_tenant",
+                 "get_cppm_spoke_for_tenant"):
+        monkeypatch.setattr(hub, name, lambda _tenant: "", raising=False)
+
+    async def current(_hub, bucket):
+        """Return only the selected owning tenant's current password."""
+        assert dynamic and bucket == tenant
+        return {"password": "test-scan-password"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    token = _mint(hub, "operator", [tenant], role="tenant_admin")
+    response = client.post("/setup/nw-scan/run?tenant=" + tenant,
+                           cookies={"lm_session": token},
+                           json={"credential_ids": ["chosen"], "targets": ["10.0.0.6"],
+                                 "ip_sources": ["explicit"], "dry_run": True})
+    assert response.status_code == 200, response.text
+    scans = [(sid, payload) for sid, command, payload in hub.calls if command == "NW_SCAN"]
+    assert len(scans) == 1 and scans[0][0] == spoke
+    assert "test-scan-password" in str(scans[0][1])
+    assert "test-scan-password" not in response.text

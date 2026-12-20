@@ -1595,6 +1595,7 @@ function _cvRenderSecretsTable() {
         </tr></thead>
         <tbody>${list.map(_cvRenderSecretRow).join('')}</tbody>
       </table>`;
+    lmViews.credentialDescriptions?.(wrap, _cvCurrentBucket, _cvSecrets, _cvRenderBucketBody);
 }
 
 // Display label for a secret's stored type. 'apikey' and 'token' are the same
@@ -1619,6 +1620,7 @@ function _cvRenderSecretRow(s) {
       <td>${mode}</td>
       <td class="text-slate-500">${escapeHtml(s.description || '')}</td>
       <td class="text-right whitespace-nowrap">
+        ${lmViews.credentialDescriptionButton?.(s.name) || ''}
         <button onclick="_cvRevealModal('${enc}')" class="px-2 py-1 text-xs rounded-full border border-slate-300 hover:bg-slate-50">Reveal</button>
         <button onclick="_cvEditModal('${enc}')" class="px-2 py-1 text-xs rounded-full border border-slate-300 hover:bg-slate-50">Edit</button>
         <button onclick="_cvDeleteModal('${enc}')" class="px-2 py-1 text-xs rounded-full border border-red-200 text-red-600 hover:bg-red-50">Delete</button>

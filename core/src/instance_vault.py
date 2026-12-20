@@ -188,9 +188,20 @@ def _normalize_ref(record):
     ref = (record or {}).get("vault_credential")
     if not isinstance(ref, dict):
         return None
-    # Both bucket and name must be non-blank.
-    bucket = (ref.get("bucket") or "").strip()
-    name = (ref.get("name") or "").strip()
+    # A dynamic binding is explicit and cannot collide with an ordinary secret name.
+    bucket = ref.get("bucket")
+    if not isinstance(bucket, str) or not bucket.strip():
+        return None
+    bucket = bucket.strip()
+    if "source" in ref:
+        if ref["source"] == "current_password" and set(ref) == {"bucket", "source"}:
+            return {"bucket": bucket, "source": "current_password"}
+        return None
+    # Both bucket and name must be non-blank for fixed references.
+    name = ref.get("name")
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
     if not bucket or not name:
         return None
     return {"bucket": bucket, "name": name}
@@ -199,6 +210,15 @@ def _normalize_ref(record):
 def has_vault_ref(record):
     """True when the record carries a usable ``vault_credential`` reference."""
     return _normalize_ref(record) is not None
+
+
+def allow_current_on_spoke(record, tenant):
+    """Keep dynamic password references within the device's and spoke's owning tenant."""
+    import access
+    ref = (record or {}).get("vault_credential")
+    return (not isinstance(ref, dict) or "source" not in ref
+            or access.same_tenant(record.get("tenant_id"), tenant)
+            and access.same_tenant(ref.get("bucket"), tenant))
 
 
 def _extract(value, aliases):
@@ -239,6 +259,19 @@ async def resolve_value(hub, record):
     ref = _normalize_ref(record)
     if ref is None:
         return None
+    if ref.get("source") == "current_password":
+        import access
+        import credential_rotation
+        if not access.same_tenant(record.get("tenant_id"), ref["bucket"]):
+            raise HTTPException(503, "Current Password binding does not match the device tenant")
+        try:
+            value = await credential_rotation.current_credential(hub, ref["bucket"])
+        except Exception as error:  # noqa: BLE001 -- never log credential-bearing exceptions
+            logger.warning("instance_vault: Current Password unavailable for %r (%s)",
+                           ref["bucket"], type(error).__name__)
+            raise HTTPException(503, "Current tenant password is unavailable") from None
+        # Ancillary secret fields remain available; the caller preserves login identity.
+        return value
     # Fetch the secret value unattended from the vault.
     try:
         return await cred_vault.automation_get(hub, ref["bucket"], ref["name"])
@@ -257,6 +290,11 @@ async def overlay(hub, record, storage_key):
     each mapped secret field set from the resolved value (only fields the secret
     actually carries are overlaid; the ``vault_credential`` marker is dropped
     from the pushed copy so it never reaches the spoke)."""
+    raw_ref = record.get("vault_credential")
+    dynamic = isinstance(raw_ref, dict) and "source" in raw_ref
+    if dynamic and (not has_vault_ref(record)
+                    or storage_key not in {"nw_devices", "nw_scan_credentials"}):
+        raise HTTPException(503, "Invalid Current Password binding")
     # No reference: return the record untouched (no copy, no vault call).
     if not has_vault_ref(record):
         return record
@@ -264,10 +302,14 @@ async def overlay(hub, record, storage_key):
     value = await resolve_value(hub, record)
     out = copy.deepcopy(record)
     out.pop("vault_credential", None)
+    if dynamic:
+        for field in secret_field_names(storage_key):
+            out.pop(field, None)
     # Overlay each mapped field the resolved secret actually provides.
     if isinstance(value, dict):
-        for field, aliases in _vault_overlay_fields(storage_key).items():
-            got = _extract(value, aliases)
+        fields = SECRET_FIELDS[storage_key] if dynamic else _vault_overlay_fields(storage_key)
+        for field, aliases in fields.items():
+            got = value["password"] if dynamic and field == "password" else _extract(value, aliases)
             if got:
                 out[field] = got
     return out
@@ -305,6 +347,10 @@ async def validate_ref(hub, record, sess, *, is_admin, storage_key):
         return  # product has no vault-backed secret fields — nothing to validate
     # Records without a reference only need the vault-only policy checks.
     ref = _normalize_ref(record)
+    raw_ref = record.get("vault_credential")
+    dynamic = isinstance(raw_ref, dict) and "source" in raw_ref
+    if dynamic and (ref is None or storage_key not in {"nw_devices", "nw_scan_credentials"}):
+        raise HTTPException(400, "Invalid Current Password binding")
     if ref is None:
         # Vault-only products always need a reference.
         if storage_key in VAULT_ONLY:
@@ -333,6 +379,16 @@ async def validate_ref(hub, record, sess, *, is_admin, storage_key):
         reach = set((sess or {}).get("user", {}).get("tenants") or [])
         if ref["bucket"] not in reach:
             raise HTTPException(status_code=404, detail="vault credential not found")
+    if dynamic:
+        if not isinstance(record.get("username"), str) or not record["username"].strip():
+            raise HTTPException(400, "Current Password requires the device's login username")
+        if storage_key == "nw_devices" and record.get("spoke_id"):
+            import access
+            if not allow_current_on_spoke(record, access.nw_spoke_tenant(
+                    hub, hub._primary_key(record["spoke_id"]))):
+                raise HTTPException(400, "Current Password requires an own-tenant NW spoke")
+        await resolve_value(hub, record)
+        return
     # The reference must resolve to an automation-readable secret.
     try:
         value = await cred_vault.automation_get(hub, ref["bucket"], ref["name"])
