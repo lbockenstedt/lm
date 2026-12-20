@@ -29,6 +29,7 @@ import json
 import logging
 # Wall-clock time for token expiry and cache freshness.
 import time
+import uuid
 # Dataclass helpers used to define the ArubaFinding record.
 from dataclasses import dataclass, field
 # Type hints only.
@@ -174,6 +175,8 @@ class ArubaClient:
         # A workspace id selects the GreenLake token endpoint.
         workspace_id = str(self.config.get("workspace_id") or "").strip()
         if workspace_id:
+            # OAuth uses compact hex, unlike the Workspace Management resource URLs.
+            workspace_id = uuid.UUID(workspace_id).hex
             return _GLP_TOKEN_URL_TEMPLATE.format(workspace_id=workspace_id)
         return _NEW_CENTRAL_TOKEN_URL
 
