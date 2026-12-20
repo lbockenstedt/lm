@@ -174,6 +174,17 @@ _REBOOT_OK, _REBOOT_NOT_STARTED, _REBOOT_FAILED, _REBOOT_UNCONFIRMED, _REBOOT_DR
 # of a real timeout plus ``draining``, so the text alone would read as a lost command.
 _NOT_SENT_UPDATING = "the spoke is updating, so nothing was sent"
 _FIX_ACCESS_TIMEOUT_S = 180.0
+# A PXMX agent that advertises this feature returns ``boot_id`` from its update check, so a cluster
+# reboot is confirmed by a new kernel boot ID, not only by a clean check afterwards.
+_BOOT_ID_FEATURE = "reboot-boot-id"
+# A canonical kernel boot ID: a lowercase UUID, as in /proc/sys/kernel/random/boot_id.
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _valid_boot_id(value: Any) -> bool:
+    """True when ``value`` is a canonical kernel boot ID. An empty, malformed or non-string value
+    (an agent that could not read its boot ID) is not valid."""
+    return isinstance(value, str) and _BOOT_ID_RE.fullmatch(value) is not None
 _STATE_FILE = "os_updates.json"
 
 
@@ -184,6 +195,16 @@ def _maybe_delivered(message: Any) -> bool:
     A "not connected" error is not this: nothing went out."""
     text = str(message or "").lower()
     return "timed out" in text or "timeout" in text or "mid-send" in text
+
+
+def _maint_state_ok(r: Dict[str, Any]) -> bool:
+    """True when a maintenance reply can be trusted for drain decisions: a SUCCESS that carries
+    ``ha_guests`` and ``local_guests`` as lists and ``draining`` as a bool. A missing or malformed
+    field is not "zero guests": the node may still be holding guests, so it must not be rebooted."""
+    return (r.get("status") == "SUCCESS" and isinstance(r.get("ha_guests"), list)
+            and isinstance(r.get("local_guests"), list) and isinstance(r.get("draining"), bool)
+            and all(isinstance(guest, str) and guest
+                    for guest in r["ha_guests"] + r["local_guests"]))
 
 
 def _legacy_reboot_state(text: str) -> str:
@@ -544,6 +565,11 @@ class HubOsUpdatesMixin:
             "apply_blocker": d.get("apply_blocker") or "",
             "pve_cluster": d.get("pve_cluster") or {},
             "checked_at": time.time(),
+            # Popped by osu_check_fleet and the other stores; never in the snapshot or the state.
+            "_boot_id": str(d.get("boot_id") or ""),
+            # Internal, never stored: a strict reading of the raw reply for the reboot gate.
+            "_strict_ok": (d.get("status") == "SUCCESS" and d.get("eligible") is True
+                           and isinstance(d.get("reboot_required"), bool)),
             # Popped by osu_check_fleet into st["inventory"]; never in the snapshot.
             "_inventory": {"os": d.get("os") or {}, "installed": d.get("installed")},
         }
@@ -562,6 +588,8 @@ class HubOsUpdatesMixin:
         inventory = st.setdefault("inventory", {})
         for n in nodes:
             key = f"{n['kind']}:{n['id']}"
+            n.pop("_boot_id", None)  # internal to the reboot check; never stored
+            n.pop("_strict_ok", None)
             inv = n.pop("_inventory", None)
             if inv is None:
                 continue  # unreachable/unmanaged: keep the last inventory we had
@@ -1120,7 +1148,10 @@ class HubOsUpdatesMixin:
             target = next((t for t in self._osu_targets()
                            if f"{t['kind']}:{t['id']}" == node_key), None)
             if target is not None:
-                self._osu_state()["nodes"][node_key] = await self._osu_check_one(target, False)
+                row = await self._osu_check_one(target, False)
+                row.pop("_boot_id", None)  # internal to the reboot check; never stored
+                row.pop("_strict_ok", None)
+                self._osu_state()["nodes"][node_key] = row
                 self._osu_save()
         return {"status": "SUCCESS" if ok else "ERROR",
                 "message": msg or ("access fixed" if ok else "fix failed")}
@@ -1591,11 +1622,15 @@ class HubOsUpdatesMixin:
     async def _osu_reboot(self, n: Dict[str, Any], actor: str) -> Dict[str, Any]:
         """Send the reboot command to one node (no checks — see callers). A failure
         carries ``state`` (see ``_REBOOT_OK``): the command was never sent, the spoke
-        got no answer back (it may still have run), or the reboot did not happen."""
+        got no answer back (it may still have run), or the reboot did not happen. A remote
+        request that raised (other than the exact pre-send "Spoke <target> is not connected"),
+        or whose reply is not a clear ERROR, is "unconfirmed": the reboot may already be
+        scheduled, so nothing may race it."""
         # Log the request.
         node_key = f"{n['kind']}:{n['id']}"
         logger.info("OS-UPDATE: REBOOT of %s approved by %s", n["label"], actor or "?")
         state = _REBOOT_FAILED
+        raised = False
         # Hub: reboot locally.
         try:
             if n["kind"] == "hub":
@@ -1615,17 +1650,32 @@ class HubOsUpdatesMixin:
                     n["id"], "OS_REBOOT", {}, timeout=_REBOOT_TIMEOUT_S))
         except Exception as exc:  # noqa: BLE001
             d = {"status": "ERROR", "message": str(exc)}
-            if isinstance(exc, ConnectionError):
-                state = _REBOOT_NOT_STARTED  # the send failed; a mid-send break is sorted out below
+            raised = True
+            # Hub: a ConnectionError means the local send failed. A remote request is proven unsent
+            # only by the transport's own pre-send refusal for the target spoke, the exact text
+            # "Spoke <target> is not connected": a mid-send error can quote that text inside its
+            # reason, so any other exception may have sent the reboot.
+            if n["kind"] == "hub":
+                if isinstance(exc, ConnectionError):
+                    state = _REBOOT_NOT_STARTED
+            else:
+                target = n.get("spoke_id") if n["kind"] == "agent" else n["id"]
+                pre_send = f"Spoke {target} is not connected"
+                if isinstance(exc, ConnectionError) and str(exc) == pre_send:
+                    state = _REBOOT_NOT_STARTED
         # Result and message.
         ok = isinstance(d, dict) and d.get("status") == "SUCCESS"
         msg = (d or {}).get("message", "") if isinstance(d, dict) else ""
         if not ok and isinstance(d, dict):
-            if d.get("draining"):
+            refused = d.get("status") == "ERROR"
+            if d.get("updating") and d.get("draining"):
                 # The hub skipped the send because the spoke is updating: nothing went out.
                 state, msg = _REBOOT_NOT_STARTED, _NOT_SENT_UPDATING
-            elif n["kind"] != "hub" and _maybe_delivered(msg):
-                state = _REBOOT_UNCONFIRMED  # sent, or maybe sent, but no answer came back
+            elif n["kind"] != "hub" and state != _REBOOT_NOT_STARTED and (
+                    raised or not refused or _maybe_delivered(msg)):
+                # Sent or maybe sent, no answer, a raised request, or a reply that is not a clear
+                # ERROR (missing or unknown status): the reboot may be scheduled.
+                state = _REBOOT_UNCONFIRMED
         logger.log(logging.INFO if ok else logging.ERROR, "OS-UPDATE: reboot %s → %s (%s)",
                    n["label"], "scheduled" if ok else "FAILED", msg)
         # Remember when a reboot was scheduled.
@@ -1781,7 +1831,12 @@ class HubOsUpdatesMixin:
                 {"agent_id": n.get("agent_id") or n["id"], "action": action},
                 timeout=_REBOOT_TIMEOUT_S))
         except Exception as exc:  # noqa: BLE001
-            return {"status": "ERROR", "message": str(exc)}
+            d = {"status": "ERROR", "message": str(exc)}
+            if action == "enable":
+                # A request that raised is not proof that the enable was never sent or never ran
+                # on the agent, so the enable is marked uncertain like a timeout.
+                d["maintenance_maybe_enabled"] = True
+            return d
 
     async def _osu_leave_maintenance(self, n: Dict[str, Any]) -> "tuple[bool, str]":
         """Turn maintenance mode off after a failed cluster reboot. Returns
@@ -1790,34 +1845,28 @@ class HubOsUpdatesMixin:
         r = await self._osu_maintenance(n, "disable")
         if r.get("status") == "SUCCESS":
             return True, "maintenance mode cleared"
-        msg = _NOT_SENT_UPDATING if r.get("draining") else r.get("message", "")
+        # Only the hub's own skip (updating AND draining) means nothing was sent; a draining
+        # agent's real error keeps its own message.
+        msg = _NOT_SENT_UPDATING if r.get("updating") and r.get("draining") else r.get("message", "")
         return False, f"maintenance mode NOT cleared: {msg}"
 
     async def _osu_cluster_reboot(self, n: Dict[str, Any], run: Dict[str, Any],
                                   actor: str = _AUTOREBOOT_ACTOR) -> "tuple[str, bool, str]":
         """``_osu_cluster_reboot_steps`` that never raises: an unexpected error must
-        not escape and leave the run "running" forever. It can strike at any step,
-        after maintenance mode was already entered, so the node is handed back like
-        every other failing step does (best effort) and the state says whether that
-        worked, and whether the reboot command had been sent yet (``reached``).
-        The rest of the run stops either way."""
+        not escape and leave the run "running" forever. It can strike while an enable,
+        drain or reboot is still running on the agent, so the node is never handed back
+        (a disable could race it), even when the error came before dispatch. It stays
+        drained, the run stops, and the operator reconciles it. ``reached["reboot"]``
+        only says in the text whether the reboot command had been sent."""
         reached = {"reboot": False}
         try:
             return await self._osu_cluster_reboot_steps(n, run, actor, reached)
         except Exception as exc:  # noqa: BLE001
             logger.exception("OS-UPDATE: %s cluster reboot failed unexpectedly", n["label"])
-            try:
-                cleared, left = await self._osu_leave_maintenance(n)
-            except Exception as exc2:  # noqa: BLE001
-                cleared, left = False, f"maintenance mode NOT cleared: {exc2}"
-            logger.log(logging.INFO if cleared else logging.ERROR,
-                       "OS-UPDATE: %s after its unexpected reboot error: %s", n["label"], left)
-            if not cleared:
-                state = _REBOOT_DRAINED
-            else:
-                state = _REBOOT_FAILED if reached["reboot"] else _REBOOT_NOT_STARTED
-            note = "" if reached["reboot"] else "not rebooted, "
-            return f"failed: unexpected error: {exc} — {note}{left}", True, state
+            sent = "reboot command sent" if reached["reboot"] else "reboot command not yet sent"
+            return (f"failed: unexpected error: {exc} — {sent}, not handed back, maintenance "
+                    "mode may still be on, operator reconciliation required, rest of the run "
+                    "stopped"), True, _REBOOT_DRAINED
 
     async def _osu_cluster_reboot_steps(self, n: Dict[str, Any], run: Dict[str, Any],
                                         actor: str, reached: Dict[str, bool]
@@ -1833,37 +1882,85 @@ class HubOsUpdatesMixin:
         self._osu_save()
         logger.info("OS-UPDATE: %s (Proxmox %s) → maintenance mode before reboot by %s",
                     label, (n.get("pve_cluster") or {}).get("name") or "standalone", actor)
-        # Turn on maintenance mode. A request that timed out or broke mid-send may still have
-        # entered it, so that case is handed back too, like every other failing step. A reply
-        # from a draining (updating) spoke is the hub's own skip: nothing was sent, so there is
-        # nothing to undo.
+        # Turn on maintenance mode. An enable whose outcome is unknown (timed out, broke
+        # mid-send, or marked maintenance_maybe_enabled) may still be running on the agent, so
+        # the node is NOT handed back and NOT rebooted: a disable could race it. Until the
+        # outcome is reconciled durably, fail closed and stop the run. Only the hub's own skip
+        # (updating AND draining, nothing sent) and a definitive refusal are safe to report
+        # as not started.
         r = await self._osu_maintenance(n, "enable")
         if r.get("status") != "SUCCESS":
-            unsent = bool(r.get("draining"))
-            msg = _NOT_SENT_UPDATING if unsent else r.get("message", "")
+            if r.get("updating") and r.get("draining"):
+                # The hub skipped the send because the spoke is updating: nothing went out.
+                msg = _NOT_SENT_UPDATING
+                logger.error("OS-UPDATE: %s could not enter maintenance mode, not rebooted: %s",
+                             label, msg)
+                return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
+            msg = r.get("message", "")
+            if r.get("maintenance_maybe_enabled") or _maybe_delivered(msg):
+                logger.error("OS-UPDATE: %s maintenance enable outcome unknown (%s), not rebooted, "
+                             "not handed back; operator reconciliation required", label, msg)
+                return (f"failed: maintenance mode: {msg} — enable outcome unknown, the node may "
+                        "be in maintenance mode, not rebooted and not handed back; operator "
+                        "reconciliation required, rest of the run stopped"), True, _REBOOT_DRAINED
             logger.error("OS-UPDATE: %s could not enter maintenance mode, not rebooted: %s",
                          label, msg)
-            if unsent or not _maybe_delivered(msg):
-                return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
-            cleared, left = await self._osu_leave_maintenance(n)
-            return (f"failed: maintenance mode: {msg} — not rebooted, {left}", False,
-                    _REBOOT_NOT_STARTED if cleared else _REBOOT_DRAINED)
+            return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
+        # A SUCCESS without trustworthy guest state is not proof that the drain finished: guests may
+        # already be migrating or stopping. Never disable or reboot on it; stop and reconcile.
+        if not _maint_state_ok(r):
+            logger.error("OS-UPDATE: %s maintenance mode reply is malformed, not rebooted, not "
+                         "handed back; operator reconciliation required", label)
+            return ("failed: maintenance mode: malformed reply — not rebooted, not handed back; "
+                    "enable outcome unknown, operator reconciliation required, rest of the run "
+                    "stopped"), True, _REBOOT_DRAINED
         # Wait for HA guests to move off, with a time limit.
         deadline = time.time() + _MAINT_MIGRATE_TIMEOUT_S
-        guests = (r.get("ha_guests") or []) + (r.get("local_guests") or [])
-        while guests or r.get("draining"):
+        guests = r["ha_guests"] + r["local_guests"]
+        while guests or r["draining"]:
             if time.time() > deadline:
-                cleared, left = await self._osu_leave_maintenance(n)
-                logger.error("OS-UPDATE: %s guests did not move off in time (%s), not rebooted; %s",
-                             label, ", ".join(guests), left)
+                # A migration may still be in flight: a disable could race it, so the node
+                # stays in maintenance mode and the run stops.
+                logger.error("OS-UPDATE: %s guests did not move off in time (%s), not rebooted, "
+                             "not handed back; operator reconciliation required", label,
+                             ", ".join(guests))
                 return (f"failed: guests did not move off in time ({', '.join(guests)}) — "
-                        f"not rebooted, {left}"), False, \
-                    (_REBOOT_NOT_STARTED if cleared else _REBOOT_DRAINED)
+                        "not rebooted, not handed back; operator reconciliation required, "
+                        "rest of the run stopped"), True, _REBOOT_DRAINED
             run["current"] = f"{label} — moving/shutting down {len(guests)} guest(s)"
             await asyncio.sleep(_MAINT_POLL_S)
             r = await self._osu_maintenance(n, "status")
-            if r.get("status") == "SUCCESS":
-                guests = (r.get("ha_guests") or []) + (r.get("local_guests") or [])
+            if not _maint_state_ok(r):
+                # ERROR, or a SUCCESS without trustworthy guest state: stop waiting. Never reboot
+                # on it, and never hand the node back: the reply may hide a migration still running.
+                cause = ("malformed reply" if r.get("status") == "SUCCESS"
+                         else r.get("message") or "status error")
+                # A timed-out status call can hide a server task still running (a qm client
+                # gone while its task goes on), so a disable could race it: stop and reconcile.
+                logger.error("OS-UPDATE: %s maintenance status failed (%s), not rebooted, not "
+                             "handed back; operator reconciliation required", label, cause)
+                return (f"failed: maintenance status: {cause} — not rebooted, not handed back; "
+                        "operator reconciliation required, rest of the run stopped"), True, \
+                    _REBOOT_DRAINED
+            guests = r["ha_guests"] + r["local_guests"]
+        # A node that advertises reboot-boot-id is confirmed by its boot ID. Read it now, while the
+        # node is drained, and refuse to reboot unless the node is still eligible, still advertises
+        # the capability, and reports a valid ID. Nothing has been sent yet, but the node is
+        # drained, so it is not handed back. Old agents (no capability) keep the plain check.
+        boot_capable = _BOOT_ID_FEATURE in (n.get("features") or [])
+        pre_boot = ""
+        if boot_capable:
+            target = next((t for t in self._osu_targets() if f"{t['kind']}:{t['id']}" == key), None)
+            pre = await self._osu_check_one(target, False) if target is not None else {}
+            pre_boot = pre.pop("_boot_id", "")
+            pre_strict = pre.pop("_strict_ok", False)
+            if not (pre.get("eligible") and _BOOT_ID_FEATURE in (pre.get("features") or [])
+                    and _valid_boot_id(pre_boot) and pre_strict):
+                logger.error("OS-UPDATE: %s boot ID not readable before reboot, not rebooted, not "
+                             "handed back; operator reconciliation required", label)
+                return ("failed: boot ID not readable before reboot — not rebooted, not handed "
+                        "back; operator reconciliation required, rest of the run stopped"), True, \
+                    _REBOOT_DRAINED
         # Reboot; clear maintenance mode if that fails. _osu_reboot has already
         # logged the failed reboot at ERROR, so only a node left in maintenance
         # mode (new information) is logged at ERROR again.
@@ -1881,7 +1978,7 @@ class HubOsUpdatesMixin:
             cleared, left = await self._osu_leave_maintenance(n)
             logger.log(logging.INFO if cleared else logging.ERROR,
                        "OS-UPDATE: %s after its failed reboot: %s", label, left)
-            return (f"failed: {res.get('message', '')} — {left}", False,
+            return (f"failed: {res.get('message', '')} — {left}", not cleared,
                     res.get("state", _REBOOT_FAILED) if cleared else _REBOOT_DRAINED)
         # Wait for it to go down.
         run["current"] = f"{label} — rebooting"
@@ -1894,7 +1991,17 @@ class HubOsUpdatesMixin:
                            if f"{t['kind']}:{t['id']}" == key), None)
             if target is not None:
                 chk = await self._osu_check_one(target, False)
-                if chk.get("eligible") and not chk.get("reboot_required"):
+                boot = chk.pop("_boot_id", "")  # internal; never stored
+                strict = chk.pop("_strict_ok", False)
+                # A boot-ID node is released only by a strict clean check (SUCCESS, eligible, a bool
+                # reboot_required that is False) and a valid boot ID that differs from the pre-reboot
+                # one. Same ID or none: the reboot did not happen, so keep polling until the timeout.
+                if boot_capable:
+                    released = (strict and not chk.get("reboot_required")
+                                and _valid_boot_id(boot) and boot != pre_boot)
+                else:
+                    released = chk.get("eligible") and not chk.get("reboot_required")
+                if released:
                     self._osu_state()["nodes"][key] = chk
                     break
             if time.time() > deadline:
@@ -1911,7 +2018,8 @@ class HubOsUpdatesMixin:
                    "OS-UPDATE: %s back from its reboot; maintenance mode %s",
                    label, "cleared" if cleared else "NOT cleared")
         if not cleared:
-            return (f"rebooted, but maintenance mode NOT cleared: {r.get('message', '')}", False,
+            # The node is rebooted but still drained: the next node must not go down meanwhile.
+            return (f"rebooted, but maintenance mode NOT cleared: {r.get('message', '')}", True,
                     _REBOOT_DRAINED)
         return "rebooted (cluster maintenance mode)", False, _REBOOT_OK
 
