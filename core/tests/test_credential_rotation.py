@@ -129,6 +129,27 @@ async def test_verified_transition_and_repeat_check_does_not_reset_age(hub, monk
 
 
 @pytest.mark.asyncio
+async def test_check_returns_completion_time_not_attempt_start(hub, monkeypatch):
+    """A slow successful authentication labels when verification actually finished."""
+    await seed(hub)
+    clock = [100000]
+    monkeypatch.setattr(rotation.time, "time", lambda: clock[0])
+    await rotation.stage(hub, "t1", "network", {"password": "new-test-password"},
+                         "test-passphrase", "tenant-admin")
+
+    async def relay(*args, **kwargs):
+        """Advance the clock during the real command boundary."""
+        clock[0] += 20
+        return {"status": "SUCCESS", "data": {"version": 2}}
+
+    hub.request_response = relay
+    result = await rotation.check(hub, "t1", "network", "d1")
+    assert result["checked_at"] == 100020
+    state = rotation._state(hub, "t1")["groups"]["network"]
+    assert state["observations"]["nw_devices:d1"]["checked_at"] == result["checked_at"]
+
+
+@pytest.mark.asyncio
 async def test_unknown_reply_preserves_history_but_is_not_current(hub):
     """An old spoke, timeout or empty reply never certifies compliance."""
     await seed(hub)

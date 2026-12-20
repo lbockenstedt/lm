@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import uuid
+import weakref
 from datetime import UTC, datetime
 
 import access
@@ -24,6 +25,15 @@ STORE = "compliance_account_instances"
 USERS_URL = "https://global.api.greenlake.hpe.com/identity/v1/users"
 MAX_USERS = 10000
 BATCH_SIZE = 100
+
+
+class GreenLakeRequestError(HTTPException):
+    """Expose only a numeric HTTP failure, never a vendor body or credential."""
+
+    def __init__(self, method, status, detail=None):
+        """Keep the existing sanitized API error while allowing definite-rejection handling."""
+        super().__init__(502, detail or f"GreenLake {method} failed (HTTP {status})")
+        self.vendor_status = status
 
 
 def login_time(value):
@@ -79,6 +89,7 @@ class GreenLakeUsers:
         """Build a renewable workspace OAuth client or use a vaulted bearer token."""
         self.client = client
         self.throttle = throttle
+        self.resource_url = USERS_URL
         self.oauth = None
         # Resolve only supported vaulted authentication shapes, never a caller-supplied URL.
         self.token = next((credential[k] for k in ("access_token", "api_key", "apikey", "token", "key")
@@ -103,7 +114,7 @@ class GreenLakeUsers:
                 token = await self.oauth._ensure_token(self.client) if self.oauth else self.token
                 await self.throttle()
                 response = await self.client.request(
-                    method, USERS_URL + ("/" + identifier if identifier else ""),
+                    method, self.resource_url + ("/" + identifier if identifier else ""),
                     headers={"Authorization": "Bearer " + token}, **kwargs)
             except httpx.HTTPStatusError as exc:
                 raise HTTPException(
@@ -122,7 +133,7 @@ class GreenLakeUsers:
                     detail += (". Check this client's access to the selected GreenLake workspace."
                                if self.oauth else ". Use a current GreenLake access token or a vaulted "
                                "client ID, client secret and workspace ID; a client ID alone is not a bearer token.")
-                raise HTTPException(502, detail)
+                raise GreenLakeRequestError(method, response.status_code, detail)
             if len(response.content) > 2 * 1024 * 1024:
                 raise HTTPException(502, "Oversized GreenLake response")
             if response.content:
@@ -189,7 +200,8 @@ class AccountCompliance:
         """Warm the tenant-sharded, owner-only JSON cache before the hub event loop starts."""
         self.hub = hub
         self.client_factory = client_factory
-        self.cache, self.files, self.operations = {}, {}, {}
+        self.cache, self.files = {}, {}
+        self.operations = weakref.WeakValueDictionary()
         self.policy_lock = asyncio.Lock()
         self.http_lock, self.next_request = asyncio.Lock(), 0.0
         self.staleness = StalenessPolicy()
@@ -296,24 +308,42 @@ class AccountCompliance:
                     raise HTTPException(409, "Resolve pending vendor removals before removing this instance")
                 # Removing a connection must not silently unprotect a sibling's targets.
                 siblings = [r for r in self.instances(tenant) if r["id"] != identifier]
+                transfers = []
                 for field, key in (("protected", "username"), ("protected_credentials", "client_id")):
                     remaining = {(p["id"], p[key].casefold() if key == "username" else p[key])
                                  for r in siblings for p in r.get(field, [])}
-                    if siblings and any(
-                            (p["id"], p[key].casefold() if key == "username" else p[key]) not in remaining
-                            for p in record.get(field, [])):
-                        raise HTTPException(
-                            409, "Save this instance's protections on a remaining instance before removing it")
+                    for protection in record.get(field, []):
+                        pair = (protection["id"], protection[key].casefold()
+                                if key == "username" else protection[key])
+                        if not siblings or pair in remaining:
+                            continue
+                        target = next((r for r in sorted(siblings, key=lambda r: r["id"])
+                                       if field == "protected" and any(
+                                           p["id"] == protection["id"] for p in r.get(field, []))), None)
+                        if target is None:
+                            raise HTTPException(
+                                409, "Save this instance's protections on a remaining instance before removing it")
+                        transfers.append((target, copy.deepcopy(protection)))
                 records = self.hub.state.system_state["global_config"][STORE]
                 position = records.index(record)
+                backups = {r["id"]: copy.deepcopy(r["protected"]) for r, _ in transfers}
+                for target, protection in transfers:
+                    if protection not in target["protected"]:
+                        target["protected"].append(protection)
                 records.pop(position)
                 try:
                     await self.save()
                 except HTTPException:
                     records.insert(position, record)
+                    for target, _ in transfers:
+                        target["protected"] = backups[target["id"]]
                     raise
             self.cache.get(tenant, {}).pop(identifier, None)
             self.cache_file(tenant).schedule_save()
+            credentials = getattr(self.hub, "credential_compliance", None)
+            if credentials is not None:
+                credentials.cache.get(tenant, {}).pop(identifier, None)
+                credentials.cache_file(tenant).schedule_save()
 
     async def set_policy(self, tenant, identifier, body):
         """Save explicit exemptions and bind removal approval to a complete fresh audit."""
@@ -335,6 +365,9 @@ class AccountCompliance:
                 raise HTTPException(400, "Select protected accounts from this instance's audited user list")
             exemptions = [{"id": i, "username": known[i]["username"]}
                           for i in sorted(set(body["protected_ids"]))]
+            # Keep historical names while the stable identity remains explicitly protected.
+            exemptions.extend(copy.deepcopy(p) for p in instance["protected"]
+                              if p["id"] in body["protected_ids"] and p not in exemptions)
             revision = self.revision(instance) if body["auto_purge"] else None
             safer_change = (instance["auto_purge"] and body["auto_purge"]
                             and instance.get("approved_revision") == revision

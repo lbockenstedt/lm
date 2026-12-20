@@ -201,7 +201,9 @@ function renderCompliance(root) {
                 const data = await request('/audit', { tenant, device_id: button.dataset.id });
                 if (active()) {
                     view.setState({ data });
-                    showToast('Firewall evidence collected; policy compliance is not assessed', 'success');
+                    const partial = data.firewalls?.find(f => f.id === button.dataset.id)?.status === 'partial';
+                    showToast(partial ? 'Partial firewall evidence collected; active evidence is incomplete'
+                        : 'Firewall evidence collected; policy compliance is not assessed', partial ? 'info' : 'success');
                 }
             } catch (error) {
                 if (active() && error.name !== 'AbortError') {
