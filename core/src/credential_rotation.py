@@ -5,6 +5,7 @@ checks may update observations; older credentials remain available for recovery.
 """
 import asyncio
 import copy
+import logging
 import time
 import uuid
 import weakref
@@ -18,6 +19,7 @@ _DEFAULTS = {"period_days": 90, "enabled": False}
 _DAY = 86400
 _CHECK_INTERVAL = 300
 _LOCKS = weakref.WeakKeyDictionary()
+logger = logging.getLogger(__name__)
 
 
 class ScanEvidenceUnavailable(cred_vault.CredVaultError):
@@ -110,6 +112,9 @@ async def stage(hub, tenant, name, value, psk, actor):
         if not cred_vault.verify_psk(hub, tenant, psk):
             raise cred_vault.CredVaultError("incorrect bucket pass-phrase")
         state = copy.deepcopy(_state(hub, tenant))
+        if (state.get("current_password") == name and any(current_bindings(hub, tenant).values())
+                and set(supplied) != {"password"}):
+            raise cred_vault.CredVaultError("Current Password rotation can change only the password")
         group = state.setdefault("groups", {}).get(name)
         source = group["versions"][-1]["name"] if group else name
         old = await cred_vault.automation_get(hub, tenant, source)
@@ -141,7 +146,12 @@ async def stage(hub, tenant, name, value, psk, actor):
             k for k in secret_keys if new.get(k) != old.get(k)})
         state["groups"][name] = group
         await _save(hub, tenant, state)
-    return {"name": name, "desired_version": number, "staged_at": now}
+        refresh = (await refresh_current_bindings(hub, tenant)
+                   if state.get("current_password") == name else None)
+    result = {"name": name, "desired_version": number, "staged_at": now}
+    if refresh is not None:
+        result["module_refresh"] = refresh
+    return result
 
 
 def targets(hub, tenant, name):
@@ -160,7 +170,9 @@ def targets(hub, tenant, name):
             ref = record.get("vault_credential", {})
             if (access.same_tenant(record.get("tenant_id"), tenant)
                     and isinstance(ref, dict) and ref.get("bucket") == tenant
-                    and ref.get("name") in names):
+                    and (ref.get("name") in names
+                         or ref.get("source") == "current_password"
+                         and _state(hub, tenant).get("current_password") == name)):
                 out.append((kind, record))
     return out
 
@@ -171,6 +183,9 @@ async def set_current_password(hub, tenant, name, psk, actor):
         raise cred_vault.CredVaultError("select a tenant vault password")
     async with _lock(hub, tenant):
         state = copy.deepcopy(_state(hub, tenant))
+        if not name and any(current_bindings(hub, tenant).values()):
+            raise cred_vault.CredVaultError(
+                "change NW and Console bindings to named credentials before clearing Current Password")
         if name:
             if not cred_vault.verify_psk(hub, tenant, psk):
                 raise cred_vault.CredVaultError("incorrect bucket pass-phrase")
@@ -196,7 +211,53 @@ async def set_current_password(hub, tenant, name, psk, actor):
             state["groups"][name] = group
         state["current_password"] = name or None
         await _save(hub, tenant, state)
-    return {"name": name or None}
+        refresh = await refresh_current_bindings(hub, tenant)
+    return {"name": name or None, "module_refresh": refresh}
+
+
+def console_current_tenant(hub, tenant):
+    """Resolve the stored current-source bucket for an equivalent spoke tenant."""
+    config = hub.state.system_state.get("global_config", {}) or {}
+    return next((key for key, source in (config.get("console_credential_sources") or {}).items()
+                 if source == "current_password" and access.same_tenant(key, tenant)), None)
+
+
+def console_uses_current(hub, tenant):
+    """Read the explicit Console source; an absent source preserves named selections."""
+    return console_current_tenant(hub, tenant) is not None
+
+
+def current_bindings(hub, tenant):
+    """Find only this tenant's NW password bindings and explicit Console source."""
+    config = hub.state.system_state.get("global_config", {}) or {}
+    nw = any(isinstance(record, dict)
+             and access.same_tenant(record.get("tenant_id"), tenant)
+             and isinstance(record.get("vault_credential"), dict)
+             and record["vault_credential"].get("source") == "current_password"
+             for key in ("nw_devices", "nw_scan_credentials")
+             for record in config.get(key, []) or [])
+    return {"nw": nw, "console": console_uses_current(hub, tenant)}
+
+
+async def refresh_current_bindings(hub, tenant):
+    """Queue module refreshes under the rotation lock without disguising partial saves."""
+    results = {}
+    # A saved vault version remains saved even when its module delivery is pending.
+    for module, required in current_bindings(hub, tenant).items():
+        if not required:
+            continue
+        callback = getattr(hub, f"{module}_refresh_current_credentials", None)
+        try:
+            if callback is None:
+                raise RuntimeError("module integration is not loaded")
+            results[module] = await asyncio.wait_for(callback(tenant), timeout=20)
+        except Exception as error:  # noqa: BLE001 -- provider errors can contain credentials
+            logger.warning("Current Password %s refresh pending for %r (%s)",
+                           module, tenant, type(error).__name__)
+            results[module] = {"status": "pending", "reason": "Module credential refresh is pending"}
+    return {"status": ("pending" if any(result["status"] == "pending"
+                                      for result in results.values()) else "queued"),
+            "modules": results}
 
 
 def _current_password(hub, tenant):
@@ -208,6 +269,26 @@ def _current_password(hub, tenant):
         return None
     version = group["versions"][-1]
     return {"name": name, "number": version["number"], "version_name": version["name"]}
+
+
+async def current_credential(hub, tenant):
+    """Resolve the tenant's latest selected version, never a retained fallback."""
+    tenants = (hub.state.tenant_state or {}).get("tenants", {})
+    if tenant == cred_vault.ADMIN_BUCKET or tenant not in tenants:
+        raise cred_vault.CredVaultError("current password requires a live tenant")
+    selected = _current_password(hub, tenant)
+    if selected is None:
+        raise cred_vault.CredVaultError("no current tenant password is selected")
+    # Do not let a slow vault read deliver an obsolete selection to a module.
+    try:
+        value = await cred_vault.automation_get(hub, tenant, selected["version_name"])
+    except Exception:  # noqa: BLE001 -- provider errors can contain secret values
+        raise cred_vault.CredVaultError("current tenant password is unavailable") from None
+    if selected != _current_password(hub, tenant):
+        raise cred_vault.CredVaultError("current tenant password changed; retry")
+    if not isinstance(value, dict) or not isinstance(value.get("password"), str) or not value["password"]:
+        raise cred_vault.CredVaultError("current tenant password is unavailable")
+    return value
 
 
 def scan_context(hub, tenant):
@@ -486,7 +567,8 @@ async def check(hub, tenant, name, device_id, *, apply=False):
         elif obs.get("last_verified_rotation_at"):
             obs["reason"] = "Verified credential version"
         previous_ref = copy.deepcopy(current.get("vault_credential"))
-        if version == group["versions"][-1]["number"]:
+        if (version == group["versions"][-1]["number"]
+                and (not isinstance(previous_ref, dict) or previous_ref.get("source") != "current_password")):
             current["vault_credential"] = {"bucket": tenant, "name": group["versions"][-1]["name"]}
         try:
             await _save(hub, tenant, state)
