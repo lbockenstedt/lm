@@ -27,6 +27,24 @@ function date(value) {
     return value ? new Date(value * 1000).toLocaleString() : 'Unknown';
 }
 
+// Share secret-free normal-scan evidence between Compliance and the vault.
+export function scanPasswordMarkup(data) {
+    const rows = data?.scan_credentials || [];
+    return safeHtml`<h3 class="font-semibold mt-4">NW scan password evidence</h3>
+        <p class="text-xs text-slate-500 my-2">Selected current password: ${data?.current_password || 'Not set'}.
+            Normal NW scans require pinned password-only SSH evidence; SNMP, key logins and old agents remain Unknown.
+            This report does not establish a rotation date or change device passwords.</p>
+        <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
+            <thead><tr class="text-left border-b"><th>Device</th><th>Password status</th>
+                <th>Authenticated credential</th><th>Last scan evidence</th></tr></thead>
+            <tbody>${rows.map(row => safeHtml`<tr class="border-b">
+                <td class="py-2 pr-3">${row.target}</td>
+                <td class="pr-3" title="${row.reason}">${labels[row.status] || 'Unknown'}</td>
+                <td class="pr-3">${row.credential || 'Unknown'}</td>
+                <td>${date(row.last_checked_at)}</td></tr>`)}</tbody>
+        </table></div>`;
+}
+
 // Render secret-free metadata and blank, write-only credential inputs.
 function markup(state) {
     const { data, secrets, busy } = state;
@@ -48,6 +66,19 @@ function markup(state) {
                 ${data.policy.enabled ? safeHtml`checked` : ''}> Enable compliance policy</label>
             <button type="submit" title="Save this tenant's reporting policy; no device changes"
                 ${busy ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save policy</button>
+        </form>
+        <form data-submit="current" class="flex flex-wrap items-center justify-end gap-2 my-4">
+            <label class="text-sm">Current tenant password
+                <select name="name" data-action="currentInput" title="Select a vault password for normal NW scan reporting; not a device reset"
+                    class="border rounded px-2 py-1">
+                    <option value="">Not set</option>
+                    ${data.groups.map(group => safeHtml`<option value="${group.name}"
+                        ${group.name === data.current_password ? safeHtml`selected` : ''}>${group.name}</option>`)}
+                </select></label>
+            <input name="psk" data-input="currentInput" type="password" autocomplete="off" placeholder="Bucket pass-phrase to select"
+                class="border rounded px-2 py-1">
+            <button type="submit" title="Snapshot the selected vault password for reporting; never change a device"
+                ${busy || data.current_password ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save current password</button>
         </form>
         <form data-submit="stage" class="space-y-2 my-4">
             <div class="flex flex-wrap gap-2">
@@ -93,6 +124,7 @@ function markup(state) {
                         ${busy ? safeHtml`disabled` : ''} class="border rounded px-2 py-1">Reset password</button>` : ''}</td></tr>`)}</tbody>
         </table></div>
         ${!data.targets.length ? safeHtml`<p class="text-sm text-slate-500">No tenant-owned targets reference these vault credentials.</p>` : ''}
+        ${scanPasswordMarkup(data)}
         <p class="text-sm text-red-600" role="status">${state.error || ''}</p>
     </details>`;
 }
@@ -149,6 +181,17 @@ function renderRotation(root, bucket, secrets) {
         policy(form) {
             action('/policy', { period_days: Number(form.elements.period.value),
                 enabled: form.elements.enabled.checked }, form);
+        },
+        // Require a pass-phrase for selection, but allow clearing without one.
+        currentInput(el) {
+            const form = el.form;
+            form.querySelector('button[type="submit"]').disabled = view.state.busy
+                || (!!form.elements.name.value && !form.elements.psk.value);
+        },
+        // Snapshot a tenant-owned password for reporting only; clear inputs after the action.
+        current(form) {
+            showToast('Saving current password selection', 'info');
+            action('/current', { name: form.elements.name.value, psk: form.elements.psk.value }, form);
         },
         // Never reveal the prior value or store new plaintext in view state.
         stage(form) {

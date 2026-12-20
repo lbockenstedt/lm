@@ -71,6 +71,9 @@ reference. No Aruba Central or Mist API call is made to discover or change keys.
 
 ## Credential rotation evidence
 
+Select **Current tenant password** in the tenant's Credential Vault rotation panel and supply the bucket pass-phrase. LM snapshots the chosen password as an immutable version; selecting or clearing it never changes a device password or deletes retained recovery versions. Staging another password in that group makes its latest version the current selection.
+**NW scan password evidence** appears in Compliance and the vault. Normal NW scans mark a device Current only after pinned, password-only SSH authenticates the inventory account and SSH endpoint with that password; another authenticated password is Non-compliant. SNMP, unpinned/key logins, older agents, ambiguous results, failed scans, changed device identities and evidence older than 24 hours are Unknown. Scan evidence does not establish the last password-change date.
+
 The page also displays the existing tenant Credential Vault report: current,
 non-compliant, overdue, unknown and policy-disabled targets, last verified
 change and next due date. Configure the period, stage encrypted versions and
@@ -232,6 +235,7 @@ resets nor rotates keys, and does not manage Classic Central tokens.
 - `GET /tenant/compliance/credentials?tenant=<selected tenant>`: cached credential reports.
 - `POST /tenant/compliance/credentials/audit`: `{tenant, instance_id}`; read-only inventory.
 - `POST /tenant/compliance/credentials/protection`: `{tenant, instance_id, protected_ids}`.
+- `POST /tenant/cred-vault/rotation/current`: `{bucket, name, psk}`; tenant-admin-only immutable password selection for normal NW scan reporting; an empty name clears the selection.
 - `POST /tenant/compliance/credentials/delete`: `{tenant, instance_id, credential_id, credential_name, confirm_integration_impact: true}`; one explicitly confirmed credential.
 
 Dates are UTC epoch seconds or `null`. Collection and key-metadata writes

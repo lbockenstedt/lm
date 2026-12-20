@@ -414,6 +414,19 @@ def register(app, hub, ctx):
             _actor(sess))
         return {"status": "ok", **result}
 
+    @app.post("/tenant/cred-vault/rotation/current")
+    @_guard
+    async def cv_rotation_current(request: Request):
+        """Select the tenant's immutable scan password without changing devices."""
+        body = await _rotation_body(request)
+        if set(body) != {"bucket", "name", "psk"}:
+            raise HTTPException(400, "Invalid current-password selection fields")
+        bucket = (body.get("bucket") or "").strip()
+        sess = _rotation_tenant(request, bucket)
+        result = await _rotation.set_current_password(
+            hub, bucket, body["name"], body["psk"], _actor(sess))
+        return {"status": "ok", **result}
+
     @app.post("/tenant/cred-vault/rotation/check")
     @_guard
     async def cv_rotation_check(request: Request):

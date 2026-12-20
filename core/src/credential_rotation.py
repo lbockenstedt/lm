@@ -8,6 +8,7 @@ import copy
 import time
 import uuid
 import weakref
+from collections import Counter
 
 import access
 import cred_vault
@@ -160,6 +161,157 @@ def targets(hub, tenant, name):
     return out
 
 
+async def set_current_password(hub, tenant, name, psk, actor):
+    """Select an immutable tenant password for scan reporting, never device writes."""
+    if not isinstance(name, str):
+        raise cred_vault.CredVaultError("select a tenant vault password")
+    async with _lock(hub, tenant):
+        state = copy.deepcopy(_state(hub, tenant))
+        if name:
+            if not cred_vault.verify_psk(hub, tenant, psk):
+                raise cred_vault.CredVaultError("incorrect bucket pass-phrase")
+            group = state.setdefault("groups", {}).get(name)
+            if group is None and managed_ref(hub, tenant, name):
+                raise cred_vault.CredVaultError("select the original credential, not a rotation snapshot")
+            source = group["versions"][-1]["name"] if group else name
+            value = await cred_vault.automation_get(hub, tenant, source)
+            if (not isinstance(value.get("password"), str) or not value["password"]
+                    or group and group.get("fields", ["password"]) != ["password"]):
+                raise cred_vault.CredVaultError("select a password-only rotation credential")
+            metadata = next((row for row in cred_vault.list_secrets(hub, tenant)
+                             if row["name"] == source), None)
+            if metadata is None:
+                raise cred_vault.CredVaultError("vault password not found")
+            # Snapshot unenrolled or failed-initial-check sources using the existing version store.
+            if group is None:
+                group = {"versions": [{"number": 1, "name": name, "staged_at": None}],
+                         "observations": {}, "fields": ["password"]}
+            if source == name:
+                group["versions"][-1] = await _write_version(
+                    hub, tenant, name, group["versions"][-1]["number"], value, metadata, psk, actor, None)
+            state["groups"][name] = group
+        state["current_password"] = name or None
+        await _save(hub, tenant, state)
+    return {"name": name or None}
+
+
+def _current_password(hub, tenant):
+    """Identify the selected immutable version without resolving a secret."""
+    state = _state(hub, tenant)
+    name = state.get("current_password")
+    group = state.get("groups", {}).get(name)
+    if not group:
+        return None
+    version = group["versions"][-1]
+    return {"name": name, "number": version["number"], "version_name": version["name"]}
+
+
+def scan_context(hub, tenant):
+    """Bind a scan to the selected version and existing device identities before SSH."""
+    return {"current": _current_password(hub, tenant), "devices": {
+        record["id"]: _identity(record)
+        for record in hub.state.system_state.get("global_config", {}).get("nw_devices", [])
+        if isinstance(record, dict) and record.get("id")
+        and access.same_tenant(record.get("tenant_id"), tenant)}}
+
+
+async def observe_scan(hub, tenant, spoke_id, results, credentials, context, added_ids=(), scanned_addresses=()):
+    """Record trusted password-only scan evidence using hub-held credential values.
+
+    Neither a configured reference nor SNMP/key authentication proves a password.
+    Source values stay in memory; only status, identity and public names are persisted.
+    """
+    if not context["current"]:
+        return
+    async with _lock(hub, tenant):
+        if (_current_password(hub, tenant) != context["current"]
+                or not access.same_tenant(access.nw_spoke_tenant(hub, spoke_id), tenant)):
+            return
+        vault_error = None
+        try:
+            current = await cred_vault.automation_get(
+                hub, tenant, context["current"]["version_name"])
+        except cred_vault.CredVaultError as exc:
+            current, vault_error = {}, exc
+        by_credential = {}
+        for row in credentials:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                by_credential.setdefault(row["id"], []).append(row)
+        by_address = {}
+        for result in results:
+            if isinstance(result, dict) and isinstance(result.get("address"), str):
+                by_address.setdefault(result["address"].strip(), []).append(result)
+        state = copy.deepcopy(_state(hub, tenant))
+        records = hub.state.system_state.get("global_config", {}).get("nw_devices", [])
+        address_counts = Counter(
+            str(record.get("address") or "").strip() for record in records
+            if isinstance(record, dict) and record.get("spoke_id") == spoke_id
+            and access.same_tenant(record.get("tenant_id"), tenant))
+        live = {record.get("id") for record in records if isinstance(record, dict)
+                and access.same_tenant(record.get("tenant_id"), tenant)}
+        observations = state["scan_observations"] = {
+            key: value for key, value in state.get("scan_observations", {}).items() if key in live}
+        now = int(time.time())
+        # Only exact own-spoke identities, including devices actually added by this scan, qualify.
+        for record in records:
+            if (not isinstance(record, dict) or not record.get("id")
+                    or not access.same_tenant(record.get("tenant_id"), tenant)
+                    or record.get("spoke_id") != spoke_id):
+                continue
+            address = str(record.get("address") or "").strip()
+            hits = by_address.get(address, [])
+            if not hits and address not in scanned_addresses:
+                continue
+            if (record["id"] not in added_ids
+                    and context["devices"].get(record["id"]) != _identity(record)):
+                continue
+            hit = hits[0] if hits else {}
+            credential_id = hit.get("credential_id")
+            candidates = by_credential.get(credential_id, []) if isinstance(credential_id, str) else []
+            candidate = candidates[0] if len(candidates) == 1 else {}
+            username = candidate.get("username") or candidate.get("user")
+            verified = (address_counts[address] == 1 and len(hits) == 1 and hit.get("method") == "ssh"
+                        and hit.get("password_verified") is True
+                        and record.get("port") in (None, "", 22, "22")
+                        and isinstance(username, str) and bool(username.strip())
+                        and username.strip() == str(record.get("username") or "").strip()
+                        and isinstance(candidate.get("password"), str) and bool(candidate["password"])
+                        and isinstance(current.get("password"), str) and bool(current["password"]))
+            status = ("current" if candidate["password"] == current["password"] else "non_compliant") if verified else "unknown"
+            observations[record["id"]] = {
+                "current": context["current"], "identity": _identity(record), "checked_at": now,
+                "status": status, "credential": candidate.get("name") if verified else None,
+                "reason": ("Pinned password-only SSH authenticated with the selected password"
+                           if status == "current" else "Pinned password-only SSH authenticated with another password"
+                           if status == "non_compliant" else
+                           "Scan did not provide trusted password-only SSH evidence for this inventory account and endpoint")}
+        await _save(hub, tenant, state)
+        if vault_error is not None:
+            raise cred_vault.CredVaultError(
+                "Current vault password unavailable; scanned password evidence is Unknown") from vault_error
+
+
+def scan_report(hub, tenant, now):
+    """Report all own-tenant NW devices; stale or changed identities are Unknown."""
+    current = _current_password(hub, tenant)
+    observations = _state(hub, tenant).get("scan_observations", {})
+    rows = []
+    for record in hub.state.system_state.get("global_config", {}).get("nw_devices", []):
+        if not isinstance(record, dict) or not access.same_tenant(record.get("tenant_id"), tenant):
+            continue
+        observation = observations.get(record.get("id"), {})
+        checked = observation.get("checked_at")
+        usable = (current and observation.get("current") == current
+                  and observation.get("identity") == _identity(record)
+                  and isinstance(checked, int) and 0 <= now - checked <= _DAY)
+        rows.append({"target": record.get("name") or "Unnamed device",
+                     "status": observation.get("status", "unknown") if usable else "unknown",
+                     "last_checked_at": checked, "credential": observation.get("credential"),
+                     "reason": observation.get("reason") if usable else
+                     "Select a current tenant password and run a fresh trusted NW scan"})
+    return rows
+
+
 def _identity(record):
     """Bind evidence to the target's connection identity, never its secrets."""
     return [record.get(k) for k in ("id", "tenant_id", "spoke_id", "address", "port", "username")]
@@ -222,7 +374,9 @@ def report(hub, tenant, now=None):
                          and "password" in metadata.get(name, {}).get("fields", [])})
     counts = {s: sum(r["status"] == s for r in rows)
               for s in ("current", "non_compliant", "overdue", "unknown", "policy_disabled")}
-    return {"policy": cfg, "groups": groups, "targets": rows, "counts": counts}
+    return {"policy": cfg, "groups": groups, "targets": rows, "counts": counts,
+            "current_password": (_current_password(hub, tenant) or {}).get("name"),
+            "scan_credentials": scan_report(hub, tenant, now)}
 
 
 async def check(hub, tenant, name, device_id, *, apply=False):

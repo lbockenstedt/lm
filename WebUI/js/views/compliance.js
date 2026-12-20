@@ -1,6 +1,7 @@
 // Tenant Compliance reads cached evidence; only explicit audits contact NW.
 import { safeHtml } from '../core/safe-html.js';
 import { createView, delegate } from '../core/view.js';
+import { scanPasswordMarkup } from './credential-rotation.js';
 
 const credentialLabels = { current: 'Current', non_compliant: 'Non-compliant',
     overdue: 'Overdue', unknown: 'Unknown', policy_disabled: 'Policy disabled' };
@@ -56,6 +57,7 @@ function markup(state) {
                         class="bg-[#01A982]/10 hover:bg-[#01A982]/20 text-[#01A982] border border-[#01A982] rounded px-2 py-1">Audit now</button>` : ''}</td>
             </tr>`)}</tbody></table></div>
         ${!data.firewalls.length ? safeHtml`<p class="text-sm text-slate-500">No pfSense firewalls in this tenant's inventory.</p>` : ''}
+        ${scanPasswordMarkup(data.credentials)}
         <h3 class="font-semibold">API-key age and rotation</h3>
         <p class="text-xs text-slate-500">Track LabManager, Aruba Central, Mist or other providers using a tenant vault reference.
             Enter the issue date or last known rotation date of the current key. Unknown dates are not inferred from vault edits.
