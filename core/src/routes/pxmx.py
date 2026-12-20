@@ -1384,6 +1384,28 @@ def _pxmx_spoke_inventory(hub, data, sid, tid, spokes):
     return _filter_pxmx_inventory(hub, out, tid, spokes)
 
 
+def _pxmx_freshest_rows(rows, stale_spokes):
+    """Prefer live rows on timestamp ties and report retained cached rows."""
+    ordered = sorted(rows, key=lambda row: row[2].get("spoke_id") in stale_spokes)
+    selected = _freshest_by_key(ordered)
+    return selected, any(row.get("spoke_id") in stale_spokes for row in selected)
+
+
+def _pxmx_visible_stale(data, fields):
+    """Recompute upstream stale status after visibility filtering."""
+    if not isinstance(data, dict) or "_pxmx_stale_spokes" not in data:
+        return data
+    out = dict(data)
+    stale_spokes = set(out.pop("_pxmx_stale_spokes"))
+    if any(row.get("spoke_id") in stale_spokes
+           for field in fields for row in out.get(field, []) or []
+           if isinstance(row, dict)):
+        out["stale"] = True
+    else:
+        out.pop("stale", None)
+    return out
+
+
 async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, tenant=None):
     """Fan ``PXMX_LIST_VMS`` out to EVERY given agent-hosting spoke CONCURRENTLY
     and merge the responses into one ``{vms, nodes, spoke_connected}`` envelope.
@@ -1417,6 +1439,7 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     vm_rows: list = []
     node_rows: list = []
     extras: dict = {}
+    stale_spokes: set = set()
     any_ok = False
     last_err = None
     # Merge each spoke's answer.
@@ -1432,6 +1455,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
         any_ok = True
         # Successful answer: collect its VMs and nodes.
         if isinstance(r, dict):
+            if r.get("stale") is True:
+                stale_spokes.add(sid)
             r = _pxmx_spoke_inventory(hub, r, sid, tenant, spokes)
             vms = r.get("vms")
             # Each VM row is (identity key, telemetry timestamp, row) so the freshest copy can win.
@@ -1460,7 +1485,7 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
             # Preserve any other top-level scalars (e.g. proxmox_tag echo) from
             # the first spoke that set them, without letting a later spoke clobber.
             for k, v in r.items():
-                if k not in ("vms", "nodes", "spoke_connected"):
+                if k not in ("vms", "nodes", "spoke_connected", "stale", "_pxmx_stale_spokes"):
                     extras.setdefault(k, v)
     if not any_ok:
         # Every spoke failed → re-raise so the caller falls back to the warm cache.
@@ -1472,10 +1497,13 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     # naive extend() here reproduces the N-spokes x N-nodes duplication
     # already fixed one layer down within a single spoke's own agents.
     out = dict(extras)
-    out["vms"] = _freshest_by_key(vm_rows)
-    merged_nodes = _freshest_by_key(node_rows)
+    out["vms"], stale_vms = _pxmx_freshest_rows(vm_rows, stale_spokes)
+    merged_nodes, stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
     if merged_nodes:
         out["nodes"] = merged_nodes
+    if stale_vms or stale_nodes:
+        out["stale"] = True
+        out["_pxmx_stale_spokes"] = sorted(stale_spokes)
     out["spoke_connected"] = True
     return out
 
@@ -1598,6 +1626,7 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     # Merged node rows, extra keys, and whether any spoke answered.
     node_rows: list = []
     extras: dict = {}
+    stale_spokes: set = set()
     any_ok = False
     last_err = None
     # Merge each spoke's answer; failed spokes are logged and skipped.
@@ -1610,6 +1639,8 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
         any_ok = True
         # Collect each node as (hostname key, telemetry timestamp, row).
         if isinstance(r, dict):
+            if r.get("stale") is True:
+                stale_spokes.add(sid)
             r = _pxmx_spoke_inventory(hub, r, sid, tenant, spokes)
             nodes = r.get("nodes")
             if isinstance(nodes, list):
@@ -1623,7 +1654,7 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
                     node_rows.append((key, node.get("telemetry_ts", 0) or 0, node))
             # Keep other top-level keys from the first spoke that set them.
             for k, v in r.items():
-                if k not in ("nodes", "spoke_connected"):
+                if k not in ("nodes", "spoke_connected", "stale", "_pxmx_stale_spokes"):
                     extras.setdefault(k, v)
     # Every spoke failed: raise so the caller falls back to the warm cache.
     if not any_ok:
@@ -1634,7 +1665,10 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     # _aggregate_pxmx_vms above for the full explanation) — dedup by node
     # hostname, keeping whichever spoke's report is freshest.
     out = dict(extras)
-    out["nodes"] = _freshest_by_key(node_rows)
+    out["nodes"], stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
+    if stale_nodes:
+        out["stale"] = True
+        out["_pxmx_stale_spokes"] = sorted(stale_spokes)
     out["spoke_connected"] = True
     return out
 
@@ -3350,9 +3384,9 @@ def register(app, hub, ctx):
             return _filter_pxmx_inventory(hub, merged, tid,
                                           pxmx_node_spokes(tid, _is_admin(sess)))
         # Mark cache status, remove hidden nodes, and add offline hosts.
-        out = hub.cache_annotate(_apply_hidden(data), job.ns, job.key)
-        return _filter_pxmx_inventory(hub, await _merge_offline_hosts(out), tid,
-                                      pxmx_node_spokes(tid, _is_admin(sess)))
+        out = _filter_pxmx_inventory(hub, await _merge_offline_hosts(_apply_hidden(data)), tid,
+                                     pxmx_node_spokes(tid, _is_admin(sess)))
+        return hub.cache_annotate(_pxmx_visible_stale(out, ("nodes",)), job.ns, job.key)
 
     def _normalize_drive_summary(raw_summary: dict, drives: list) -> dict:
         """Return a drive summary (counts by health) from the agent's summary, else computed from
@@ -3871,7 +3905,8 @@ def register(app, hub, ctx):
         out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes, agent_id=agent_id)
         out = _filter_pxmx_inventory(hub, out, tid, visible_spokes)
         # Add the template pools and protected flags, and mark cache status.
-        return _with_tpl(hub.cache_annotate(out, job.ns, job.key))
+        return _with_tpl(hub.cache_annotate(_pxmx_visible_stale(out, ("vms",)),
+                                             job.ns, job.key))
 
     @app.post("/api/pxmx/shell")
     async def pxmx_create_shell(request: Request):
