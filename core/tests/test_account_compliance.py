@@ -73,11 +73,13 @@ async def approve(env):
 
 
 @pytest.mark.asyncio
-async def test_workspace_oauth_mints_token_before_identity_audit(env):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
     """Exercise the actual OAuth helper with a vaulted UI-shaped client, never a stubbed token method."""
     from urllib.parse import parse_qs
     workspace, client_id = str(uuid.uuid4()), str(uuid.uuid4())
-    credential = {"client_id": client_id, "client_secret": "fake-greenlake-secret", "workspace_id": workspace}
+    credential = {"client_id": client_id, "client_secret": "fake-greenlake-secret",
+                  "workspace_id": workspace.replace("-", "") if compact else workspace}
     await cred_vault.put_secret(env.hub, "t1", "identity", credential,
                                 mode="hub", sec_type="login", psk="t1-test-psk")
     def transport(request):
