@@ -168,7 +168,7 @@ class CredentialCompliance:
         return [row for record in self.accounts.instances(tenant)
                 for row in record.get("protected_credentials", [])]
 
-    def rows(self, tenant, record, audit, usable):
+    def rows(self, tenant, record, audit, usable, inventory_reason=""):
         """Keep protection, active-client evidence and uncertain outcomes distinct."""
         protected = self.protections(tenant)
         pending = {row["id"] for instance in self.accounts.instances(tenant)
@@ -181,8 +181,34 @@ class CredentialCompliance:
             status = ("protected" if saved else "linked" if used else "pending"
                       if key["id"] in pending else "available" if usable and scoped
                       and not audit.get("unknown", True) else "unknown")
-            rows.append({**key, "status": status, "can_delete": status == "available"})
+            reason = ("Saved tenant protection" if saved else "Linked to an LM connection"
+                      if used else "Deletion outcome awaits reconciliation" if key["id"] in pending
+                      else inventory_reason if not usable else "Credential belongs to another workspace"
+                      if not scoped else "One or more linked connection clients could not be identified"
+                      if audit.get("unknown", True) else "Fresh inventory; not protected or linked")
+            rows.append({**key, "status": status, "reason": reason,
+                         "can_delete": status == "available"})
         return rows
+
+    def attempted_at(self, audit, now):
+        """Bound persisted attempt timestamps, including corrupt or distant future values."""
+        value = audit.get("attempted_at", 0)
+        if type(value) in (int, float) and 0 <= value <= now + 300:
+            return value
+        logger.warning("Invalid credential inventory attempt timestamp; ignoring it")
+        return 0
+
+    def retry_at(self, audit, now):
+        """Accept only a retry anchored to a bounded attempt, never an indefinite future block."""
+        value = audit.get("retry_at", 0)
+        if value == 0 and type(value) in (int, float):
+            return 0
+        attempted = self.attempted_at(audit, now)
+        if (attempted and type(value) in (int, float)
+                and attempted <= value <= attempted + DAY):
+            return value
+        logger.warning("Invalid credential inventory retry timestamp; ignoring it")
+        return 0
 
     def report(self, tenant):
         """Return cached metadata only, with no secret values, last-use guesses or vendor call."""
@@ -194,15 +220,28 @@ class CredentialCompliance:
             usable = (age is not None and age <= 300 and not audit.get("error")
                       and audit.get("bindings") == bindings
                       and all(value["revision"] is not None for value in bindings.values()))
+            inventory_state = ("failed" if audit.get("error") else "not_run" if age is None
+                               else "stale" if age > 300 else "connections_changed" if not usable
+                               else "incomplete" if audit.get("unknown", True) else "current")
+            reason = {"failed": "Credential inventory failed; retained rows cannot authorize deletion",
+                      "not_run": "No credential inventory collected yet",
+                      "stale": "Inventory is stale; collect a fresh inventory",
+                      "connections_changed": "Connection credentials changed or are unavailable; collect a fresh inventory",
+                      "incomplete": "One or more linked connection clients could not be identified",
+                      "current": ""}[inventory_state]
+            history = record.get("credential_history", [])
             rows.append({"id": record["id"], "name": record["name"],
                          "vault_name": record["vault_credential"]["name"],
                          "protected": record.get("protected_credentials", []),
-                         "credentials": self.rows(tenant, record, audit, usable),
+                         "credentials": self.rows(tenant, record, audit, usable, reason),
                          "history": [{key: row[key] for key in ("id", "name", "at", "outcome", "actor")}
-                                     for row in record.get("credential_history", [])],
+                                     for row in history],
                          "fetched_at": audit.get("fetched_at"), "cached": age is not None and age > 300,
-                         "error": audit.get("error") or ("" if usable else "Run a fresh complete credential inventory"),
-                         "deletion_blocked": audit.get("unknown", True)})
+                         "error": audit.get("error") or reason,
+                         "inventory_state": inventory_state, "deletion_reason": reason,
+                         "retry_at": self.retry_at(audit, time.time()) or None,
+                         "pending_count": sum(row["outcome"] == "pending" for row in history),
+                         "deletion_blocked": not usable or audit.get("unknown", True)})
         return {"instances": rows}
 
     async def set_protections(self, tenant, instance_id, selected):
@@ -237,10 +276,13 @@ class CredentialCompliance:
         self.accounts.instance(tenant, instance_id)
         async with self.accounts.operations.setdefault(instance_id, asyncio.Lock()):
             previous = self.cache.setdefault(tenant, {}).get(instance_id, {})
-            if time.time() - previous.get("attempted_at", 0) < 300:
+            now = time.time()
+            attempted = self.attempted_at(previous, now)
+            if attempted and now - attempted < 300:
                 raise HTTPException(429, "Wait five minutes between credential inventories")
-            audit = {**previous, "attempted_at": time.time()}
+            audit = {**previous, "attempted_at": now}
             self.cache[tenant][instance_id] = audit
+            success = False
             try:
                 credential, context = await self.context(tenant, instance_id)
                 async with self.accounts.client_factory(timeout=15, follow_redirects=False) as client:
@@ -267,6 +309,10 @@ class CredentialCompliance:
                             for action in changed:
                                 action["outcome"] = "pending"
                             raise
+                success = True
+            except asyncio.CancelledError:
+                audit["error"] = "Credential inventory cancelled; previous inventory retained"
+                raise
             except HTTPException as exc:
                 audit["error"] = str(exc.detail)
                 raise
@@ -275,6 +321,16 @@ class CredentialCompliance:
                 logger.error("Compliance credential inventory failed")
                 raise HTTPException(502, audit["error"]) from None
             finally:
+                if success:
+                    audit.update(failure_count=0, retry_at=0)
+                else:
+                    count = previous.get("failure_count", 0)
+                    if type(count) is not int or not 0 <= count <= 10:
+                        logger.warning("Invalid credential inventory failure count; resetting it")
+                        count = 0
+                    count = min(10, count + 1)
+                    audit.update(failure_count=count,
+                                 retry_at=now + min(DAY, 300 * 2 ** (count - 1)))
                 self.cache_file(tenant).schedule_save()
 
     async def delete(self, tenant, instance_id, credential_id, name, confirmation):
@@ -321,46 +377,73 @@ class CredentialCompliance:
                     except HTTPException:
                         record["credential_history"] = old_history
                         raise
-                    accepted = False
+                    accepted, attempted = False, False
                     try:
                         if fresh:
                             _, latest = await self.context(tenant, instance_id)
                             if context != latest:
                                 action["outcome"] = "not_attempted"
                                 raise HTTPException(409, "Credential connections changed; deletion was not attempted")
+                            attempted = True
                             await provider.delete_credential(credential_id)
                             accepted = True
                             keys = await provider.credentials()
                             if not any(k["id"] == credential_id for k in keys):
                                 action["outcome"] = "removed"
-                        audit.update(credentials=keys, fetched_at=time.time(), error="")
+                        audit.update(credentials=keys, fetched_at=time.time(), error="",
+                                     failure_count=0, retry_at=0)
                     except GreenLakeRequestError as exc:
-                        if not accepted and exc.vendor_status in (400, 401, 403, 404):
+                        if attempted and not accepted and exc.vendor_status == 404:
+                            action["outcome"] = "already_absent"
+                            audit.update(credentials=[k for k in keys if k["id"] != credential_id],
+                                         error="", failure_count=0, retry_at=0)
+                        elif not attempted:
+                            action["outcome"] = "not_attempted"
+                            audit["error"] = "Credential deletion was not attempted; check vault and connection configuration"
+                        elif not accepted and exc.vendor_status in (400, 401, 403):
                             action["outcome"] = "rejected"
                             audit["error"] = f"GreenLake rejected credential deletion (HTTP {exc.vendor_status}); run a fresh inventory"
                         else:
                             audit["error"] = "Credential deletion outcome is uncertain; inspect history"
-                        logger.warning("Compliance credential deletion failed (HTTP %s)", exc.vendor_status)
-                        raise HTTPException(502, audit["error"]) from None
+                        if action["outcome"] != "already_absent":
+                            logger.warning("Compliance credential deletion failed (HTTP %s)", exc.vendor_status)
+                            raise HTTPException(502, audit["error"]) from None
+                        logger.info("Compliance credential was already absent (HTTP 404)")
+                    except asyncio.CancelledError:
+                        if not attempted:
+                            action["outcome"] = "not_attempted"
+                        audit["error"] = ("Credential deletion was cancelled before the request"
+                                          if not attempted else
+                                          "Credential deletion outcome is uncertain; inspect history")
+                        raise
                     except HTTPException as exc:
-                        audit["error"] = (str(exc.detail) if action["outcome"] == "not_attempted" else
+                        if not attempted:
+                            action["outcome"] = "not_attempted"
+                        audit["error"] = ("Credential deletion was not attempted; check vault and connection configuration"
+                                          if not attempted else
                                           "Credential deletion outcome is uncertain; inspect history")
                         raise HTTPException(exc.status_code, audit["error"]) from None
                     except Exception:  # noqa: BLE001 -- retain durable uncertain intent, not private errors
-                        audit["error"] = "Credential deletion outcome is uncertain; inspect history"
-                        logger.error("Compliance credential deletion outcome is uncertain")
+                        if not attempted:
+                            action["outcome"] = "not_attempted"
+                        audit["error"] = ("Credential deletion was not attempted; check vault and connection configuration"
+                                          if not attempted else
+                                          "Credential deletion outcome is uncertain; inspect history")
+                        logger.error("Compliance credential deletion failed")
                         raise HTTPException(502, audit["error"]) from None
                     finally:
                         self.cache_file(tenant).schedule_save()
-                        await self.accounts.save()
+                        await self.accounts.save_outcome()
         return action
 
     async def cycle(self):
-        """Refresh daily or after reference changes, serially; never perform automated deletion."""
+        """Refresh serially with bounded failed-inventory backoff, never automated deletion."""
         for tenant in self.hub.state.tenant_state.get("tenants", {}):
             bindings = self.metadata(tenant)
             for record in self.accounts.instances(tenant):
                 audit = self.cache.get(tenant, {}).get(record["id"], {})
+                if time.time() < self.retry_at(audit, time.time()):
+                    continue
                 if (time.time() - audit.get("fetched_at", 0) >= DAY
                         or audit.get("error") or audit.get("bindings") != bindings):
                     try:

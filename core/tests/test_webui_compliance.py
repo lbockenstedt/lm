@@ -58,6 +58,79 @@ def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_ve
     assert result["calls"] == [["/tenant/compliance/credentials?tenant=t1", "GET"]]
 
 
+def test_protection_toggle_revert_restores_controls_and_clears_deletion_consent():
+    """The actual action compares saved selections instead of treating every toggle as dirty."""
+    module = (WEBUI / "js/views/compliance-credentials.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance'; globalThis.currentSubView = 'API Credentials';
+        globalThis.currentTenant = 't1'; globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true; globalThis.isAdmin = () => false;
+        globalThis.showToast = () => {{}};
+        let disabled = 0;
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}},
+            querySelectorAll() {{ return [{{setAttribute() {{ disabled++; }}}}]; }} }};
+        const report = {{instances: [{{id: 'connection', name: 'Workspace', vault_name: 'Vault',
+            protected: [{{id: 'critical', name: 'Critical'}}], credentials: [
+                {{id: 'critical', name: 'Critical', status: 'protected', can_delete: false}},
+                {{id: 'retired', name: 'Retired', status: 'available', can_delete: true}}],
+            history: []}}]}};
+        globalThis.fetch = async () => ({{ok: true, json: async () => report}});
+        await import({json.dumps(module)});
+        const view = lmViews.complianceCredentials(root);
+        await new Promise(setImmediate);
+        root._lmActions.chooseCredential({{value: 'retired'}});
+        root._lmActions.confirm({{checked: true}});
+        let selected = [];
+        const save = {{disabled: true}};
+        const form = {{dataset: {{id: 'connection'}}, querySelector() {{return save;}},
+            querySelectorAll() {{return selected.map(value => ({{value}}));}}}};
+        const input = {{closest() {{return form;}}}};
+        root._lmActions.protectionInput(input);
+        const changed = !save.disabled && disabled === 1;
+        selected = ['critical'];
+        root._lmActions.protectionInput(input);
+        console.log(JSON.stringify({{changed, reverted: save.disabled,
+            consentCleared: view.state.confirmed === false,
+            selected: view.state.credential,
+            usableChoice: root.innerHTML.includes('value="retired"')}}));
+    """)
+    assert all(result[k] for k in ("changed", "reverted", "consentCleared", "usableChoice"))
+    assert result["selected"] == "retired"
+
+
+@pytest.mark.parametrize("tenant_tab", [False, True])
+def test_both_nw_scan_actions_render_partial_discovery_without_success_toasts(tenant_tab):
+    """The actual caller functions retain scan data and show an explicit warning in both screens."""
+    path = WEBUI / ("js/nw.js" if tenant_tab else "js/settings.js")
+    function = "runNwTenantScan" if tenant_tab else "runNwScan"
+    marker = "// Tenant-tab variant" if tenant_tab else "// Shared scan-result markup"
+    result = _run(f"""
+        import fs from 'node:fs'; import vm from 'node:vm';
+        const source = fs.readFileSync({json.dumps(str(path))}, 'utf8');
+        const start = source.indexOf('async function {function}(');
+        vm.runInThisContext(source.slice(start, source.indexOf({json.dumps(marker)}, start)));
+        const element = {{value: '', checked: false, innerHTML: ''}};
+        globalThis.document = {{getElementById: () => element}};
+        globalThis.currentTenant = 't1';
+        globalThis._nwtSelectedCreds = globalThis._nwtSources = globalThis._nwtParseList =
+            globalThis._nwScanSources = globalThis._nwScanParseList = () => [];
+        globalThis._nwActiveTenant = () => 't1';
+        globalThis.loadAllDevices = () => {{}};
+        const data = {{status: 'partial', warnings: ['Evidence saved as Unknown'],
+            identified: [{{hostname: 'SWITCH'}}], added: [{{id: 'device'}}], moved: []}};
+        globalThis.setupFetch = async () => ({{ok: true, json: async () => data}});
+        let rendered;
+        globalThis._renderNwScanResults = d => {{rendered = d;}};
+        globalThis._renderNwScanResults2 = (_, d) => {{rendered = d;}};
+        const toasts = []; globalThis.showToast = (message, type) => toasts.push([message, type]);
+        await globalThis.{function}(null, false);
+        console.log(JSON.stringify({{rendered: rendered === data, toasts}}));
+    """)
+    assert result["rendered"]
+    assert result["toasts"] == [["Evidence saved as Unknown", "warning"]]
+
+
 def test_real_compliance_actions_escape_evidence_and_save_key_dates():
     """Rendering performs only a cache read; audits and date saves are explicit."""
     module = (WEBUI / "js/views/compliance.js").as_uri()
