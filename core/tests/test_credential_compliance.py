@@ -63,8 +63,14 @@ async def env(tmp_path, monkeypatch):
         if state.mode == "already_absent":
             state.keys.pop(request.url.path.rsplit("/", 1)[-1], None)
             return httpx.Response(404)
+        if state.mode == "absent_still_listed":
+            state.after_delete = True
+            return httpx.Response(404)
         if state.mode == "timeout":
             raise httpx.ReadTimeout("vendor-poison-secret", request=request)
+        if state.mode == "cancelled":
+            state.after_delete = True
+            raise asyncio.CancelledError()
         state.after_delete = True
         if state.mode != "pending":
             state.keys.pop(request.url.path.rsplit("/", 1)[-1], None)
@@ -124,18 +130,162 @@ async def test_pre_delete_context_failure_is_not_an_attempt(env, monkeypatch, fa
 
 
 @pytest.mark.asyncio
-async def test_delete_404_records_absence_without_claiming_removal_or_retry(env):
-    """A single definite not-found DELETE is already absent, not removed or rejected."""
+async def test_delete_404_requires_a_separate_inventory_to_reconcile_absence(env, monkeypatch):
+    """Even real disappearance after 404 remains pending until a separate complete inventory."""
     await inventory(env)
     env.mode = "already_absent"
-    result = await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
-    assert result["outcome"] == "already_absent"
+    with pytest.raises(HTTPException) as caught:
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert caught.value.status_code == 502 and "visibility is unverified" in caught.value.detail
     assert len([r for r in env.calls if r.method == "DELETE"]) == 1
     report = env.service.report("t1")["instances"][0]
-    assert all(k["id"] != RETIRED for k in report["credentials"])
-    assert report["history"][-1]["outcome"] == "already_absent"
+    assert any(k["id"] == RETIRED for k in report["credentials"])
+    assert report["history"][-1]["outcome"] == "pending"
+    assert report["fetched_at"] == NOW
     with pytest.raises(HTTPException):
         await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+    env.mode = ""
+    monkeypatch.setattr(credentials.time, "time", lambda: NOW + 301)
+    await env.service.audit("t1", env.instance_id)
+    report = env.service.report("t1")["instances"][0]
+    assert report["history"][-1]["outcome"] == "already_absent"
+    assert all(k["id"] != RETIRED for k in report["credentials"])
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_404_cannot_claim_absence_for_a_still_visible_credential(env):
+    """A scope or visibility not-found response never proves disappearance or permits retry."""
+    await inventory(env)
+    env.mode = "absent_still_listed"
+    with pytest.raises(HTTPException) as caught:
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert caught.value.status_code == 502
+    report = env.service.report("t1")["instances"][0]
+    assert report["history"][-1]["outcome"] == "pending" and report["deletion_blocked"]
+    assert any(row["id"] == RETIRED for row in report["credentials"])
+    assert "deletion" in report["deletion_reason"]
+    with pytest.raises(HTTPException):
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+    assert "vendor-poison-secret" not in json.dumps(report)
+
+
+@pytest.mark.asyncio
+async def test_pre_delete_conflict_keeps_specific_safe_explanation(env, monkeypatch):
+    """Changing connections after durable intent remains a clear 409 without any DELETE."""
+    await inventory(env)
+    original, calls = env.service.context, 0
+
+    async def context(*args):
+        """Change only the final connection fingerprint."""
+        nonlocal calls
+        calls += 1
+        credential, metadata = await original(*args)
+        return credential, {**metadata, "changed": True} if calls == 3 else metadata
+
+    monkeypatch.setattr(env.service, "context", context)
+    with pytest.raises(HTTPException) as caught:
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "Credential connections changed; deletion was not attempted"
+    assert env.service.report("t1")["instances"][0]["history"][-1]["outcome"] == "not_attempted"
+    assert not any(r.method == "DELETE" for r in env.calls)
+
+
+@pytest.mark.asyncio
+async def test_successful_delete_does_not_inherit_an_unrelated_outer_exception(env, monkeypatch):
+    """A successful operation with failed final storage reports storage, not an ambient exception."""
+    await inventory(env)
+    original, saves = env.accounts.save, 0
+
+    async def save():
+        """Persist intent but refuse final outcome persistence."""
+        nonlocal saves
+        saves += 1
+        if saves == 2:
+            raise HTTPException(503, "Account-compliance state could not be saved")
+        await original()
+
+    monkeypatch.setattr(env.accounts, "save", save)
+    try:
+        raise ValueError("unrelated outer error")
+    except ValueError:
+        with pytest.raises(HTTPException) as caught:
+            await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert caught.value.status_code == 503
+    assert "unrelated" not in caught.value.detail
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delete_preserves_cancellation_when_final_save_fails(env, monkeypatch):
+    """An interrupted vendor request remains pending and cannot become a storage-shaped result."""
+    await inventory(env)
+    env.mode = "cancelled"
+    original = env.accounts.save
+
+    async def save():
+        """Allow intent persistence and fail only after the interrupted request."""
+        if env.after_delete:
+            raise HTTPException(503, "Account-compliance state could not be saved")
+        await original()
+
+    monkeypatch.setattr(env.accounts, "save", save)
+    with pytest.raises(asyncio.CancelledError):
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    report = env.service.report("t1")["instances"][0]
+    assert report["history"][-1]["outcome"] == "pending" and report["deletion_blocked"]
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,reason", [
+    ("inventory", "Credential inventory failed"),
+    ("deletion", "Credential deletion failed"),
+    (None, "Credential operation failed"),
+    ({"corrupt": True}, "Credential operation failed"),
+])
+async def test_report_distinguishes_failure_origin_without_authorizing_deletion(env, source, reason):
+    """Known origins stay distinct and legacy/corrupt origins never masquerade as inventory errors."""
+    await inventory(env)
+    audit = env.service.cache["t1"][env.instance_id]
+    audit.update(error="Previous operation failed", error_source=source)
+    report = env.service.report("t1")["instances"][0]
+    assert report["inventory_state"] == "failed" and report["deletion_reason"].startswith(reason)
+    assert report["deletion_blocked"] and not any(row["can_delete"] for row in report["credentials"])
+
+
+@pytest.mark.asyncio
+async def test_report_reads_do_not_repeat_corrupt_retry_warnings_or_mutate_cache(env, caplog):
+    """Read-only polling cannot flood logs; background validation still diagnoses invalid metadata."""
+    await inventory(env)
+    audit = env.service.cache["t1"][env.instance_id]
+    audit.update(attempted_at="bad timestamp", retry_at="bad retry")
+    before, calls = copy.deepcopy(audit), len(env.calls)
+    for _ in range(10):
+        assert env.service.report("t1")["instances"][0]["retry_at"] is None
+    assert not caplog.records and audit == before and len(env.calls) == calls
+    assert env.service.retry_at(audit, NOW) == 0
+    assert "Invalid credential inventory" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fresh_inventory_clears_deletion_error_and_restores_other_rows(env, monkeypatch):
+    """An accepted subsequent inventory lifts deletion blocking without repeating the rejected DELETE."""
+    await inventory(env)
+    env.mode = "forbidden"
+    with pytest.raises(HTTPException):
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert "deletion" in env.service.report("t1")["instances"][0]["deletion_reason"]
+    env.mode = ""
+    monkeypatch.setattr(credentials.time, "time", lambda: NOW + 301)
+    await env.service.audit("t1", env.instance_id)
+    report = env.service.report("t1")["instances"][0]
+    assert not report["error"] and not report["deletion_blocked"]
+    assert env.service.cache["t1"][env.instance_id]["error_source"] == ""
+    assert any(row["id"] == IMPORTANT and row["can_delete"] for row in report["credentials"])
     assert len([r for r in env.calls if r.method == "DELETE"]) == 1
 
 
