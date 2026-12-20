@@ -225,3 +225,64 @@ def test_native_lm_keys_are_only_the_callers_explicit_tenant_keys(hub, monkeypat
     rows = compliance.key_report(hub, "t1", "owner")
     assert [r["name"] for r in rows] == ["OWN KEY"] and calls == ["owner"]
     assert rows[0]["age_days"] is not None and "LM-issued" in rows[0]["date_source"]
+
+
+@pytest.mark.asyncio
+async def test_audit_keeps_only_the_callers_native_key_metadata(hub, monkeypatch):
+    """An explicit audit response preserves the caller-aware cached report."""
+    import api_tokens
+    calls = []
+
+    def tokens(user):
+        """Return the owner's public metadata, including a foreign tenant key."""
+        calls.append(user)
+        return [{"name": "OWN KEY", "scope": "llm", "tenant": "t1", "created": 1000},
+                {"name": "OTHER KEY", "scope": "llm", "tenant": "t2", "created": 1000}]
+
+    async def relay(*args, **kwargs):
+        """Collect synthetic read-only firewall evidence."""
+        return {"status": "SUCCESS", "data": evidence()}
+
+    monkeypatch.setattr(api_tokens, "list_tokens", tokens)
+    hub.request_response = relay
+    result = await compliance.audit(hub, "t1", "f1", "owner")
+    assert [row["name"] for row in result["api_keys"]] == ["OWN KEY"]
+    assert calls == ["owner"]
+
+
+@pytest.mark.asyncio
+async def test_audit_and_key_save_routes_preserve_the_session_token_owner(hub, monkeypatch):
+    """Both write responses keep the same owner-scoped keys as the report read."""
+    import api_tokens
+    calls = []
+
+    def tokens(user):
+        """Expose only public token metadata for the requested owner."""
+        calls.append(user)
+        return [{"name": "OWN KEY", "scope": "llm", "tenant": "t1", "created": 1000},
+                {"name": "OTHER KEY", "scope": "llm", "tenant": "t2", "created": 1000}]
+
+    async def relay(*args, **kwargs):
+        """Return synthetic read-only firewall evidence."""
+        return {"status": "SUCCESS", "data": evidence()}
+
+    monkeypatch.setattr(api_tokens, "list_tokens", tokens)
+    hub.request_response = relay
+    await cred_vault.set_bucket_psk(hub, "t1", "synthetic-passphrase")
+    await cred_vault.put_secret(hub, "t1", "mist", {"api_token": "synthetic-key"},
+                               mode="hub", sec_type="api", psk="synthetic-passphrase")
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user_id": "owner", "user": {"permissions": {"role": "tenant_admin"}, "tenants": ["t1"]}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        responses = [
+            await client.get("/tenant/compliance?tenant=t1"),
+            await client.post("/tenant/compliance/audit", json={"tenant": "t1", "device_id": "f1"}),
+            await client.post("/tenant/compliance/keys", json={
+                "tenant": "t1", "provider": "Mist", "name": "Mist production",
+                "vault_name": "mist", "issued_at": None, "expires_at": None}),
+        ]
+    assert all(response.status_code == 200 for response in responses)
+    assert all("OWN KEY" in [row["name"] for row in response.json()["api_keys"]]
+               and "OTHER KEY" not in str(response.json()) for response in responses)
+    assert calls == ["owner"] * 3
