@@ -1824,7 +1824,7 @@ function _cvAddSecretModal(preset) {
       <input id="cv-add-name" type="text" autocomplete="off" ${nameAttrs} title="A name to identify this secret within the bucket (e.g. 'HE.NET DDNS key', 'Cloudflare token')" class="${_CV_INP}${editing ? ' bg-slate-100 text-slate-500' : ''}">
       <div class="flex gap-2">
         <select id="cv-add-type" onchange="_cvRenderAddFields()" class="${_CV_INP}" title="Secret shape. 'API key / token' holds one opaque secret (an API key, bearer token, or similar); 'API key + secret' holds a key and its secret (e.g. an OPNsense firewall API key). DNS = DNS provider creds (a 'Hurricane Electric (account login)' DNS secret is used by BOTH the External DNS / HE.NET module and certificate DNS-01 issuance, so store just one HE credential); Login = username+password (or an OAuth client pair).">
-          <option value="login"${sel(pType, 'login')}>Login (username + password)</option>
+          <option value="login"${sel(pType, 'login')}>Login (password or OAuth2)</option>
           <option value="apikey"${(pType === 'apikey' || pType === 'token') ? ' selected' : ''}>API key / token (single secret)</option>
           <option value="apipair"${sel(pType, 'apipair')}>API key + secret (e.g. OPNsense)</option>
           <option value="snmp"${sel(pType, 'snmp')}>SNMP community (network monitoring)</option>
@@ -1974,10 +1974,11 @@ function _cvDnsRenderFields() {
       </div>`).join('');
 }
 
-// Login secret fields — a username/password login OR a ClearPass OAuth2 API
+// Login secret fields — a username/password login OR a ClearPass / GreenLake OAuth2 API
 // client (Client ID + Client secret, grant_type=client_credentials). The
 // checkbox flips which pair is stored: {username,password} vs
-// {client_id,client_secret}; the NAC/ClearPass overlay picks the grant by which
+// {client_id,client_secret}, with an optional GreenLake workspace_id.
+// The NAC/ClearPass overlay picks the grant by which
 // fields the resolved secret carries (instance_vault.SECRET_FIELDS.nac_instances).
 function _cvRenderLoginFields() {
     const el = document.getElementById('cv-add-fields');
@@ -1985,12 +1986,13 @@ function _cvRenderLoginFields() {
     const oauth = !!window._cvLoginOauth;
     const f = (id, ph, type = 'text') => `<input id="${id}" type="${type}" autocomplete="off" placeholder="${ph}" class="${_CV_INP}">`;
     el.innerHTML = `
-      <label class="flex items-center gap-2 text-xs text-slate-600 mb-1 cursor-pointer" title="Check for a ClearPass OAuth2 API client (Client ID + Client secret, grant_type=client_credentials) instead of a username/password login.">
+      <label class="flex items-center gap-2 text-xs text-slate-600 mb-1 cursor-pointer" title="Use an OAuth2 API client instead of a username/password login. GreenLake also requires its workspace ID and Automation-readable mode.">
         <input type="checkbox" id="cv-f-login-oauth" ${oauth ? 'checked' : ''} onchange="_cvLoginToggleOauth(this.checked)" class="w-4 h-4 accent-brand">
-        OAuth2 account (ClearPass) — use Client ID + Client secret
+        OAuth2 account (ClearPass / GreenLake) — use Client ID + Client secret
       </label>
       <div id="cv-f-login-inputs" class="space-y-2">${oauth
         ? f('cv-f-client-id', 'OAuth2 Client ID') + f('cv-f-client-secret', 'OAuth2 Client secret', 'password')
+            + f('cv-f-workspace-id', 'GreenLake workspace ID (UUID; leave blank for ClearPass)')
         : f('cv-f-username', 'username') + f('cv-f-password', 'password', 'password')}</div>
       <p class="text-xs text-slate-500 mt-1">Set the mode to <b>Automation-readable</b> to also use this login for the Console module's device auto-identify.</p>`;
 }
@@ -2002,6 +2004,7 @@ function _cvLoginToggleOauth(checked) {
     const f = (id, ph, type = 'text') => `<input id="${id}" type="${type}" autocomplete="off" placeholder="${ph}" class="${_CV_INP}">`;
     box.innerHTML = checked
         ? f('cv-f-client-id', 'OAuth2 Client ID') + f('cv-f-client-secret', 'OAuth2 Client secret', 'password')
+            + f('cv-f-workspace-id', 'GreenLake workspace ID (UUID; leave blank for ClearPass)')
         : f('cv-f-username', 'username') + f('cv-f-password', 'password', 'password');
 }
 
@@ -2009,7 +2012,8 @@ function _cvCollectAddValue() {
     const t = document.getElementById('cv-add-type')?.value || 'login';
     const v = id => (document.getElementById(id)?.value || '');
     if (t === 'login') return window._cvLoginOauth
-        ? { client_id: v('cv-f-client-id'), client_secret: v('cv-f-client-secret') }
+        ? { client_id: v('cv-f-client-id'), client_secret: v('cv-f-client-secret'),
+            ...(v('cv-f-workspace-id').trim() ? { workspace_id: v('cv-f-workspace-id').trim() } : {}) }
         : { username: v('cv-f-username'), password: v('cv-f-password') };
     if (t === 'apikey' || t === 'token') return { apikey: v('cv-f-apikey') };
     if (t === 'snmp') return { snmp_community: v('cv-f-snmp') };
@@ -2058,6 +2062,7 @@ function _cvFillAddFields(value) {
         if (oauth) {
             set('cv-f-client-id', value.client_id);
             set('cv-f-client-secret', value.client_secret);
+            set('cv-f-workspace-id', value.workspace_id);
         } else {
             set('cv-f-username', value.username);
             set('cv-f-password', value.password);
@@ -2162,6 +2167,10 @@ async function _cvDoAddSecret() {
     }
     if (type === 'login' && window._cvLoginOauth && (!value.client_id || !value.client_secret)) {
         showToast('Enter both the Client ID and Client secret', 'error'); return;
+    }
+    if (type === 'login' && window._cvLoginOauth && value.workspace_id
+        && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.workspace_id)) {
+        showToast('Enter a valid GreenLake workspace ID (UUID)', 'error'); return;
     }
     if (type === 'login' && !window._cvLoginOauth && (!value.username || !value.password)) {
         showToast('Enter both the username and password', 'error'); return;

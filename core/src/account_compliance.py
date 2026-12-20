@@ -105,6 +105,10 @@ class GreenLakeUsers:
                 response = await self.client.request(
                     method, USERS_URL + ("/" + identifier if identifier else ""),
                     headers={"Authorization": "Bearer " + token}, **kwargs)
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(
+                    502, f"GreenLake OAuth token exchange failed (HTTP {exc.response.status_code}). "
+                    "Check the workspace ID, client ID and client secret in the vault.") from None
             except (httpx.HTTPError, ValueError, TypeError):
                 raise HTTPException(502, "GreenLake connection or authentication failed") from None
             if response.status_code == 401 and self.oauth and not attempt and method == "GET":
@@ -113,7 +117,12 @@ class GreenLakeUsers:
             if response.status_code == 404 and identifier and method == "GET":
                 return response
             if not 200 <= response.status_code < 300:
-                raise HTTPException(502, f"GreenLake {method} failed (HTTP {response.status_code})")
+                detail = f"GreenLake {method} failed (HTTP {response.status_code})"
+                if response.status_code == 401:
+                    detail += (". Check this client's access to the selected GreenLake workspace."
+                               if self.oauth else ". Use a current GreenLake access token or a vaulted "
+                               "client ID, client secret and workspace ID; a client ID alone is not a bearer token.")
+                raise HTTPException(502, detail)
             if len(response.content) > 2 * 1024 * 1024:
                 raise HTTPException(502, "Oversized GreenLake response")
             if response.content:
@@ -270,6 +279,41 @@ class AccountCompliance:
                 records.remove(record)
                 raise
         return record["id"]
+
+    async def remove_instance(self, tenant, identifier, name, confirmed):
+        """Remove only a confirmed local connection, never its vault secret or vendor records."""
+        self.instance(tenant, identifier)
+        if confirmed is not True or not isinstance(name, str):
+            raise HTTPException(400, "Confirm the named instance removal")
+        # Wait for collection/removal work, then serialize against policy changes.
+        async with self.operations.setdefault(identifier, asyncio.Lock()):
+            async with self.policy_lock:
+                record = self.instance(tenant, identifier)
+                if name != record["name"]:
+                    raise HTTPException(409, "Instance name changed; reload and confirm again")
+                if any(h["outcome"] == "pending" for field in ("history", "credential_history")
+                       for h in record.get(field, [])):
+                    raise HTTPException(409, "Resolve pending vendor removals before removing this instance")
+                # Removing a connection must not silently unprotect a sibling's targets.
+                siblings = [r for r in self.instances(tenant) if r["id"] != identifier]
+                for field, key in (("protected", "username"), ("protected_credentials", "client_id")):
+                    remaining = {(p["id"], p[key].casefold() if key == "username" else p[key])
+                                 for r in siblings for p in r.get(field, [])}
+                    if siblings and any(
+                            (p["id"], p[key].casefold() if key == "username" else p[key]) not in remaining
+                            for p in record.get(field, [])):
+                        raise HTTPException(
+                            409, "Save this instance's protections on a remaining instance before removing it")
+                records = self.hub.state.system_state["global_config"][STORE]
+                position = records.index(record)
+                records.pop(position)
+                try:
+                    await self.save()
+                except HTTPException:
+                    records.insert(position, record)
+                    raise
+            self.cache.get(tenant, {}).pop(identifier, None)
+            self.cache_file(tenant).schedule_save()
 
     async def set_policy(self, tenant, identifier, body):
         """Save explicit exemptions and bind removal approval to a complete fresh audit."""
