@@ -1,5 +1,6 @@
 """Dynamic password references stay inside their owning spoke's tenant."""
 import ast
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,49 @@ def _route_push():
                      payload=SimpleNamespace(type=command, data=data))}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["_nw_push_fleet"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("device_spoke", "bound_slices", "failures", "expected"), [
+    ("", {}, set(), "queued"),
+    ("", {}, {"nw-b"}, "pending"),
+    ("", {"nw-a": True}, {"nw-b"}, "pending"),
+    ("", {"nw-a": True, "nw-b": True}, set(), "pending"),
+    ("nw-a", {}, {"nw-b"}, "queued"),
+    ("nw-a", {}, {"nw-a"}, "pending"),
+    ("nw-offline", {}, set(), "pending"),
+])
+async def test_current_refresh_only_reports_queued_for_all_actual_device_slices(
+        device_spoke, bound_slices, failures, expected):
+    """Current devices need actual slices, and every intended send must succeed."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    nodes = [node for node in ast.walk(ast.parse(path.read_text()))
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+             and node.name in {"_nw_devices_for_spoke", "_nw_refresh_current_credentials"}]
+    device = {"id": "current", "tenant_id": "t1", "spoke_id": device_spoke,
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    devices = [device] + [{"id": sid, "tenant_id": "t1", "spoke_id": sid}
+                          for sid in bound_slices]
+    config = {"nw_devices": devices}
+    hub = SimpleNamespace(
+        state=SimpleNamespace(get_global_config=lambda: config,
+                              system_state={"global_config": config,
+                                            "module_metadata": {
+                                                sid: {"tenant_id": "t1"}
+                                                for sid in ("nw-a", "nw-b")}}),
+        get_all_spokes_by_type=lambda _kind: ["nw-a", "nw-b"],
+        _primary_key=lambda sid: sid)
+
+    async def push(_hub, sid):
+        """Simulate a delivery failure on a selected eligible spoke."""
+        return sid not in failures
+
+    namespace = {"access": access, "instance_vault": instance_vault,
+                 "_nw_push_fleet": push, "hub": hub,
+                 "logger": logging.getLogger(__name__)}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    result = await namespace["_nw_refresh_current_credentials"]("t1")
+    assert result["status"] == expected
 
 
 @pytest.mark.asyncio

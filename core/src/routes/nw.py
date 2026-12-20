@@ -4101,21 +4101,27 @@ def register(app, hub, ctx):
         # Scan credential sets already resolve the live source at each scan.
         if not devices:
             return {"status": "queued", "spokes": 0}
-        spokes = [sid for sid in hub.get_all_spokes_by_type("nw") or []
-                  if access.same_tenant(access.nw_spoke_tenant(hub, sid), tenant)
-                  and any(not device.get("spoke_id") or hub._primary_key(device["spoke_id"])
-                          == hub._primary_key(sid) for device in devices)]
+        device_ids = {id(device) for device in devices}
+        slices = {}
+        for sid in hub.get_all_spokes_by_type("nw") or []:
+            owner = access.nw_spoke_tenant(hub, sid)
+            if not access.same_tenant(owner, tenant):
+                continue
+            included = {id(device) for device in _nw_devices_for_spoke(hub, sid)
+                        if id(device) in device_ids
+                        and instance_vault.allow_current_on_spoke(device, owner)}
+            if included:
+                slices[hub._primary_key(sid)] = included
         queued = set()
-        for sid in spokes:
+        for sid in slices:
             try:
                 if await _nw_push_fleet(hub, sid):
                     queued.add(hub._primary_key(sid))
             except Exception as error:  # noqa: BLE001 -- never expose credential-bearing errors
                 logger.warning("NW current credential refresh failed for %r (%s)",
                                sid, type(error).__name__)
-        complete = bool(queued) and all(
-            not device.get("spoke_id") or hub._primary_key(device["spoke_id"]) in queued
-            for device in devices)
+        covered = set().union(*(slices[sid] for sid in queued))
+        complete = covered == device_ids and len(queued) == len(slices)
         return {"status": "queued" if complete else "pending", "spokes": len(queued)}
 
     hub.nw_refresh_current_credentials = _nw_refresh_current_credentials
