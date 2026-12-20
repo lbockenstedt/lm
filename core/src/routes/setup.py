@@ -3088,4 +3088,13 @@ def register(app, hub, ctx):
                              if access.firewall_owner_tenant(hub, (f or {}).get("id"))]
         # Return the filtered list, each row with ``tenant_key`` (Managed
         # Devices groups by it).
-        return {"firewalls": _with_tenant_keys(firewalls)}
+        from routes.firewall import SNMP_MODELS, public_firewall, snmp_visible
+        # Managed Devices needs the admin inventory, including unassigned legacy
+        # entries. The Firewalls view supplies a tenant; telemetry is always scoped.
+        inventory = _is_admin(sess) and "tenant" not in request.query_params
+        visible = []
+        for row in firewalls:
+            if not inventory and row.get("model") in SNMP_MODELS and not snmp_visible(sess, request, row):
+                continue
+            visible.append(public_firewall(row))
+        return {"firewalls": _with_tenant_keys(visible)}

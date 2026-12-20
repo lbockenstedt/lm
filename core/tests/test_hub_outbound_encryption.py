@@ -102,8 +102,9 @@ def _parse_wire(ws):
     (True, None, False),
     (True, "current-secret", True),
 ])
-def test_royal_credential_never_uses_plaintext_fallback(monkeypatch, capable, key, disabled):
-    """Broker credentials are never sent when encryption cannot be established."""
+@pytest.mark.parametrize("command", ["ROYAL_SSH_CREDENTIAL", "AGENT_FIREWALL_SNMP"])
+def test_credentials_never_use_plaintext_fallback(monkeypatch, capable, key, disabled, command):
+    """Credentials are never sent when encryption cannot be established."""
     monkeypatch.setenv("LM_APP_ENCRYPTION", "0" if disabled else "1")
     km = _make_km()
     if key:
@@ -112,19 +113,20 @@ def test_royal_credential_never_uses_plaintext_fallback(monkeypatch, capable, ke
     hub.spoke_enc_capable["s1"] = capable
     ws = hub.active_connections["s1"] = _FakeWS()
     with pytest.raises(ConnectionError):
-        asyncio.run(_send(hub, _msg("ROYAL_SSH_CREDENTIAL", {"password": "marker"}, "s1")))
+        asyncio.run(_send(hub, _msg(command, {"password": "marker"}, "s1")))
     assert ws.sent == []
 
 
-def test_royal_credential_is_encrypted_before_send(monkeypatch):
-    """A capable peer receives the broker credential inside an encrypted frame."""
+@pytest.mark.parametrize("command", ["ROYAL_SSH_CREDENTIAL", "AGENT_FIREWALL_SNMP"])
+def test_credential_is_encrypted_before_send(monkeypatch, command):
+    """A capable peer receives credentials inside an encrypted frame."""
     monkeypatch.setenv("LM_APP_ENCRYPTION", "1")
     km = _make_km()
     km.keys["s1"] = _key("current-secret")
     hub = _Hub(km)
     hub.spoke_enc_capable["s1"] = True
     ws = hub.active_connections["s1"] = _FakeWS()
-    asyncio.run(_send(hub, _msg("ROYAL_SSH_CREDENTIAL", {"password": "marker"}, "s1")))
+    asyncio.run(_send(hub, _msg(command, {"password": "marker"}, "s1")))
     _, body, _, payload = _parse_wire(ws)
     assert "marker" not in body
     assert fc.decrypt_payload_data("current-secret", payload["data"]) == {"password": "marker"}

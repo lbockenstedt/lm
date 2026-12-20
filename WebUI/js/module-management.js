@@ -348,7 +348,10 @@ const DEVICE_TYPES = {
         vaultRequired: true,  // with the vault on, the API key + secret must come from it
         rowSummary: d => `${d.host || '—'}${d.port ? ':' + d.port : ''}`,
         fields: [
-            { id: 'model', label: 'Model', type: 'select', options: [['opnsense','OPNsense'],['juniper','Juniper'],['fortigate','Fortigate'],['pfsense','pfSense']] },
+            { id: 'model', label: 'Model', type: 'select', options: [['opnsense','OPNsense'],['juniper','Juniper SRX (SNMPv3)'],['fortigate','Fortigate'],['pfsense','pfSense (SNMPv3)']] },
+            { id: 'tenant_id', label: 'Tenant', type: 'tenant' },
+            { id: 'snmp_agent_id', label: 'Local LM Agent', type: 'select', options: [] },
+            { id: 'snmp_user', label: 'Read-only SNMPv3 user (SHA-256 / AES-128)' },
             { id: 'host', label: 'Host / IP', placeholder: '172.16.1.1' },
             { id: 'port', label: 'Port', placeholder: '8443', coerce: 'int', default: 8443 },
             { id: 'api_key', label: 'API Key', vaultSecret: true },
@@ -1102,7 +1105,7 @@ function showAddDeviceModal(editTypeKey, editItem) {
             </div>
             <div class="px-6 py-4 bg-slate-50 border-t border-slate-200 flex justify-end gap-3 sticky bottom-0">
                 <button onclick="closeDeviceModal()" class="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-800 transition-colors">Cancel</button>
-                <button onclick="saveDevice()" class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand px-6 py-2 rounded-full text-sm font-bold transition-all shadow-sm">Save</button>
+                <button id="dev-save" onclick="saveDevice()" class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand px-6 py-2 rounded-full text-sm font-bold transition-all shadow-sm">Save</button>
             </div>
         </div>`;
     document.body.appendChild(modal);
@@ -1113,15 +1116,72 @@ function showAddDeviceModal(editTypeKey, editItem) {
     _renderDeviceModalFields(editTypeKey || typeKeys[0], editItem);
 }
 
-// Re-render the type-specific fields + repopulate the Associated Spoke dropdown
-// when the Module Type selection changes. The device type is determined by the
-// module type (and the spoke it attaches to), so the spoke list is filtered to
-// that module's spokes.
+// Agent monitoring never uses an OPNsense binding or inline credentials.
+function isSnmpFirewall(fw) {
+    return ['juniper', 'pfsense'].includes(fw.model);
+}
+
+// Keep model-specific fields out of both the visible form and saved payload.
+function _wireFirewallFields(wrap, values, spokeRow, roster) {
+    const model = wrap.querySelector('#dev-model');
+    const port = wrap.querySelector('#dev-port');
+    const picker = wrap.querySelector('#dev-vaultcred');
+    const save = document.getElementById('dev-save');
+    const hint = document.createElement('p');
+    hint.className = 'md:col-span-2 text-xs text-slate-600';
+    hint.textContent = 'Choose a local LM Agent that can reach the firewall management IPv4 address. Select a tenant vault API pair: key = authentication passphrase, secret = privacy passphrase.';
+    wrap.appendChild(hint);
+    const tenant = wrap.querySelector('#dev-tenant_id');
+    const agent = wrap.querySelector('#dev-snmp_agent_id');
+    agent.title = 'Only this tenant’s approved LM Agents can query the firewall.';
+    let agents = [];
+    const fillAgents = () => {
+        const key = _mdKeyOf(tenant.value) ?? _mdTenantKey(null, tenant.value);
+        const eligible = agents.filter(s => s.module_type === 'agent' && !s.revoked && !s.decommissioned
+            && tenant.value && _mdTenantKey(s.tenant_key, s.tenant_id) === key);
+        agent.replaceChildren(new Option(eligible.length ? 'Select local LM Agent' : 'No matching LM Agents', ''),
+            ...eligible.map(s => new Option(_spokeName(s), s.spoke_id)));
+        if (eligible.some(s => s.spoke_id === values?.snmp_agent_id)) agent.value = values.snmp_agent_id;
+    };
+    const sync = () => {
+        const direct = isSnmpFirewall({ model: model.value });
+        hint.hidden = !direct;
+        spokeRow.classList.toggle('hidden', direct);
+        for (const id of ['tenant_id', 'snmp_agent_id', 'snmp_user', 'api_key', 'api_secret']) {
+            const field = wrap.querySelector('#dev-' + id);
+            field.disabled = id.startsWith('api_') ? direct : !direct;
+            field.parentElement.hidden = field.disabled;
+        }
+        port.placeholder = direct ? '161' : '8443';
+        picker.title = direct ? hint.textContent : '';
+        save.disabled = direct && (!picker.value || !tenant.value || !agent.value
+            || !wrap.querySelector('#dev-snmp_user').value.trim());
+    };
+    model.addEventListener('change', () => { port.value = ''; picker.value = ''; sync(); });
+    if (values && isSnmpFirewall(values) && !values.snmp_revision) port.value = '';
+    tenant.addEventListener('change', fillAgents);
+    roster.then(rows => {
+        if (!agent.isConnected) return;
+        agents = rows;
+        fillAgents();
+        sync();
+    });
+    for (const field of [picker, tenant, agent, wrap.querySelector('#dev-snmp_user')]) {
+        field.addEventListener('input', sync);
+        field.addEventListener('change', sync);
+    }
+    sync();
+}
+
+// Re-render the type-specific fields and filter the associated spokes for this product.
 function _renderDeviceModalFields(typeKey, values) {
     const t = DEVICE_TYPES[typeKey];
     if (!t) return;
     const wrap = document.getElementById('dev-fields');
-    if (wrap) wrap.innerHTML = t.fields.map(f => _deviceFieldHtml(t, f, values)).join('\n');
+    if (wrap) {
+        document.getElementById('dev-save').disabled = false;
+        wrap.innerHTML = t.fields.map(f => _deviceFieldHtml(t, f, values)).join('\n');
+    }
     // Optional Credential Vault picker for products with a connection secret
     // (NAC / network device) — spans both grid columns; filled + preselected
     // async from the record's existing {bucket,name} reference.
@@ -1133,19 +1193,24 @@ function _renderDeviceModalFields(typeKey, values) {
         const curRef = vc && vc.name && !vc.bucket ? { bucket: values.tenant_id, name: vc.name } : vc;
         _fillVaultCredSelect('dev-vaultcred', curRef, {
             inputIds: t.fields.filter(f => f.vaultSecret).map(f => 'dev-' + f.id),
-            required: !!(t.vaultRequired || t.vaultOnly), always: !!t.vaultOnly });
+            required: !!(t.vaultRequired || t.vaultOnly), always: !!t.vaultOnly })
+            .then(() => wrap.querySelector('#dev-vaultcred')?.dispatchEvent(new Event('change')));
     }
     // Types the hub routes itself (no Associated Spoke) hide that picker.
     const spokeRow = document.getElementById('dev-spoke-row');
     if (spokeRow) spokeRow.classList.toggle('hidden', !!t.noSpoke);
-    _fillTenantSelects(wrap, values);
+    const roster = loadApprovedSpokes();
+    if (typeKey === 'firewall') _wireFirewallFields(wrap, values, spokeRow, roster);
+    if (t.fields.some(f => f.type === 'tenant')) {
+        _fillTenantSelects(wrap, values).then(() => wrap.querySelector('#dev-tenant_id')?.dispatchEvent(new Event('change')));
+    }
     if (wrap && t.checks && values && values.id) _addDeviceChecks(wrap, t, values.id);
     // Name is only auto-filled from the edit item (top-level field), not fields.
     if (values && values.name) {
         const nameEl = document.getElementById('dev-name');
         if (nameEl) nameEl.value = values.name;
     }
-    loadApprovedSpokes().then(spokes => {
+    roster.then(spokes => {
         const selector = document.getElementById('dev-spoke');
         if (!selector) return;
         const current = values ? values.spoke_id : '';
@@ -1238,7 +1303,7 @@ async function saveDevice() {
     }
     t.fields.forEach(f => {
         const el = document.getElementById('dev-' + f.id);
-        if (el && el.dataset.vaultHidden) return;  // secret comes from the vault
+        if (el && (el.disabled || el.dataset.vaultHidden)) return;
         let v = el ? el.value : '';
         if (f.coerce === 'int') v = parseInt(v, 10) || (f.default != null ? f.default : null);
         // Nullable-int (e.g. nw Auto-Poll Interval): blank = inherit (null);
@@ -1250,6 +1315,10 @@ async function saveDevice() {
     if (t.vaultPicker) {
         const vc = _collectVaultCred('dev-vaultcred');
         if (vc !== undefined) config.vault_credential = vc;
+    }
+    if (typeKey === 'firewall' && isSnmpFirewall(config)) {
+        delete config.spoke_id;
+        config.port = document.getElementById('dev-port').value.trim() || 161;
     }
     // IPAM Apply-schema is product-specific; keep it on the IPAM instance modal.
     // The unified modal handles the common add/edit path only.

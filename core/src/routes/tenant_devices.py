@@ -31,6 +31,7 @@ from api import (
 )
 # Shared address validator so tenant and admin network-device edits accept the same values.
 from routes.nw import validate_nw_address
+from routes.firewall import SNMP_MODELS, keep_blank_credentials, public_firewall
 # Works out a spoke's module type the same way the admin spoke list does.
 from routes.setup import _module_type_for
 # Role auto-load/unload helpers shared with the admin CRUD in nw.py.
@@ -290,6 +291,9 @@ def register(app, hub, ctx):
             sess = _session_user(request)
             items = access.with_tenant_keys(
                 [r for r in _store(_prod) if isinstance(r, dict) and _owns(sess, r)])
+            if route == "firewalls":
+                # Agent bindings are administered through Setup, not the spoke mirror.
+                items = [public_firewall(r) for r in items if r.get("model") not in SNMP_MODELS]
             return {_prod["resp"]: items}
 
         # Create a new record of this product.
@@ -307,6 +311,8 @@ def register(app, hub, ctx):
                 # Firewalls also need a model.
                 if _prod["key"] == "firewalls" and not rec.get("model"):
                     raise HTTPException(status_code=400, detail="Missing firewall model")
+                if route == "firewalls" and rec.get("model") in SNMP_MODELS:
+                    raise HTTPException(403, "Configure SNMP firewalls through administrator Setup.")
                 # Network devices need a known object type and a valid address.
                 if _prod["key"] == "nw_devices":
                     if not rec.get("object_type"):
@@ -348,7 +354,8 @@ def register(app, hub, ctx):
                 # Push to the bound spoke; "partial_success" tells the UI it saved but did not push.
                 pushed = await _push_record(_prod, rec)
                 return {"status": "ok" if pushed else "partial_success",
-                        _prod["payload_key"]: rec, "pushed": pushed}
+                        _prod["payload_key"]: public_firewall(rec) if route == "firewalls" else rec,
+                        "pushed": pushed}
             # Re-raise our own HTTP errors unchanged.
             except HTTPException:
                 raise
@@ -371,6 +378,10 @@ def register(app, hub, ctx):
                 # Missing or not owned look the same, so ids never leak across tenants.
                 if rec is None or not _owns(sess, rec):
                     raise HTTPException(status_code=404, detail="Not found")
+                if route == "firewalls" and (rec.get("model") in SNMP_MODELS or upd.get("model") in SNMP_MODELS):
+                    raise HTTPException(403, "Configure SNMP firewalls through administrator Setup.")
+                if route == "firewalls":
+                    keep_blank_credentials(upd)
                 # A tenant can never re-home a record to another tenant, so drop
                 # any client-supplied tenant_id. If the bound spoke changes,
                 # re-run the bind gate (which re-stamps tenant_id).
@@ -441,6 +452,8 @@ def register(app, hub, ctx):
             rec = _find(_prod, rid)
             if rec is None or not _owns(sess, rec):
                 raise HTTPException(status_code=404, detail="Not found")
+            if route == "firewalls" and rec.get("model") in SNMP_MODELS:
+                raise HTTPException(403, "Configure SNMP firewalls through administrator Setup.")
             # Remember its spoke, then save the list without it.
             spoke_id = rec.get("spoke_id")
             records = [r for r in _store(_prod)

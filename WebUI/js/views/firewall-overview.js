@@ -33,12 +33,25 @@ function dot(color) {
 function errorCard(name, message) {
     return safeHtml`<div class="border border-slate-200 rounded-lg p-4">
         <div class="flex items-center gap-2 font-semibold text-slate-700">${dot('bg-red-500')}${name}</div>
-        <div class="text-xs text-red-600 mt-2">Unreachable: ${message}</div>
+        <div class="text-xs text-red-600 mt-2">Unavailable: ${message}</div>
     </div>`;
 }
 
 function firewallCard(name, reply) {
     const o = reply.data || {};
+    if (reply.snmp) {
+        const ports = o.interfaces || [];
+        const known = ports.filter(row => row.status !== 'unknown');
+        const count = known.filter(row => row.status === 'up').length;
+        return safeHtml`<div class="border border-slate-200 rounded-lg p-4">
+            <div class="font-semibold text-slate-700">${name} · SNMPv3 (read only)</div>
+            <div class="text-sm">${o.hostname || '—'} · ${o.version || '—'}</div>
+            <div class="text-sm">Agent uptime: ${o.uptime || '—'}</div>
+            <div class="text-sm">Interfaces up: ${known.length ? `${count} of ${known.length} reporting` : 'Unavailable'}
+                ${o.truncated ? '(first 256)' : ''}</div>
+            <div class="text-xs">${reply.stale ? 'Last known sample · ' : ''}${new Date(reply.cached_at * 1000).toLocaleString()}</div>
+        </div>`;
+    }
     const gateways = o.gateways || [];
     const healthy = gateways.every(g => g.online);
     const mem = o.memory || {};
@@ -80,7 +93,8 @@ function firewallCard(name, reply) {
 }
 
 async function fetchOverview(fw) {
-    const r = await fetch(`/api/firewall/${encodeURIComponent(fw.id)}/overview`);
+    const qs = isSnmpFirewall(fw) && currentTenant ? `?tenant=${encodeURIComponent(currentTenant)}` : '';
+    const r = await fetch(`/api/firewall/${encodeURIComponent(fw.id)}/overview${qs}`);
     if (r.ok) return r.json();
     const body = await r.json().catch(() => ({}));
     throw new Error(body.detail || `${r.status} ${r.statusText}`);
@@ -184,16 +198,18 @@ function wirePerf(container, firewalls) {
 }
 
 async function renderFirewallOverview(container, firewalls) {
+    const tenant = currentTenant;
+    const managed = firewalls.filter(fw => !isSnmpFirewall(fw));
     const results = await Promise.allSettled(firewalls.map(fetchOverview));
-    if (currentView !== 'opnsense' || currentSubView !== 'Overview') return;
+    if (tenant !== currentTenant || currentView !== 'opnsense' || currentSubView !== 'Overview') return;
     container.innerHTML = safeHtml`<div class="grid gap-4 lg:grid-cols-2">${firewalls.map((fw, i) => {
         const name = fw.name || fw.id;
         const res = results[i];
         return res.status === 'fulfilled'
             ? firewallCard(name, res.value)
             : errorCard(name, String((res.reason && res.reason.message) || res.reason));
-    })}</div>${perfSection(firewalls)}`;
-    wirePerf(container, firewalls);
+    })}</div>${managed.length ? perfSection(managed) : ''}`;
+    if (managed.length) wirePerf(container, managed);
 }
 
 lmViews.fwoverview = renderFirewallOverview;

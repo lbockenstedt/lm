@@ -15,8 +15,10 @@ The **agent-spoke** — a spoke of the hub that, on `LOAD_ROLE`, clones a siblin
 
 ## What it does
 
+`AGENT_FIREWALL_SNMP` runs on the selected tenant’s base LM Agent without loading a role. The hub sends one management IPv4 address, UDP port, SNMPv3 username and vault-resolved authentication and privacy passphrases over the agent connection. The agent returns `SUCCESS` with identity, uptime and interface rows or `ERROR` without raw device diagnostics. See [Firewalls](opnsense.md).
+
 The agent is what you install on every managed node — one systemd unit per box
-(`lm-agent`, spoke id `agent-<hostname>`). By itself it does nothing but phone the hub;
+(`lm-agent`, spoke id `agent-<hostname>`). It handles base commands such as firewall telemetry;
 it becomes a management spoke or server only when the hub tells it to **load a role**.
 DNS and DHCP management roles are separate from their server roles; load both
 when management and the resolver/Kea service intentionally share one box.

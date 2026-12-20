@@ -2438,7 +2438,8 @@ function logsSubmenu() {
 
 async function loadFirewalls() {
     try {
-        const data = await apiJson('/setup/firewalls');
+        const qs = currentTenant ? `?tenant=${encodeURIComponent(currentTenant)}` : '';
+        const data = await apiJson('/setup/firewalls' + qs);
         return data.firewalls || [];
     } catch (err) {
         console.error('Error loading firewalls:', err);
@@ -3468,7 +3469,8 @@ async function refreshOpnsenseCache() {
         // instead of one GET per firewall from the browser.
         let ok = 0, fail = 0;
         try {
-            const r = await fetch('/api/firewall/refresh', {
+            const qs = currentTenant ? `?tenant=${encodeURIComponent(currentTenant)}` : '';
+            const r = await fetch('/api/firewall/refresh' + qs, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ firewall_ids: firewalls.map(fw => fw.id) }),
