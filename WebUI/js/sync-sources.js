@@ -1774,8 +1774,14 @@ async function runMonitoringSyncNow() {
     const orig = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
     try {
-        await apiJson('/api/monitoring/sync', {method: 'POST', body: JSON.stringify({})});
-        showToast('Monitoring sync complete.', 'success');
+        const reply = await apiJson('/api/monitoring/sync', {method: 'POST', body: JSON.stringify({})});
+        const data = reply?.payload?.data ?? reply?.data ?? reply ?? {};
+        const errors = Array.isArray(data.errors) ? data.errors : [];
+        if (data.status !== 'SUCCESS' || errors.length) {
+            showToast('Sync failed: ' + (data.message || errors[0] || 'monitoring spoke reported an error'), 'error');
+        } else {
+            showToast('Monitoring sync complete.', 'success');
+        }
         await loadMonitoringSync();
     } catch (e) {
         showToast('Sync failed: ' + e.message, 'error');
