@@ -2,8 +2,10 @@
 
 import asyncio
 import datetime
+import errno
 import ipaddress
 import logging
+import select
 import socket
 import ssl
 from pathlib import Path
@@ -16,6 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import NameOID
 from proxy.royal_gateway_tunnel import _relay
+from proxy.src import royal_ssh
 from proxy.src.proxy_spoke import ProxySpoke
 from proxy.src.royal_ssh import RoyalSSHBroker
 from royal_broker import RoyalBroker
@@ -113,6 +116,34 @@ class Client(asyncssh.SSHClient):
 
     def kbdint_challenge_received(self, name, instructions, lang, prompts):
         return [""] * len(prompts)
+
+
+class _FailOnceListener:
+    """Inject one accept error while retaining a real listening socket."""
+
+    def __init__(self, listener, error):
+        """Store the listener and error to inject."""
+        self.listener = listener
+        self.error = error
+
+    def accept(self):
+        """Raise the injected error once, then accept normally."""
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise OSError(error, "injected accept error")
+        return self.listener.accept()
+
+    def fileno(self):
+        """Expose the underlying listening descriptor."""
+        return self.listener.fileno()
+
+    def getsockname(self):
+        """Expose the underlying bound address."""
+        return self.listener.getsockname()
+
+    def close(self):
+        """Close the underlying listener."""
+        self.listener.close()
 
 
 @pytest.mark.asyncio
@@ -467,6 +498,9 @@ async def test_stop_closes_gateway_before_handoff_task_runs(tmp_path, gateway_tl
     client = socket.create_connection(broker.listener.getsockname(), timeout=3)
     client.settimeout(3)
     try:
+        asyncio.get_running_loop().remove_reader(broker.listener.fileno())
+        ready, _, _ = await asyncio.to_thread(select.select, [broker.listener], [], [], 3)
+        assert ready
         broker._accept_gateways()
         accepted = next(iter(broker.gateways))
         assert not accepted.handing_off
@@ -590,6 +624,61 @@ async def test_failed_accepted_socket_cleanup_is_reported():
     broker.listener = None
     with pytest.raises(RuntimeError, match="shutdown failed"):
         await broker.stop()
+
+
+@pytest.mark.parametrize("error", [errno.ECONNABORTED, errno.EINTR, errno.EMFILE, errno.ENFILE,
+                                   errno.ENOBUFS, errno.ENOMEM])
+@pytest.mark.asyncio
+async def test_transient_accept_error_keeps_gateway_available(tmp_path, gateway_tls, monkeypatch, error):
+    """A temporary accept error must not permanently stop the Royal listener."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {trusted_key}"})
+    broker.listener = _FailOnceListener(broker.listener, error)
+    monkeypatch.setattr(royal_ssh, "_ACCEPT_RETRY_DELAY", 0.001)
+    broker._accept_gateways()
+    assert broker.running
+    reader, writer = await asyncio.open_connection("127.0.0.1", broker.listener.getsockname()[1])
+    try:
+        async def wait_for_accept():
+            """Wait until the listener accepts a subsequent client."""
+            while not broker.gateways:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(wait_for_accept(), 3)
+        await broker.stop()
+        await _assert_peer_closed(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_accept_retry(tmp_path, gateway_tls, monkeypatch):
+    """A pending accept retry must not reopen a stopped listener."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {trusted_key}"})
+    broker.listener = _FailOnceListener(broker.listener, errno.EMFILE)
+    monkeypatch.setattr(royal_ssh, "_ACCEPT_RETRY_DELAY", 60)
+    broker._accept_gateways()
+    retry = broker._accept_retry
+    assert retry is not None
+    await broker.stop()
+    assert retry.cancelled()
 
 
 @pytest.mark.asyncio

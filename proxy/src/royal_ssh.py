@@ -1,6 +1,7 @@
 """Tenant proxy SSH broker for explicitly approved Royal sessions."""
 
 import asyncio
+import errno
 import ipaddress
 import logging
 import os
@@ -17,6 +18,7 @@ logger = logging.getLogger("RoyalSSH")
 _MAX_PENDING = 16
 _MAX_GATEWAYS = 128
 _LOGIN_TIMEOUT = 90
+_ACCEPT_RETRY_DELAY = 1
 
 
 class _NoPacketLogs(logging.Filter):
@@ -76,6 +78,7 @@ class RoyalSSHBroker:
         self.gateway_closures = set()
         self.gateways = set()
         self.gateway_tls = None
+        self._accept_retry = None
         self._stop_task = None
         self.known_hosts = None
         self.gateway_networks = ()
@@ -171,11 +174,15 @@ class RoyalSSHBroker:
                 return
             try:
                 sock, peer = self.listener.accept()
-            except BlockingIOError:
+            except (BlockingIOError, InterruptedError, ConnectionAbortedError):
                 return
             except OSError as exc:
-                logger.error("Royal gateway accept failed (%s)", type(exc).__name__)
-                asyncio.create_task(self.stop())
+                if exc.errno not in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                    raise
+                logger.warning("Royal gateway accept delayed by resource exhaustion (%s)", type(exc).__name__)
+                loop = asyncio.get_running_loop()
+                loop.remove_reader(self.listener.fileno())
+                self._accept_retry = loop.call_later(_ACCEPT_RETRY_DELAY, self._resume_accept)
                 return
             gateway = _AcceptedGateway(sock)
             self.gateways.add(gateway)
@@ -196,6 +203,12 @@ class RoyalSSHBroker:
                     logger.error("Royal gateway socket close failed (%s)", type(close_exc).__name__)
                 else:
                     self.gateways.discard(gateway)
+
+    def _resume_accept(self):
+        """Resume accepting after transient resource exhaustion, unless stopped."""
+        self._accept_retry = None
+        if self.running and self.listener is not None:
+            asyncio.get_running_loop().add_reader(self.listener.fileno(), self._accept_gateways)
 
     def _gateway_done(self, gateway, task):
         """Close pre-handoff sockets even when a setup task never starts."""
@@ -263,6 +276,9 @@ class RoyalSSHBroker:
 
     async def _stop(self):
         """Complete shutdown even if the caller waiting for it is cancelled."""
+        if self._accept_retry is not None:
+            self._accept_retry.cancel()
+            self._accept_retry = None
         if self.listener is not None:
             asyncio.get_running_loop().remove_reader(self.listener.fileno())
             self.listener.close()
