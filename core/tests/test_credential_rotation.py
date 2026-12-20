@@ -233,7 +233,8 @@ async def test_scan_ambiguity_or_unavailable_vault_cannot_keep_previous_success(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_kind,expected", [
     ("trusted", "current"), ("legacy", "unknown"), ("different", "non_compliant"),
-    ("added", "current"), ("failed", "unknown"),
+    ("added", "current"), ("added_legacy", "unknown"), ("added_no_id", "unknown"),
+    ("failed", "unknown"),
 ])
 async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidence(
         hub, monkeypatch, result_kind, expected):
@@ -253,7 +254,8 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
     credential = {"id": "scan1", "name": "Selected login", "tenant_id": "t1",
                   "vault_credential": {"bucket": "t1", "name": "other" if result_kind == "different" else "network"}}
     hub.state.system_state["global_config"]["nw_scan_credentials"] = [credential]
-    if result_kind == "added":
+    adding = result_kind.startswith("added")
+    if adding:
         hub.state.system_state["global_config"]["nw_devices"].remove(target)
     calls = []
 
@@ -269,8 +271,10 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
             raise OSError("test scan unavailable")
         hit = {"address": target["address"], "hostname": "SWITCH", "object_type": "switch",
                "method": "ssh", "credential_id": "scan1"}
-        if result_kind != "legacy":
+        if result_kind not in ("legacy", "added_legacy"):
             hit["password_verified"] = True
+        if result_kind == "added_no_id":
+            hit.pop("credential_id")
         return {"payload": {"data": {"status": "SUCCESS", "scanned": 1,
                                     "identified": [hit], "reachable": []}}}
 
@@ -306,7 +310,7 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
                      if isinstance(node, ast.FunctionDef) and node.name == "_scan_uses_vault_sets")
     exec(compile(ast.Module(body=[selection, executor], type_ignores=[]), "<normal-scan>", "exec"), namespace)  # noqa: S102
     request = {"credential_ids": ["scan1"], "targets": [target["address"]],
-               "ip_sources": [], "auto_add": result_kind == "added", "dry_run": result_kind != "added"}
+               "ip_sources": [], "auto_add": adding, "dry_run": not adding}
     if result_kind == "failed":
         with pytest.raises(nw.HTTPException) as error:
             await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
@@ -314,6 +318,11 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
     else:
         response = await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
         assert response["status"] == "ok"
+        if adding:
+            stored = next(d for d in hub.state.system_state["global_config"]["nw_devices"]
+                          if d.get("address") == target["address"])
+            assert stored.get("vault_credential") == credential["vault_credential"]
+            assert stored["username"] == "operator" and "password" not in stored
     assert calls and "password" not in credential and "username" not in credential
     assert rotation.report(hub, "t1")["scan_credentials"][0]["status"] == expected
     assert "old-test-password" not in str(hub.state.system_state)

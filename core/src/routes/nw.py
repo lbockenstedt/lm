@@ -3351,7 +3351,9 @@ def register(app, hub, ctx):
                    for d in mine if nw_short_name(d.get("name"))}
         # Whether any alternate address was recorded, and credential sets by id.
         alt_added = False
-        by_cred = {c.get("id"): c for c in overlaid}
+        # Retain original vault references; overlays provide only the resolved scan username.
+        by_cred = {c.get("id"): c for c in chosen}
+        scan_users = {c.get("id"): c.get("username") or c.get("user") for c in overlaid}
 
         dry_run = bool(data.get("dry_run", False)) or not bool(
             data.get("auto_add", saved.get("auto_add", True)))
@@ -3430,7 +3432,7 @@ def register(app, hub, ctx):
                 # Keep the transport the scan actually authenticated over; "auto"
                 # would resolve a gateway to REST and every poll would time out.
                 "transport": (dev.get("method") if dev.get("method") in ("ssh", "snmp") else "auto"),
-                "username": cred_set.get("username") or cred_set.get("user") or "",
+                "username": scan_users.get(cred_set.get("id")) or cred_set.get("username") or cred_set.get("user") or "",
                 "tenant_id": tenant_id,
                 "spoke_id": spoke_id,
                 "source": "scanned",
