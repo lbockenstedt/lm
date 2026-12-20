@@ -336,4 +336,4 @@ async def check(hub, tenant, name, device_id, *, apply=False):
             await hub.push_config_to_spoke(spoke_id)
         except Exception:  # noqa: BLE001 -- sanitize credential-bearing config errors
             raise cred_vault.CredVaultError("credential verified and saved; NW config re-push failed") from None
-    return {"version": version, "checked_at": now}
+    return {"version": version, "checked_at": verified_at}

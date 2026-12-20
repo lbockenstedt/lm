@@ -2173,7 +2173,7 @@ async function _cvDoAddSecret() {
         showToast('Enter both the Client ID and Client secret', 'error'); return;
     }
     if (type === 'login' && window._cvLoginOauth && value.workspace_id
-        && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.workspace_id)) {
+        && !/^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(value.workspace_id)) {
         showToast('Enter a valid GreenLake workspace ID (UUID)', 'error'); return;
     }
     if (type === 'login' && !window._cvLoginOauth && (!value.username || !value.password)) {

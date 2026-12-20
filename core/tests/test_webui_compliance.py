@@ -1,5 +1,6 @@
 """Exercise the Compliance view's real actions and stale-tenant guards."""
 import json
+import pytest
 
 from test_webui_safe_html import _run
 from webui_src import WEBUI
@@ -11,12 +12,50 @@ def test_compliance_navigation_and_inventory_are_wired():
     shell = (WEBUI / "index.html").read_text()
     loader = (WEBUI / "js/reports-alerts-security.js").read_text()
     assert "button.id = 'nav-compliance'" in main
-    assert "compliance: ['Overview', 'Accounts']" in main
+    assert "compliance: ['Overview', 'Accounts', 'API Credentials']" in main
     assert "lmViews.compliance(document.getElementById('compliance-content'))" in main
     assert "case 'compliance':" in loader and "VIEW_LOADERS.compliance();" in loader
     assert 'js/views/compliance.js?v=__WEBUI_VERSION__' in shell
     assert "['pfsense','pfSense Firewall']" in (WEBUI / "js/module-management.js").read_text()
     assert "case 'pfsense':" in (WEBUI / "js/nw.js").read_text()
+
+
+@pytest.mark.parametrize("uuid", ["ABCDEFAB-1234-4123-8123-123456789ABC", "ABCDEFAB123441238123123456789ABC"])
+def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_vendor_actions(uuid):
+    """The actual credential table, choices and history hide UUID names and read only the hub cache."""
+    module = (WEBUI / "js/views/compliance-credentials.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentSubView = 'API Credentials';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const uuid = {json.dumps(uuid)};
+        const report = {{instances: [{{id: 'connection-1', name: '<connection>', vault_name: '<vault>',
+            protected: [], credentials: [
+                {{id: 'key-1', name: uuid, status: 'available', can_delete: true}},
+                {{id: 'key-2', name: '<integration>', status: 'protected', can_delete: false}}],
+            history: [{{name: uuid, at: 100000, outcome: 'deleted', actor: '<admin>'}}]}}]}};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.method]);
+            return {{ok: true, json: async () => report}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.complianceCredentials(root);
+        await new Promise(setImmediate);
+        root._lmActions.chooseCredential({{value: 'key-1'}});
+        console.log(JSON.stringify({{hidden: !root.innerHTML.includes(uuid),
+            unnamed: root.innerHTML.includes('Unnamed API credential'),
+            escaped: ['connection', 'vault', 'integration', 'admin'].every(
+                text => root.innerHTML.includes('&lt;' + text + '&gt;')), calls}}));
+    """)
+    assert all(result[key] for key in ("hidden", "unnamed", "escaped"))
+    assert result["calls"] == [["/tenant/compliance/credentials?tenant=t1", "GET"]]
 
 
 def test_real_compliance_actions_escape_evidence_and_save_key_dates():
@@ -91,6 +130,36 @@ def test_compliance_discards_a_slow_previous_tenant():
         console.log(JSON.stringify({{hidden: !root.innerHTML.includes('OLD TENANT')}}));
     """)
     assert result["hidden"]
+
+
+def test_partial_firewall_audit_never_toasts_complete_success():
+    """Parsed configuration without runtime evidence is visibly incomplete."""
+    module = (WEBUI / "js/views/compliance.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        const toasts = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const report = {{
+            tenant_name: 'One', coverage: {{}},
+            firewalls: [{{id: 'f1', name: 'Firewall', status: 'partial',
+                evidence: {{rules: [], nat: [], limitations: []}}}}],
+            credentials: {{targets: []}}, api_keys: [],
+        }};
+        globalThis.fetch = async () => ({{ok: true, json: async () => report}});
+        await import({json.dumps(module)});
+        lmViews.compliance(root);
+        await new Promise(setImmediate);
+        await root._lmActions.audit({{dataset: {{id: 'f1'}}}});
+        console.log(JSON.stringify({{toasts}}));
+    """)
+    assert result["toasts"][-1][1] == "info"
+    assert "partial" in result["toasts"][-1][0].lower()
 
 
 def test_compliance_discards_an_older_same_tenant_refresh():

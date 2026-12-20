@@ -73,11 +73,13 @@ async def approve(env):
 
 
 @pytest.mark.asyncio
-async def test_workspace_oauth_mints_token_before_identity_audit(env):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
     """Exercise the actual OAuth helper with a vaulted UI-shaped client, never a stubbed token method."""
     from urllib.parse import parse_qs
     workspace, client_id = str(uuid.uuid4()), str(uuid.uuid4())
-    credential = {"client_id": client_id, "client_secret": "fake-greenlake-secret", "workspace_id": workspace}
+    credential = {"client_id": client_id, "client_secret": "fake-greenlake-secret",
+                  "workspace_id": workspace.replace("-", "") if compact else workspace}
     await cred_vault.put_secret(env.hub, "t1", "identity", credential,
                                 mode="hub", sec_type="login", psk="t1-test-psk")
     def transport(request):
@@ -430,6 +432,63 @@ async def test_remove_waits_for_inflight_work_and_rejects_foreign_ids(env):
         assert env.service.instance("t1", env.identifier)
     await task
     assert env.service.instances("t1") == []
+
+
+@pytest.mark.asyncio
+async def test_removed_instance_operation_lock_is_released(env):
+    """Unused locks disappear without disturbing a live holder or queued audit."""
+    import asyncio
+    lock = env.service.operations.setdefault(env.identifier, asyncio.Lock())
+    async with lock:
+        removal = asyncio.create_task(env.service.remove_instance("t1", env.identifier, "Workspace", True))
+        await asyncio.sleep(0)
+        audit = asyncio.create_task(env.service.audit("t1", env.identifier))
+        await asyncio.sleep(0)
+        assert env.service.operations[env.identifier] is lock
+    await removal
+    with pytest.raises(HTTPException) as caught:
+        await audit
+    assert caught.value.status_code == 404
+    assert not env.calls
+    new = await env.service.add("t1", "Workspace", {"bucket": "t1", "name": "identity"})
+    await env.service.remove_instance("t1", new, "Workspace", True)
+    assert new not in env.service.operations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_renamed_sibling_keeps_historical_protection_on_removal(env, save_fails):
+    """Transfer historical names only to an already protected stable identity, atomically."""
+    await cred_vault.put_secret(env.hub, "t1", "other", {"access_token": "other-test-token"},
+                                mode="hub", psk="t1-test-psk")
+    sibling = await env.service.add("t1", "Other", {"bucket": "t1", "name": "other"})
+    old = {"id": ADMIN, "username": "old-admin@example.invalid"}
+    renamed = {"id": ADMIN, "username": "new-admin@example.invalid"}
+    env.service.instance("t1", env.identifier)["protected"] = [old]
+    remaining = env.service.instance("t1", sibling)
+    remaining["protected"] = [renamed]
+    if save_fails:
+        async def fail():
+            """Reject the durable transaction before any cached evidence is discarded."""
+            raise OSError("disk failure")
+        env.hub.state.save_state_now = fail
+        with pytest.raises(HTTPException) as caught:
+            await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+        assert caught.value.status_code == 503
+        assert remaining["protected"] == [renamed]
+        assert env.service.instance("t1", env.identifier)["protected"] == [old]
+    else:
+        await env.service.remove_instance("t1", env.identifier, "Workspace", True)
+        assert remaining["protected"] == [renamed, old]
+        assert accounts.protected({"id": str(uuid.uuid4()), "username": old["username"]},
+                                  env.service.effective(remaining)["protected"])
+        await env.service.set_policy("t1", sibling, {
+            "period_days": 90, "auto_purge": False, "protected_ids": [ADMIN]})
+        assert old in remaining["protected"] and renamed in remaining["protected"]
+        await env.service.set_policy("t1", sibling, {
+            "period_days": 90, "auto_purge": False, "protected_ids": []})
+        assert remaining["protected"] == []
+    assert not env.calls
 
 
 @pytest.mark.asyncio
