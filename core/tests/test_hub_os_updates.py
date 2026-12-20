@@ -714,6 +714,11 @@ async def test_an_unanswered_reboot_stays_flagged_until_a_reboot_by_hand_goes_th
     ("spoke", {"payload": {"data": {"message": "no status"}}}, "unconfirmed"),
     ("spoke", {"payload": {"data": {"status": "WEIRD"}}}, "unconfirmed"),
     ("spoke", {"status": "ERROR", "message": "pmxcfs busy", "draining": True}, "failed"),
+    # A non-dict payload.data is unwrapped to a string or list: not a clear ERROR, so unconfirmed.
+    ("spoke", {"payload": {"data": "pending"}}, "unconfirmed"),
+    ("spoke", {"payload": {"data": ["pending"]}}, "unconfirmed"),
+    ("agent", {"payload": {"data": "pending"}}, "unconfirmed"),
+    ("agent", {"payload": {"data": ["pending"]}}, "unconfirmed"),
     ("hub", {"status": "ERROR", "message": "timed out"}, "failed"),
 ])
 async def test_reboot_command_says_whether_it_was_never_sent_unanswered_or_refused(
@@ -2230,6 +2235,29 @@ async def test_unconfirmed_reboot_never_disables_and_stops_the_run(monkeypatch, 
     as drained, and the next node is skipped."""
     hub, sent = _real_requests_hub(monkeypatch, reboot=reply)
     await _run_two_agents(hub)
+    assert ("AGENT_OS_REBOOT", "", "pve1") in sent
+    assert ("AGENT_OS_MAINTENANCE", "disable", "pve1") not in sent
+    assert not any(agent == "pve2" for _, _, agent in sent)
+    first, second = hub._osu_state()["run"]["items"]
+    assert first["reboot_state"] == "drained"
+    assert "reboot not confirmed" in first["auto_reboot"]
+    assert second["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    {"payload": {"data": "pending"}},
+    {"payload": {"data": ["pending"]}},
+])
+async def test_malformed_reboot_reply_keeps_the_node_in_maintenance_and_stops_the_roll(
+        monkeypatch, reply):
+    """A clustered agent whose reboot reply unwraps to a non-dict (a string or list under
+    payload.data) may already be rebooting. It must stay in maintenance mode (no disable), read as
+    drained, and stop the roll before the next node is touched."""
+    hub, sent = _real_requests_hub(monkeypatch, reboot=reply)
+    await _run_two_agents(hub)
+    assert any(cmd == "AGENT_OS_MAINTENANCE" and action.startswith("enable") and agent == "pve1"
+               for cmd, action, agent in sent)
     assert ("AGENT_OS_REBOOT", "", "pve1") in sent
     assert ("AGENT_OS_MAINTENANCE", "disable", "pve1") not in sent
     assert not any(agent == "pve2" for _, _, agent in sent)

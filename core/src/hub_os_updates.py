@@ -1679,6 +1679,12 @@ class HubOsUpdatesMixin:
                 # Sent or maybe sent, no answer, a raised request, or a reply that is not a clear
                 # ERROR (missing or unknown status): the reboot may be scheduled.
                 state = _REBOOT_UNCONFIRMED
+        elif not ok and n["kind"] != "hub":
+            # A remote reply that is not a dict (a payload.data that is a string or a list) is not
+            # a clear ERROR, and the command was already sent: the reboot may be scheduled.
+            # Classifying it as failed would clear maintenance mode under a pending reboot.
+            state = _REBOOT_UNCONFIRMED
+            msg = "the spoke sent an unexpected reply, so the reboot may be scheduled"
         logger.log(logging.INFO if ok else logging.ERROR, "OS-UPDATE: reboot %s → %s (%s)",
                    n["label"], "scheduled" if ok else "FAILED", msg)
         # Remember when a reboot was scheduled.
