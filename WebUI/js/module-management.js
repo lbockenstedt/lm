@@ -74,7 +74,8 @@ function showAddNwDeviceModal(prefillDevice) {
                 : '<option value="">No network spokes found</option>';
         }
     });
-    _fillVaultCredSelect('nw-vaultcred', prefillDevice && prefillDevice.vault_credential);
+    _fillVaultCredSelect('nw-vaultcred', prefillDevice && prefillDevice.vault_credential,
+        { currentPassword: true });
 }
 
 async function editNwDevice(id) {
@@ -477,7 +478,7 @@ async function loadInstances(productKey) {
         }
         listEl.innerHTML = instances.map(inst => `
             <div class="flex items-center justify-between p-3 rounded-md bg-slate-50 border border-slate-200">
-                <div><span class="text-sm font-medium text-slate-700">${inst.name || inst.id}</span><span class="ml-2 text-xs text-slate-500">${p.rowSummary(inst)}${inst.spoke_id ? ' · ' + escapeHtml(_spokeLabelFor(inst.spoke_id)) : ''}</span>${_instanceTenantBadge(inst)}${(inst.vault_credential && inst.vault_credential.name) ? `<span class="ml-2 text-xs text-emerald-600" title="Secret supplied from Credential Vault: ${escapeHtml(inst.vault_credential.bucket)} › ${escapeHtml(inst.vault_credential.name)}">🔐 vault</span>` : ''}</div>
+                <div><span class="text-sm font-medium text-slate-700">${inst.name || inst.id}</span><span class="ml-2 text-xs text-slate-500">${p.rowSummary(inst)}${inst.spoke_id ? ' · ' + escapeHtml(_spokeLabelFor(inst.spoke_id)) : ''}</span>${_instanceTenantBadge(inst)}${(inst.vault_credential && (inst.vault_credential.name || inst.vault_credential.source === 'current_password')) ? `<span class="ml-2 text-xs text-emerald-600" title="Secret supplied from Credential Vault: ${escapeHtml(inst.vault_credential.bucket)} › ${escapeHtml(inst.vault_credential.name || 'Current Password')}">🔐 ${inst.vault_credential.source === 'current_password' ? 'Current Password' : 'vault'}</span>` : ''}</div>
                 <div class="flex gap-2">
                     <button onclick="editInstance('${productKey}','${inst.id}')" class="text-xs text-blue-500 hover:text-blue-700 font-medium">Edit</button>
                     <button onclick="deleteInstance('${productKey}','${inst.id}')" class="text-xs text-red-400 hover:text-red-600 font-medium">Delete</button>
@@ -588,6 +589,7 @@ ${schemaBtnHtml}
     modal.dataset.product = productKey;
     if (editItem) modal.dataset.instanceId = editItem.id;
     if (p.vaultPicker) _fillVaultCredSelect('inst-vaultcred', editItem && editItem.vault_credential, {
+        currentPassword: productKey === 'nwscan',
         inputIds: p.fields.filter(f => f.vaultSecret).map(f => 'inst-' + f.id), required: !!p.vaultRequired });
 
     loadApprovedSpokes().then(spokes => {
@@ -1058,7 +1060,7 @@ function _renderManagedDeviceList() {
             : '';
         const eId = String(d._id).replace(/'/g, "\\'");
         return `<div class="flex items-center justify-between p-3 rounded-md bg-slate-50 border border-slate-200">
-            <div><span class="text-sm font-medium text-slate-700">${escapeHtml(name)}</span><span class="ml-2 px-2 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-blue-700">${t.badgeLabel}</span>${tenant}<span class="ml-2 text-xs text-slate-500">${escapeHtml(summary)}${spoke}</span>${(d.vault_credential && d.vault_credential.name) ? `<span class="ml-2 text-xs text-emerald-600" title="Secret supplied from Credential Vault: ${d.vault_credential.bucket ? escapeHtml(d.vault_credential.bucket) + ' › ' : ''}${escapeHtml(d.vault_credential.name)}">🔐 vault</span>` : ''}</div>
+            <div><span class="text-sm font-medium text-slate-700">${escapeHtml(name)}</span><span class="ml-2 px-2 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-blue-700">${t.badgeLabel}</span>${tenant}<span class="ml-2 text-xs text-slate-500">${escapeHtml(summary)}${spoke}</span>${(d.vault_credential && (d.vault_credential.name || d.vault_credential.source === 'current_password')) ? `<span class="ml-2 text-xs text-emerald-600" title="Secret supplied from Credential Vault: ${d.vault_credential.bucket ? escapeHtml(d.vault_credential.bucket) + ' › ' : ''}${escapeHtml(d.vault_credential.name || 'Current Password')}">🔐 ${d.vault_credential.source === 'current_password' ? 'Current Password' : 'vault'}</span>` : ''}</div>
             <div class="flex gap-2">
                 <button onclick="editDevice('${d._typeKey}','${eId}')" class="text-xs text-blue-500 hover:text-blue-700 font-medium">Edit</button>
                 <button onclick="deleteDevice('${d._typeKey}','${eId}')" class="text-xs text-red-400 hover:text-red-600 font-medium">Delete</button>
@@ -1192,6 +1194,7 @@ function _renderDeviceModalFields(typeKey, values) {
         const vc = values && values.vault_credential;
         const curRef = vc && vc.name && !vc.bucket ? { bucket: values.tenant_id, name: vc.name } : vc;
         _fillVaultCredSelect('dev-vaultcred', curRef, {
+            currentPassword: typeKey === 'nw',
             inputIds: t.fields.filter(f => f.vaultSecret).map(f => 'dev-' + f.id),
             required: !!(t.vaultRequired || t.vaultOnly), always: !!t.vaultOnly })
             .then(() => wrap.querySelector('#dev-vaultcred')?.dispatchEvent(new Event('change')));

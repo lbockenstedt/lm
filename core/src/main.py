@@ -3653,6 +3653,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 # Overlay vault secrets onto the devices.
                 import access as _access
                 import instance_vault as _instance_vault
+                mine = [device for device in mine if _instance_vault.allow_current_on_spoke(
+                    device, _access.nw_spoke_tenant(self, spoke_id))]
                 mine = await _instance_vault.overlay_many(self, mine, "nw_devices")
                 # Per-tenant poll knobs (jitter/caps/cadence): overlay the
                 # owning tenant's overrides on the global admin defaults so each
