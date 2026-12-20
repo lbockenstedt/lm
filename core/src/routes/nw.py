@@ -3944,7 +3944,18 @@ def register(app, hub, ctx):
         for b in blocks:
             gateways[str(b[1])] = b
             gateways[str(b[254])] = b
-        blocked = await nw_exclusions.excluded(hub, tid, list(gateways), spoke_id)
+        try:
+            networks = await access._tenant_networks(hub, require_complete=True)
+        except access.PrefixSnapshotUnavailable:
+            err = "tenant prefix ownership unavailable; gateway sweep deferred"
+            st.update(last_status="error", last_error=err, last_run_at=now)
+            hub.state._mark_dirty()
+            return {"status": "error", "reason": err}
+        owner = access.spoke_owner_tenant(hub, spoke_id)
+        own_agent = bool(owner) and access.tenant_in(owner, tid)
+        blocked = await asyncio.to_thread(
+            access.foreign_ips_in_networks, hub, tid, list(gateways), networks, own_agent)
+        blocked |= nw_exclusions.denied(hub, tid, gateways)
         gateways = {ip: block for ip, block in gateways.items() if ip not in blocked}
         blocks = set(gateways.values())
         # Ping them; failure or a spoke without ping support is recorded as an error.
@@ -3962,7 +3973,7 @@ def register(app, hub, ctx):
         found = {}
         denied = nw_exclusions.denied(hub, tid, alive)
         for ip in alive:
-            if ip not in denied:
+            if ip in gateways and ip not in denied:
                 found.setdefault(gateways[ip], ip)
         if original_count >= 32 and found and len(found) == len(blocks):
             # Every gateway answering is a device replying for any address,
@@ -3981,6 +3992,8 @@ def register(app, hub, ctx):
                 st.update(last_status="error", last_error=err, last_run_at=now)
                 hub.state._mark_dirty()
                 return {"status": "error", "reason": err}
+            owner = access.spoke_owner_tenant(hub, spoke_id)
+            own_agent = bool(owner) and access.tenant_in(owner, tid)
             boundaries = set()
             for block in found:
                 boundaries.add(str(block.network_address))
@@ -3991,8 +4004,6 @@ def register(app, hub, ctx):
                         for point in (net.network_address, int(net.broadcast_address) + 1):
                             if int(block.network_address) <= int(point) <= int(block.broadcast_address):
                                 boundaries.add(str(ipaddress.IPv4Address(point)))
-            owner = access.spoke_owner_tenant(hub, spoke_id)
-            own_agent = bool(owner) and access.tenant_in(owner, tid)
             foreign = await asyncio.to_thread(
                 access.foreign_ips_in_networks, hub, tid, boundaries, networks, own_agent)
             excluded = [ipaddress.ip_network(row["cidr"]) for row in nw_exclusions.rules(hub, tid)]

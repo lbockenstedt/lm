@@ -1274,6 +1274,7 @@ def test_sweep_on_shared_agent_never_records_another_tenants_hosts(monkeypatch, 
     async def prefixes(_hub, _tid):
         return ["10.9.0.0/22", "10.9.0.0/24", "10.9.1.0/24", "10.9.2.0/24"]
     monkeypatch.setattr(access_mod, "fetch_tenant_prefixes", prefixes)
+    monkeypatch.setattr(access_mod, "tenant_prefix_snapshot_available", lambda *_args: True)
     monkeypatch.setattr(access_mod, "spoke_owner_tenant", lambda *_a: None)
 
     async def foreign(_hub, _tid, ips, **_k):
@@ -1312,6 +1313,7 @@ def test_sweep_skips_space_the_directed_scan_covers(monkeypatch, tmp_path):
     async def prefixes(_hub, _tid):
         return ["10.9.0.0/22", "10.9.0.0/24", "10.9.1.0/24"]  # leaves: .0 and .1
     monkeypatch.setattr(access_mod, "fetch_tenant_prefixes", prefixes)
+    monkeypatch.setattr(access_mod, "tenant_prefix_snapshot_available", lambda *_args: True)
     gc = hub.state.system_state["global_config"]
     gc["nw_scan"] = {"subnets": ["10.9.2.0/24"]}                 # saved scan subnet
     gc["nw_seen_hosts"] = {"acme": {"10.9.3.9": {"address": "10.9.3.9", "last_seen": time.time()}}}
@@ -1446,6 +1448,43 @@ def test_gateway_defers_allocation_when_prefix_ownership_is_unknown(monkeypatch,
     assert result["status"] == "error"
     assert "ownership unavailable" in result["reason"]
     assert gc["nw_gw_sweep"]["acme"]["cursor"] == 0
+    assert not any(cmd in {"NW_PING_SWEEP", "NETBOX_ALLOCATE_PREFIX"} for _, cmd, _ in hub.calls)
+
+
+def test_gateway_ignores_unsolicited_foreign_ping_reply(monkeypatch, tmp_path):
+    """A spoke cannot turn a filtered gateway into an allocation via its reply."""
+    hub, _gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
+                          gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
+
+    async def networks(_hub, require_complete=False):
+        return {"acme": [ipaddress.ip_network("10.9.0.0/22")],
+                "other": [ipaddress.ip_network("10.9.1.0/24")]}
+
+    monkeypatch.setattr(access_mod, "_tenant_networks", networks)
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["added"] == 0
+    assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
+
+
+def test_gateway_defers_if_ownership_becomes_unknown_after_ping(monkeypatch, tmp_path):
+    """A snapshot invalidated during a ping cannot authorize allocation."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
+                         gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
+    calls = 0
+
+    async def networks(_hub, require_complete=False):
+        nonlocal calls
+        if require_complete:
+            calls += 1
+            if calls > 1:
+                raise access_mod.PrefixSnapshotUnavailable("invalidated")
+        return {"acme": [ipaddress.ip_network("10.9.0.0/22")]}
+
+    monkeypatch.setattr(access_mod, "_tenant_networks", networks)
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["status"] == "error"
+    assert gc["nw_gw_sweep"]["acme"]["cursor"] == 0
+    assert any(cmd == "NW_PING_SWEEP" for _, cmd, _ in hub.calls)
     assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
 
 
