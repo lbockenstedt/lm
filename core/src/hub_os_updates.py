@@ -109,6 +109,7 @@ import re
 import socket
 # time.time() for timestamps.
 import time
+import uuid
 # datetime/timedelta for maintenance-window maths.
 from datetime import datetime, timedelta
 # Type hints.
@@ -150,6 +151,8 @@ _REBOOT_TIMEOUT_S = 60.0
 # Auto-reboot of a clustered Proxmox node (see _osu_cluster_reboot).
 _MAINT_POLL_S = 15.0
 _MAINT_MIGRATE_TIMEOUT_S = 60 * 60.0
+_MAINT_PREFLIGHT_TIMEOUT_S = 2 * 60 * 60.0
+_MAINT_PREFLIGHT_FEATURE = "maintenance-preflight-v1"
 _REBOOT_GRACE_S = 90.0          # shutdown -r +1, plus time to go down
 _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 # How a run item's automatic reboot ended (``reboot_state``; ``auto_reboot`` is the text). They
@@ -1735,12 +1738,43 @@ class HubOsUpdatesMixin:
             # Before patching the hub, reboot the nodes already done.
             if n["kind"] == "hub":
                 await self._osu_auto_reboot(run)
-            # Snapshot the VM first; skip the node if that fails.
-            if not await self._osu_prepatch_snapshot(n, run, item):
+            cluster_host = bool(n.get("pve_cluster")) and n["kind"] == "agent" and not _is_cs_node(n)
+            if cluster_host and not _is_clustered_pve(n):
+                if item:
+                    item.update(status="failed", message="Proxmox agent needs an update before patching",
+                                cause="maintenance capability missing")
+                run["done"] += 1
+                run["cancel_requested"] = True
+                self._osu_save()
+                continue
+            if cluster_host and item is None:
+                logger.error("OS-UPDATE: %s has no run item; not patching", n["label"])
+                run["cancel_requested"] = True
+                self._osu_save()
+                continue
+            # Cluster hosts snapshot only after the lock preflight succeeds.
+            if not cluster_host and not await self._osu_prepatch_snapshot(n, run, item):
                 run["done"] += 1
                 self._osu_save()
                 logger.error("OS-UPDATE: %s → not patched (%s)", n["label"],
                              (item or {}).get("cause") or "pre-patch snapshot failed")
+                continue
+            if _is_clustered_pve(n) and item is not None:
+                actor = (_AUTOREBOOT_ACTOR if run.get("actor") == _AUTOPATCH_ACTOR
+                         else run.get("actor") or _AUTOREBOOT_ACTOR)
+                item["status"] = "rebooting"
+                item["auto_reboot"], stop, item["reboot_state"] = \
+                    await self._osu_cluster_reboot(n, run, actor, apply_item=item)
+                item["status"] = "done" if item.get("apply_succeeded") else "failed"
+                if not item.get("apply_succeeded") and not item.get("message"):
+                    item["message"] = item["cause"] = item["auto_reboot"]
+                item.pop("apply_succeeded", None)
+                if item["auto_reboot"].startswith("rebooted"):
+                    item["reboot_required"] = False
+                run["done"] += 1
+                if stop:
+                    run["cancel_requested"] = True
+                self._osu_save()
                 continue
             # Mark it applying.
             run["current"] = n["label"]
@@ -1825,18 +1859,103 @@ class HubOsUpdatesMixin:
 
     async def _osu_maintenance(self, n: Dict[str, Any], action: str) -> Dict[str, Any]:
         """HA maintenance mode on a Proxmox host agent: enable/disable/status."""
+        wire_action = (f"enable-preflight:{n['_preflight_id']}"
+                       if action == "enable" and n.get("_preflight_id") else action)
         try:
             return _unwrap(await self.request_response(
                 n["spoke_id"], "AGENT_OS_MAINTENANCE",
-                {"agent_id": n.get("agent_id") or n["id"], "action": action},
+                {"agent_id": n.get("agent_id") or n["id"], "action": wire_action},
                 timeout=_REBOOT_TIMEOUT_S))
         except Exception as exc:  # noqa: BLE001
             d = {"status": "ERROR", "message": str(exc)}
-            if action == "enable":
+            if action == "enable" or action.startswith("enable-preflight:"):
                 # A request that raised is not proof that the enable was never sent or never ran
                 # on the agent, so the enable is marked uncertain like a timeout.
                 d["maintenance_maybe_enabled"] = True
             return d
+
+    async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]) -> str:
+        """Wait for cluster locks on their owning agents before entering maintenance."""
+        from access import same_tenant, spoke_owner_tenant
+
+        info = n.get("pve_cluster") or {}
+        cluster, node, count = info.get("name"), info.get("node"), info.get("nodes")
+        peers = [p for p in self.osu_snapshot()["nodes"]
+                 if p.get("kind") == "agent" and p.get("spoke_id") == n.get("spoke_id")
+                 and (p.get("pve_cluster") or {}).get("name") == cluster]
+        names = [(p.get("pve_cluster") or {}).get("node") for p in peers]
+        if (not cluster or not node or type(count) is not int or count < 2
+                or len(peers) != count or len(set(names)) != count or node not in names
+                or any(not isinstance(name, str) or not name for name in names)
+                or any(_MAINT_PREFLIGHT_FEATURE not in (p.get("features") or []) for p in peers)):
+            raise RuntimeError("every cluster node needs a connected, updated Proxmox agent")
+        owner = spoke_owner_tenant(self, n.get("spoke_id"))
+
+        def check_scope() -> None:
+            """Recheck ownership before every preflight operation or unlock grant."""
+            current = spoke_owner_tenant(self, n.get("spoke_id"))
+            if (not owner or not current or not same_tenant(owner, current)
+                    or any(not same_tenant(self._osu_node_tenant_id(peer), owner) for peer in peers)):
+                raise RuntimeError("cluster lock preflight requires a dedicated, same-tenant spoke and agents")
+
+        check_scope()
+        expected = sorted(names)
+        request_id = uuid.uuid4().hex
+        completed = False
+
+        async def command_all(action: str) -> List[Dict[str, Any]]:
+            """Ask every agent concurrently so the preflight leases stay fresh."""
+            if not action.startswith("preflight-cancel:"):
+                check_scope()
+            return await asyncio.gather(*(self._osu_maintenance(p, action) for p in peers))
+
+        def validate(replies: List[Dict[str, Any]]) -> bool:
+            """Refuse a failed, stale, cross-cluster or malformed response."""
+            for peer, reply in zip(peers, replies):
+                if (not isinstance(reply, dict) or reply.get("status") != "SUCCESS"
+                        or reply.get("preflight") not in ("running", "ready", "unlock-required")
+                        or reply.get("cluster") != cluster
+                        or reply.get("node") != (peer.get("pve_cluster") or {}).get("node")
+                        or reply.get("nodes") != expected):
+                    raise RuntimeError(f"maintenance preflight failed on {peer.get('label')}: "
+                                       f"{reply.get('message', 'invalid response') if isinstance(reply, dict) else 'no response'}")
+            return all(reply["preflight"] == "ready" for reply in replies)
+
+        try:
+            run["current"] = f"{n['label']} — waiting for VM locks and backup tasks"
+            self._osu_save()
+            deadline = time.monotonic() + _MAINT_PREFLIGHT_TIMEOUT_S
+            replies = await command_all(f"preflight-start:{request_id}")
+            ready = validate(replies)
+            while not ready:
+                if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
+                    raise RuntimeError("maintenance preflight cancelled or window ended")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("maintenance preflight timed out")
+                pending = [peer for peer, reply in zip(peers, replies)
+                           if reply["preflight"] == "unlock-required"]
+                if pending:
+                    check_scope()
+                    grants = await asyncio.gather(*(
+                        self._osu_maintenance(peer, f"preflight-unlock:{request_id}")
+                        for peer in pending))
+                    if any(not isinstance(grant, dict) or grant.get("status") != "SUCCESS"
+                           for grant in grants):
+                        raise RuntimeError("maintenance unlock authorization failed")
+                await asyncio.sleep(_MAINT_POLL_S)
+                replies = await command_all(f"preflight-status:{request_id}")
+                ready = validate(replies)
+            if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
+                raise RuntimeError("maintenance preflight cancelled or window ended")
+            completed = True
+            return request_id
+        finally:
+            if not completed:
+                replies = await command_all(f"preflight-cancel:{request_id}")
+                for peer, reply in zip(peers, replies):
+                    if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
+                        logger.warning("OS-UPDATE: %s preflight cancellation unconfirmed: %s",
+                                       peer.get("label"), reply)
 
     async def _osu_leave_maintenance(self, n: Dict[str, Any]) -> "tuple[bool, str]":
         """Turn maintenance mode off after a failed cluster reboot. Returns
@@ -1851,7 +1970,9 @@ class HubOsUpdatesMixin:
         return False, f"maintenance mode NOT cleared: {msg}"
 
     async def _osu_cluster_reboot(self, n: Dict[str, Any], run: Dict[str, Any],
-                                  actor: str = _AUTOREBOOT_ACTOR) -> "tuple[str, bool, str]":
+                                  actor: str = _AUTOREBOOT_ACTOR, *,
+                                  apply_item: Optional[Dict[str, Any]] = None
+                                  ) -> "tuple[str, bool, str]":
         """``_osu_cluster_reboot_steps`` that never raises: an unexpected error must
         not escape and leave the run "running" forever. It can strike while an enable,
         drain or reboot is still running on the agent, so the node is never handed back
@@ -1860,16 +1981,22 @@ class HubOsUpdatesMixin:
         only says in the text whether the reboot command had been sent."""
         reached = {"reboot": False}
         try:
-            return await self._osu_cluster_reboot_steps(n, run, actor, reached)
+            return await self._osu_cluster_reboot_steps(n, run, actor, reached, apply_item=apply_item)
         except Exception as exc:  # noqa: BLE001
             logger.exception("OS-UPDATE: %s cluster reboot failed unexpectedly", n["label"])
+            if apply_item is not None and "apply_succeeded" not in apply_item:
+                apply_item.update(message=str(exc), cause=str(exc), apply_succeeded=False)
+            if apply_item is not None and not reached.get("maintenance"):
+                return (f"failed: preflight or snapshot: {exc} — not patched, rest of the run stopped",
+                        True, _REBOOT_NOT_STARTED)
             sent = "reboot command sent" if reached["reboot"] else "reboot command not yet sent"
             return (f"failed: unexpected error: {exc} — {sent}, not handed back, maintenance "
                     "mode may still be on, operator reconciliation required, rest of the run "
                     "stopped"), True, _REBOOT_DRAINED
 
     async def _osu_cluster_reboot_steps(self, n: Dict[str, Any], run: Dict[str, Any],
-                                        actor: str, reached: Dict[str, bool]
+                                        actor: str, reached: Dict[str, bool], *,
+                                        apply_item: Optional[Dict[str, Any]] = None
                                         ) -> "tuple[str, bool, str]":
         """Maintenance mode -> wait for HA guests to leave -> reboot -> wait
         until the node is back without a pending reboot -> maintenance off.
@@ -1878,6 +2005,18 @@ class HubOsUpdatesMixin:
         reboot state)``; the states are listed at ``_REBOOT_OK``."""
         # Show progress and log.
         key, label = f"{n['kind']}:{n['id']}", n["label"]
+        preflight_id = await self._osu_preflight_cluster(n, run) if apply_item is not None else ""
+        if preflight_id:
+            n = {**n, "_preflight_id": preflight_id}
+            preflight_completed = time.monotonic()
+            if not await self._osu_prepatch_snapshot(n, run, apply_item):
+                return "failed: pre-patch snapshot failed", False, _REBOOT_NOT_STARTED
+            if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
+                return "failed: update cancelled before maintenance", True, _REBOOT_NOT_STARTED
+            if time.monotonic() - preflight_completed > 45:
+                status = await self._osu_maintenance(n, f"preflight-status:{preflight_id}")
+                if status.get("status") != "SUCCESS" or status.get("preflight") != "ready":
+                    raise RuntimeError("maintenance preflight is no longer ready")
         run["current"] = f"{label} — entering maintenance mode"
         self._osu_save()
         logger.info("OS-UPDATE: %s (Proxmox %s) → maintenance mode before reboot by %s",
@@ -1888,6 +2027,8 @@ class HubOsUpdatesMixin:
         # outcome is reconciled durably, fail closed and stop the run. Only the hub's own skip
         # (updating AND draining, nothing sent) and a definitive refusal are safe to report
         # as not started.
+        if apply_item is not None:
+            reached["maintenance"] = True
         r = await self._osu_maintenance(n, "enable")
         if r.get("status") != "SUCCESS":
             if r.get("updating") and r.get("draining"):
@@ -1908,7 +2049,8 @@ class HubOsUpdatesMixin:
             return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
         # A SUCCESS without trustworthy guest state is not proof that the drain finished: guests may
         # already be migrating or stopping. Never disable or reboot on it; stop and reconcile.
-        if not _maint_state_ok(r):
+        if not _maint_state_ok(r) or (apply_item is not None
+                                      and not isinstance(r.get("maintenance"), bool)):
             logger.error("OS-UPDATE: %s maintenance mode reply is malformed, not rebooted, not "
                          "handed back; operator reconciliation required", label)
             return ("failed: maintenance mode: malformed reply — not rebooted, not handed back; "
@@ -1917,7 +2059,7 @@ class HubOsUpdatesMixin:
         # Wait for HA guests to move off, with a time limit.
         deadline = time.time() + _MAINT_MIGRATE_TIMEOUT_S
         guests = r["ha_guests"] + r["local_guests"]
-        while guests or r["draining"]:
+        while guests or r["draining"] or (apply_item is not None and r.get("maintenance") is not True):
             if time.time() > deadline:
                 # A migration may still be in flight: a disable could race it, so the node
                 # stays in maintenance mode and the run stops.
@@ -1930,7 +2072,8 @@ class HubOsUpdatesMixin:
             run["current"] = f"{label} — moving/shutting down {len(guests)} guest(s)"
             await asyncio.sleep(_MAINT_POLL_S)
             r = await self._osu_maintenance(n, "status")
-            if not _maint_state_ok(r):
+            if not _maint_state_ok(r) or (apply_item is not None
+                                          and not isinstance(r.get("maintenance"), bool)):
                 # ERROR, or a SUCCESS without trustworthy guest state: stop waiting. Never reboot
                 # on it, and never hand the node back: the reply may hide a migration still running.
                 cause = ("malformed reply" if r.get("status") == "SUCCESS"
@@ -1943,6 +2086,44 @@ class HubOsUpdatesMixin:
                         "operator reconciliation required, rest of the run stopped"), True, \
                     _REBOOT_DRAINED
             guests = r["ha_guests"] + r["local_guests"]
+        if apply_item is not None:
+            if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
+                cleared, message = await self._osu_leave_maintenance(n)
+                apply_item.update(message="update cancelled before patching", cause=message)
+                return f"failed: update cancelled — {message}", not cleared, \
+                    _REBOOT_NOT_STARTED if cleared else _REBOOT_DRAINED
+            run["current"] = f"{label} — applying updates"
+            apply_item["status"] = "applying"
+            self._osu_save()
+            try:
+                result = await self._osu_apply_one(n)
+            except Exception as exc:  # noqa: BLE001 — outcome may be unknown
+                result = {"status": "ERROR", "message": str(exc)}
+            if not isinstance(result, dict):
+                result = {"status": "ERROR", "message": "invalid update reply"}
+            ok = result.get("status") == "SUCCESS"
+            apply_item.update(apply_succeeded=ok, applied=result.get("applied"),
+                              remaining=result.get("remaining"),
+                              skipped_packages=result.get("skipped") or [],
+                              reboot_required=bool(result.get("reboot_required")),
+                              message=result.get("message", ""),
+                              cause="" if ok else self._osu_failure_cause(n, result.get("message", "")))
+            if not ok:
+                return ("failed: patch outcome not confirmed — left in maintenance mode, "
+                        "rest of the run stopped"), True, _REBOOT_DRAINED
+            if type(result.get("reboot_required")) is not bool:
+                return ("failed: reboot requirement unknown — left in maintenance mode, "
+                        "rest of the run stopped"), True, _REBOOT_DRAINED
+            if run.get("cancel_requested"):
+                return ("failed: update cancelled after patching — left in maintenance mode, "
+                        "rest of the run stopped"), True, _REBOOT_DRAINED
+            if not result["reboot_required"] or key not in (run.get("reboot_after") or []):
+                cleared, message = await self._osu_leave_maintenance(n)
+                result_text = "not needed" if not result["reboot_required"] else "not rebooted: not requested"
+                return (result_text if cleared else f"failed: {message}"), not cleared, \
+                    _REBOOT_OK if cleared else _REBOOT_DRAINED
+            apply_item["status"] = "rebooting"
+            self._osu_save()
         # A node that advertises reboot-boot-id is confirmed by its boot ID. Read it now, while the
         # node is drained, and refuse to reboot unless the node is still eligible, still advertises
         # the capability, and reports a valid ID. Nothing has been sent yet, but the node is

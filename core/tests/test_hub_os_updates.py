@@ -984,11 +984,16 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     import hub_os_updates as hou
     for name in ("_MAINT_POLL_S", "_REBOOT_GRACE_S"):
         monkeypatch.setattr(hou, name, 0)
-    feats = ("reboot", "maintenance")
+    feats = ("reboot", "maintenance", "maintenance-preflight-v1")
     nodes = [{**_node("agent", a, features=feats), "spoke_id": "sp", "agent_id": a,
               "pve_cluster": {"name": "lab", "node": a, "nodes": 2}} for a in ("pve1", "pve2")]
     hub, events = _autoreboot_hub({"pve1": 1, "pve2": 1})
+    hub.state.system_state["module_metadata"]["sp"] = {"tenant_id": "tenant-a"}
     hub.osu_snapshot = lambda: {"nodes": nodes}
+    async def _preflight(_node, _run):
+        return "1" * 32
+
+    hub._osu_preflight_cluster = _preflight
     apply_one = hub._osu_apply_one
 
     async def _apply(n):
@@ -998,9 +1003,15 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     polls = list(guests_polls)
 
     async def _maint(n, action):
+        if action.startswith("preflight-"):
+            return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
+                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+        if action.startswith("enable-preflight:"):
+            action = "enable"
         events.append(("maint", n["id"], action))
         guests = polls.pop(0) if action != "disable" and polls else []
-        return {"status": "SUCCESS", "ha_guests": guests, "local_guests": [], "draining": False}
+        return {"status": "SUCCESS", "maintenance": action != "disable",
+                "ha_guests": guests, "local_guests": [], "draining": False}
     hub._osu_maintenance = _maint
     checks = {"n": 0}
 
@@ -1013,6 +1024,151 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
 
 
 @pytest.mark.asyncio
+async def test_cluster_patch_waits_for_every_agent_preflight(monkeypatch):
+    """No host enters maintenance or patches while a cluster lock wait is running."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    release = asyncio.Event()
+    maint = hub._osu_maintenance
+
+    async def preflight(n, action):
+        if action.startswith("preflight-"):
+            events.append(("preflight", n["id"], action.split(":")[0]))
+            return {"status": "SUCCESS", "preflight": "ready" if release.is_set() else "running",
+                    "cluster": "lab", "node": n["id"], "nodes": ["pve1", "pve2"]}
+        return await maint(n, action)
+
+    hub._osu_maintenance = preflight
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(5):
+        await _drain()
+    assert {event[1] for event in events if event[0] == "preflight"} == {"pve1", "pve2"}
+    assert not any(event[0] in ("apply", "maint", "reboot") for event in events)
+    release.set()
+    for _ in range(10):
+        await _drain()
+    operations = [event for event in events if event[0] != "preflight"]
+    assert operations == [("maint", "pve1", "enable"), ("apply", "pve1"),
+                          ("reboot", "pve1", "auto-reboot"), ("maint", "pve1", "disable")]
+
+
+@pytest.mark.asyncio
+async def test_cluster_patch_refuses_an_outdated_peer_before_patching(monkeypatch):
+    """A missing peer capability cannot silently bypass the lock check."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = hub.osu_snapshot()["nodes"]
+    nodes[1]["features"] = ["reboot", "maintenance"]
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(5):
+        await _drain()
+    assert events == []
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["status"] == "failed"
+    assert "updated Proxmox agent" in item["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_tenant", ["tenant-b", "shared"])
+async def test_cluster_preflight_refuses_other_tenant_or_shared_nodes(monkeypatch, peer_tenant):
+    """Cluster-wide unlocks cannot cross a tenant boundary or use a shared spoke."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    if peer_tenant == "shared":
+        hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "shared"
+    else:
+        hub.state.system_state["agent_config"] = {
+            "pve2": {"client_simulation": {"tenant_id": peer_tenant}}}
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(5):
+        await _drain()
+    assert events == []
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["status"] == "failed"
+    assert "same-tenant" in item["message"]
+
+
+@pytest.mark.asyncio
+async def test_cluster_preflight_peer_error_cancels_waits_without_patching(monkeypatch):
+    """A failed peer lock check cancels all waits and leaves the hosts untouched."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+
+    async def preflight(n, action):
+        events.append((n["id"], action.split(":")[0]))
+        if action.startswith("preflight-cancel:"):
+            return {"status": "SUCCESS", "preflight": "cancelling"}
+        if n["id"] == "pve2":
+            return {"status": "ERROR", "message": "lock read failed"}
+        return {"status": "SUCCESS", "preflight": "running", "cluster": "lab",
+                "node": n["id"], "nodes": ["pve1", "pve2"]}
+
+    hub._osu_maintenance = preflight
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(5):
+        await _drain()
+    assert sorted(events) == [("pve1", "preflight-cancel"), ("pve1", "preflight-start"),
+                              ("pve2", "preflight-cancel"), ("pve2", "preflight-start")]
+    assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant_changes", [False, True])
+async def test_expired_lock_grant_rechecks_tenant_ownership(monkeypatch, tenant_changes):
+    """Only the still-authorized owning agent receives an expired-lock grant."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    maint = hub._osu_maintenance
+    granted = []
+
+    async def preflight(n, action):
+        if action.startswith("preflight-cancel:"):
+            return {"status": "SUCCESS", "preflight": "cancelling"}
+        if action.startswith("preflight-unlock:"):
+            granted.append(n["id"])
+        if action.startswith("preflight-"):
+            if tenant_changes and n["id"] == "pve2":
+                hub.state.system_state["agent_config"] = {
+                    "pve1": {"client_simulation": {"tenant_id": "tenant-b"}}}
+            status = "unlock-required" if n["id"] == "pve1" and not granted else "ready"
+            return {"status": "SUCCESS", "preflight": status, "cluster": "lab",
+                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+        return await maint(n, action)
+
+    hub._osu_maintenance = preflight
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(10):
+        await _drain()
+    if tenant_changes:
+        assert granted == [] and events == []
+        assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+    else:
+        assert granted == ["pve1"]
+        assert ("apply", "pve1") in events
+
+
+@pytest.mark.asyncio
+async def test_cluster_patch_failure_keeps_node_drained_and_stops_roll(monkeypatch):
+    """An uncertain package operation must not race a hand-back or another node."""
+    hub, events = _cluster_hub(monkeypatch, [[], []])
+
+    async def failed_apply(n):
+        events.append(("apply", n["id"]))
+        return {"status": "ERROR", "message": "update timed out"}
+
+    hub._osu_apply_one = failed_apply
+    await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
+                              reboot_after=["agent:pve1", "agent:pve2"])
+    for _ in range(8):
+        await _drain()
+    assert events == [("maint", "pve1", "enable"), ("apply", "pve1")]
+    first, second = hub._osu_state()["run"]["items"]
+    assert first["status"] == "failed" and first["reboot_state"] == "drained"
+    assert second["status"] == "skipped"
+
+
+@pytest.mark.asyncio
 async def test_cluster_node_reboots_in_maintenance_mode_one_at_a_time(monkeypatch):
     hub, events = _cluster_hub(monkeypatch, [["vm:100"], ["vm:100"], [], [], []], back_after=2)
     await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
@@ -1021,9 +1177,10 @@ async def test_cluster_node_reboots_in_maintenance_mode_one_at_a_time(monkeypatc
         await _drain()
     # pve1 is fully back and out of maintenance before pve2 is even patched.
     assert events == [
-        ("apply", "pve1"), ("maint", "pve1", "enable"), ("maint", "pve1", "status"),
-        ("maint", "pve1", "status"), ("reboot", "pve1", "auto-reboot"), ("maint", "pve1", "disable"),
-        ("apply", "pve2"), ("maint", "pve2", "enable"), ("reboot", "pve2", "auto-reboot"),
+        ("maint", "pve1", "enable"), ("maint", "pve1", "status"),
+        ("maint", "pve1", "status"), ("apply", "pve1"), ("reboot", "pve1", "auto-reboot"),
+        ("maint", "pve1", "disable"),
+        ("maint", "pve2", "enable"), ("apply", "pve2"), ("reboot", "pve2", "auto-reboot"),
         ("maint", "pve2", "disable")]
     assert {i["auto_reboot"] for i in hub._osu_state()["run"]["items"]} == \
         {"rebooted (cluster maintenance mode)"}
@@ -1118,7 +1275,7 @@ async def test_cluster_node_without_pending_reboot_is_left_alone(monkeypatch):
     hub, events = _cluster_hub(monkeypatch, [], reboot_required=False)
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
     await _drain()
-    assert events == [("apply", "pve1")]
+    assert events == [("maint", "pve1", "enable"), ("apply", "pve1"), ("maint", "pve1", "disable")]
     assert hub._osu_state()["run"]["items"][0]["auto_reboot"] == "not needed"
 
 
@@ -1215,7 +1372,8 @@ async def test_cluster_reboot_failure_does_not_claim_maintenance_cleared_when_it
     async def _maint(n, action):
         if action == "disable":
             return {"status": "ERROR", "message": "pmxcfs busy"}
-        return {"status": "SUCCESS", "ha_guests": ["vm:100"] if failure == "drain" else [],
+        return {"status": "SUCCESS", "maintenance": True,
+                "ha_guests": ["vm:100"] if failure == "drain" else [],
                 "local_guests": [], "draining": False}
 
     async def _bad_reboot(n, actor):
@@ -1388,7 +1546,8 @@ async def test_unexpected_exception_never_triggers_a_disable(monkeypatch, where)
         if action == "status" and where == "drain":
             raise RuntimeError("status exploded")
         guests = ["vm:100"] if where == "drain" else []
-        return {"status": "SUCCESS", "ha_guests": guests, "local_guests": [], "draining": False}
+        return {"status": "SUCCESS", "maintenance": True,
+                "ha_guests": guests, "local_guests": [], "draining": False}
 
     async def _boom(n, actor):
         raise RuntimeError("reboot exploded")
@@ -1454,7 +1613,7 @@ async def test_manual_deploy_to_a_cluster_node_uses_maintenance_mode(monkeypatch
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], actor="alice")  # no reboot_after
     for _ in range(5):
         await _drain()
-    assert events == [("apply", "pve1"), ("maint", "pve1", "enable"),
+    assert events == [("maint", "pve1", "enable"), ("apply", "pve1"),
                       ("reboot", "pve1", "alice"), ("maint", "pve1", "disable")]
 
 
@@ -1683,6 +1842,9 @@ class _StepClock:
 
     def time(self):
         self.now += 1.0
+        return self.now
+
+    def monotonic(self):
         return self.now
 
     def sleep(self, _seconds):
@@ -1954,10 +2116,10 @@ def _real_requests_hub(monkeypatch, reboot=None, enable_raises=False):
             if isinstance(reboot, Exception):
                 raise reboot
             return reboot
-        if enable_raises and cmd == "AGENT_OS_MAINTENANCE" and data.get("action") == "enable":
+        if enable_raises and cmd == "AGENT_OS_MAINTENANCE" and data.get("action", "").startswith("enable"):
             raise RuntimeError("socket gone")
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
-                                     "draining": False}}}
+                                     "draining": False, "maintenance": True}}}
     hub.request_response = _request
     return hub, sent
 
@@ -2052,12 +2214,12 @@ async def test_a_request_skipped_for_an_updating_spoke_reads_as_not_sent(monkeyp
     async def _request(target, cmd, data, timeout=None):
         action = data.get("action", "")
         sent.append((cmd, action))
-        skip = (action == "enable") if skipped == "enable" else (cmd == "AGENT_OS_REBOOT")
+        skip = action.startswith("enable") if skipped == "enable" else (cmd == "AGENT_OS_REBOOT")
         if skip:
             return {"status": "ERROR", "message": "Timed out waiting for spoke response",
                     "updating": True, "draining": True}
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
-                                     "draining": False}}}
+                                     "draining": False, "maintenance": True}}}
     hub.request_response = _request
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
     for _ in range(8):
@@ -2065,7 +2227,7 @@ async def test_a_request_skipped_for_an_updating_spoke_reads_as_not_sent(monkeyp
     item = hub._osu_state()["run"]["items"][0]
     assert item["reboot_state"] == "not_started"
     assert "nothing was sent" in item["auto_reboot"] and "Timed out" not in item["auto_reboot"]
-    assert sent == [("AGENT_OS_MAINTENANCE", "enable")] + (
+    assert sent == [("AGENT_OS_MAINTENANCE", f"enable-preflight:{'1' * 32}")] + (
         [] if skipped == "enable" else [("AGENT_OS_REBOOT", ""), ("AGENT_OS_MAINTENANCE", "disable")])
 
 
