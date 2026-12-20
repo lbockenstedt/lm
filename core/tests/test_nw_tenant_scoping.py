@@ -23,6 +23,7 @@ cannot run under the local 3.9 interpreter). Locks in:
   * POST /api/nw/{id}/config — admin-only; relays to the record's spoke.
 """
 import asyncio
+import ipaddress
 import time
 
 import pytest
@@ -1409,6 +1410,42 @@ def test_excluded_subnet_never_reaches_gateway_or_host_sweep(monkeypatch, tmp_pa
     assert not any(cmd == "NW_SCAN" for _, cmd, _ in hub.calls)
     sent = [ip for _, cmd, data in hub.calls if cmd == "NW_PING_SWEEP" for ip in data["targets"]]
     assert "10.9.2.1" in sent and not any(ip.startswith("10.9.1.") for ip in sent)
+
+
+def test_gateway_never_allocates_partial_exclusions(monkeypatch, tmp_path):
+    """A gateway outside a denied subrange must not allocate the containing /24."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
+                         gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
+    gc["nw_tenant_cfg"] = {"acme": {"scan": {"exclusions": [{"cidr": "10.9.1.128/25"}]}}}
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["added"] == 0
+    assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
+
+
+def test_gateway_rejects_foreign_nested_prefix(monkeypatch, tmp_path):
+    """The host ownership decision also applies to the whole allocated prefix."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
+                         gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
+    async def networks(_hub):
+        return {"acme": [ipaddress.ip_network("10.9.0.0/22")],
+                "other": [ipaddress.ip_network("10.9.1.128/25")]}
+    monkeypatch.setattr(access_mod, "_tenant_networks", networks)
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["added"] == 0
+    assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
+
+
+def test_gateway_all_answered_guard_uses_original_batch_size(monkeypatch, tmp_path):
+    """A wide sweep remains guarded when exclusions leave fewer than 32 blocks."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: targets,
+                         gateway_done=False, prefix_list=("10.9.0.0/16",))
+    gc["nw_tenant_cfg"] = {"acme": {"scan": {"exclusions": [
+        {"cidr": "10.9.0.0/17"}, {"cidr": "10.9.128.0/18"},
+        {"cidr": "10.9.192.0/19"}, {"cidr": "10.9.224.0/20"}]}}}
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["added"] == 0
+    assert "ignored as not real" in gc["nw_gw_sweep"]["acme"]["last_error"]
+    assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
 
 
 def test_sweep_probes_at_most_1024_responders_and_resumes_after_the_last(monkeypatch, tmp_path):
