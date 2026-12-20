@@ -1338,13 +1338,17 @@ function initView(viewId, subView) {
     }
 }
 
-// Populate the configured-firewalls list (once) and render the aggregated
+// Refresh the tenant's configured-firewalls list and render the aggregated
 // table. The Firewalls page shows every firewall's data in one view — there is
 // no single-firewall selector anymore.
 async function _ensureFirewalls() {
-    if (_opnFirewalls.length > 0) return _opnFirewalls;
     try {
-        _opnFirewalls = await loadFirewalls();
+        const tenant = currentTenant;
+        const inventory = await loadFirewalls();
+        if (tenant !== currentTenant) return [];
+        // The add/impairment dialogs consume this list as writable targets.
+        _opnFirewalls = inventory.filter(fw => !isSnmpFirewall(fw));
+        return inventory;
     } catch (e) {
         _opnFirewalls = [];
     }

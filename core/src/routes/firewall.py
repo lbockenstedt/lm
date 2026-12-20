@@ -1,6 +1,7 @@
 """Firewall (OPNsense) data + rule/alias/NAT/DNS CRUD routes."""
 # asyncio for background/parallel work; access for tenant checks; instance_vault for stored secrets.
 import asyncio
+import ipaddress
 import time
 import access
 import instance_vault
@@ -14,9 +15,11 @@ from static_ip_reservations import is_unknown_command
 from storage_perf import merge_rows
 from warm_cache import CacheJob
 
-# Firewall read endpoints → OPNsense spoke command. Only OPNsense has a spoke;
-# the UI model dropdown also offers pfsense/juniper/fortigate, which fall back
-# to this command set (the former JUNIPER_GET_* map had no handler — removed).
+# These models use an explicitly bound LM Agent, never an OPNsense spoke.
+SNMP_MODELS = {"pfsense", "juniper"}
+SNMP_NS = "fw_snmp"
+
+# Firewall read endpoints → OPNsense spoke command.
 FW_READ_CMDS = {
     "rules": "OPNSENSE_GET_ALL_RULES",
     "interfaces": "GET_INTERFACE_STATUS",
@@ -39,6 +42,138 @@ def _fw_record(hub, firewall_id):
 def _fw_name(hub, firewall_id):
     """The firewall's name for log lines (its id when it has none)."""
     return (_fw_record(hub, firewall_id) or {}).get("name") or firewall_id
+
+
+def public_firewall(row):
+    """Both setup lists must return credential presence, not inline values."""
+    public = dict(row)
+    for field in ("api_key", "api_secret"):
+        public[field + "_set"] = bool(public.pop(field, None) or row.get("vault_credential"))
+    return public
+
+
+def keep_blank_credentials(changes):
+    """A masked edit form cannot distinguish absent credentials from unchanged ones."""
+    for field in ("api_key", "api_secret"):
+        if not changes.get(field):
+            changes.pop(field, None)
+
+
+def snmp_visible(sess, request, fw):
+    """Unfiltered interface details require a full read in the active tenant."""
+    tenant = fw.get("tenant_id")
+    selected = access.request_effective_tenant(sess, request) or (sess or {}).get("user", {}).get("tenant_id")
+    return (access.read_scope(sess, tenant) == "full"
+            and (access.same_tenant(selected, tenant) if selected else access.tenant_is_shared(tenant)))
+
+
+def _snmp_keys(resolved):
+    """Use an automation-readable vault API pair as auth and privacy passphrases."""
+    keys = (resolved.get("api_key"), resolved.get("api_secret"))
+    if not all(isinstance(k, str) and len(k) >= 8 for k in keys):
+        raise HTTPException(400, "Select a vault pair with two SNMPv3 passphrases (8+ characters).")
+    return keys
+
+
+def _snmp_agent(hub, fw, *, online=False):
+    """Recheck approval, type and ownership before sending any vault material."""
+    sid = fw.get("snmp_agent_id")
+    if not isinstance(sid, str) or not sid:
+        raise HTTPException(400, "Select the local LM Agent for this firewall.")
+    sid = hub._primary_key(sid)
+    meta = hub.state.system_state.get("module_metadata", {}).get(sid, {})
+    if (not hub.approved_modules.get(sid) or meta.get("revoked")
+            or hub.state.is_module_decommissioned(sid)
+            or (hub.spoke_module_types.get(sid) or meta.get("module_type") or meta.get("type")) != "agent"
+            or not meta.get("tenant_id") or not access.same_tenant(meta["tenant_id"], fw["tenant_id"])):
+        raise HTTPException(403, "Select an approved LM Agent in the firewall tenant.")
+    if online and sid not in hub.active_connections:
+        raise HTTPException(503, "The selected LM Agent is disconnected.")
+    return sid
+
+
+async def _snmp_record(hub, sess, source, firewall_id):
+    """Allow only explicitly configured, tenant-owned, vault-backed endpoints."""
+    try:
+        addr = ipaddress.IPv4Address(str(source.get("host", "")).strip())
+        port = int(str(source.get("port", 161)))
+    except ValueError:
+        raise HTTPException(400, "Enter a firewall IPv4 address and UDP port.") from None
+    if (addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved
+            or addr.is_unspecified or not 1 <= port <= 65535):
+        raise HTTPException(400, "Invalid firewall address or UDP port.")
+    # Do not accept arbitrary fields, client-assigned IDs or inline credentials.
+    user = str(source.get("snmp_user") or "").strip()
+    tenant = str(source.get("tenant_id") or "").strip()
+    ref = source.get("vault_credential")
+    if not 1 <= len(user.encode()) <= 32 or not tenant or not hub.state.get_tenant(tenant):
+        raise HTTPException(400, "Select a tenant and enter a valid SNMPv3 username.")
+    if not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and ref[k].strip()
+                                            for k in ("bucket", "name")):
+        raise HTTPException(400, "SNMPv3 requires a Credential Vault pair.")
+    if not access.same_tenant(ref["bucket"], tenant):
+        raise HTTPException(400, "Select a credential from the firewall tenant's vault.")
+    agent = _snmp_agent(hub, source)
+    record = {"id": firewall_id, "name": source["name"], "model": source["model"],
+              "snmp_agent_id": agent,
+              "tenant_id": tenant, "host": str(addr), "port": port, "snmp_user": user,
+              "vault_credential": {k: ref[k] for k in ("bucket", "name")},
+              "snmp_revision": str(uuid.uuid4())}
+    try:
+        await instance_vault.validate_ref(hub, record, sess, is_admin=True, storage_key="firewalls")
+        instance_vault.strip_inline_secrets(record, "firewalls")
+        resolved = await instance_vault.overlay(hub, record, "firewalls")
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, "Check the automation-readable firewall vault pair.") from None
+    _snmp_keys(resolved)
+    return record
+
+
+async def _agent_snapshot(hub, fw):
+    """Send a live request only to the selected base agent; never queue secrets."""
+    sid = _snmp_agent(hub, fw, online=True)
+    keys = _snmp_keys(await instance_vault.overlay(hub, fw, "firewalls"))
+    if (_fw_record(hub, fw["id"]) is not fw or _snmp_agent(hub, fw, online=True) != sid):
+        raise HTTPException(409, "Firewall binding changed.")
+    payload = {k: fw[k] for k in ("host", "port", "snmp_user")}
+    payload.update(api_key=keys[0], api_secret=keys[1])
+    reply = access.unwrap_spoke(await hub.request_response(sid, "AGENT_FIREWALL_SNMP", payload, timeout=30))
+    if is_unknown_command(reply):
+        raise HTTPException(502, "Update the selected LM Agent for firewall SNMPv3 support.")
+    data = reply.get("data") if isinstance(reply, dict) and reply.get("status") == "SUCCESS" else None
+    if not isinstance(data, dict) or not isinstance(data.get("interfaces"), list):
+        raise HTTPException(502, "LM Agent SNMPv3 query failed. Check connectivity and credentials.")
+    # Only telemetry is cacheable, even if a peer echoes request fields.
+    result = {k: data.get(k) for k in ("hostname", "version", "uptime", "truncated")}
+    if not any(result[k] for k in ("hostname", "version", "uptime")):
+        raise HTTPException(502, "LM Agent returned no firewall identity or uptime.")
+    result["interfaces"] = [{k: row[k] for k in ("index", "description", "status", "mtu") if k in row}
+                            for row in data["interfaces"][:256]]
+    return result
+
+
+def _snmp_job(hub, fw):
+    """Share one snapshot across tabs; never reuse an old address or tenant's data."""
+    revision = fw["snmp_revision"]
+
+    async def fetch():
+        """Resolve passwords at poll time only; never persist them in the cache."""
+        if (_fw_record(hub, fw["id"]) or {}).get("snmp_revision") != revision:
+            raise HTTPException(409, "Firewall configuration changed.")
+        try:
+            async with asyncio.timeout(40):
+                data = await _agent_snapshot(hub, fw)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Firewall SNMP read failed (%s)", type(exc).__name__)
+            raise HTTPException(502, "SNMPv3 read failed; check reachability and vault settings.") from None
+        if (_fw_record(hub, fw["id"]) or {}).get("snmp_revision") != revision:
+            raise HTTPException(409, "Firewall configuration changed.")
+        return data
+
+    return CacheJob(SNMP_NS, revision, fetch, (fw["tenant_id"],), lane=fw["snmp_agent_id"],
+                    refresh_s=300, min_interval_s=60)
 
 
 def _spoke_reply(result):
@@ -65,6 +200,8 @@ def fw_cache_job(hub, firewall_id: str, endpoint: str) -> CacheJob:
         fw = _fw_record(hub, firewall_id)
         if not fw:
             raise HTTPException(status_code=404, detail="Firewall not found")
+        if fw.get("model") in SNMP_MODELS:
+            raise HTTPException(405, "This firewall is SNMP read-only.")
         spoke_id = fw.get("spoke_id")
         if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
             raise HTTPException(status_code=503, detail=f"Firewall spoke {spoke_id} not connected")
@@ -97,7 +234,10 @@ def fw_cache_feed(hub):
     """Feed: the five list modules for every configured firewall."""
     # Each list module of each firewall that has an id.
     for fw in hub.state.system_state.get("global_config", {}).get("firewalls", []) or []:
-        if fw.get("id"):
+        if fw.get("model") in SNMP_MODELS:
+            if fw.get("snmp_revision"):
+                yield _snmp_job(hub, fw)
+        elif fw.get("id"):
             for endpoint in sorted(_FW_MODULES):
                 yield fw_cache_job(hub, fw["id"], endpoint)
 
@@ -158,6 +298,14 @@ def register(app, hub, ctx):
             scope = "deny"
         if scope == "deny":
             raise HTTPException(status_code=403, detail="You do not have access to this firewall")
+        if fw.get("model") in SNMP_MODELS:
+            # A shared reader cannot be shown unfiltered interface names.
+            if not snmp_visible(sess, request, fw):
+                raise HTTPException(403, "Firewall telemetry is restricted to its owner.")
+            if write:
+                raise HTTPException(405, "This firewall is SNMP read-only.")
+            if not fw.get("snmp_revision"):
+                raise HTTPException(409, "Configure SNMPv3 in Managed Devices first.")
         return fw, scope
 
     def _shared_fw_hidden(request, fw):
@@ -233,15 +381,24 @@ def register(app, hub, ctx):
                 return r
         return None
 
+    async def _refresh(fw):
+        """Explicit refresh joins an existing poll and never dispatches SNMP devices to a spoke."""
+        if fw.get("model") not in SNMP_MODELS:
+            return await hub.poll_opnsense_rules(firewall_id=fw["id"])
+        job = _snmp_job(hub, fw)
+        await hub.cache_fetch_now(job.ns, job.key, job.fetch, tenants=job.tenants,
+                                  lane=job.lane, refresh_s=job.refresh_s)
+        return True
+
     # Refresh one firewall's cached data.
     @app.get("/api/firewall/{firewall_id}/refresh")
     async def refresh_firewall_cache(firewall_id: str, request: Request):
         """Re-poll one firewall (with access check); 503 if it fails."""
         hub = app.state.hub
         # Check read access, then re-poll it.
-        _authz_firewall(request, firewall_id)
+        fw, _ = _authz_firewall(request, firewall_id)
         logger.info(f"API: Triggering cache refresh for firewall {firewall_id}")
-        success = await hub.poll_opnsense_rules(firewall_id=firewall_id)
+        success = await _refresh(fw)
         if not success:
             logger.error(f"API: Cache refresh failed for firewall {firewall_id}")
             raise HTTPException(status_code=503, detail=f"Failed to refresh cache for firewall {firewall_id} (Spoke not connected or API error)")
@@ -270,8 +427,8 @@ def register(app, hub, ctx):
         async def _one(fid):
             """Check access to and re-poll one firewall; report ok or the error."""
             try:
-                _authz_firewall(request, fid)
-                ok = await hub.poll_opnsense_rules(firewall_id=fid)
+                fw, _ = _authz_firewall(request, fid)
+                ok = await _refresh(fw)
                 return {"id": fid, "ok": bool(ok)}
             except HTTPException as he:
                 return {"id": fid, "ok": False, "error": str(he.detail)}
@@ -297,6 +454,8 @@ def register(app, hub, ctx):
         know the command. No data yet is an empty list, not an error."""
         hub = app.state.hub
         fw, _scope = _authz_firewall(request, firewall_id)
+        if fw.get("model") in SNMP_MODELS:
+            raise HTTPException(400, "History is not available for SNMP firewalls.")
         if start is None:
             return {"status": "SUCCESS", "interval": 300, "source": "hub",
                     "data": hub.storage_perf.get("opnsense", firewall_id)}
@@ -342,6 +501,16 @@ def register(app, hub, ctx):
         # (admin any; else own/shared tenant). scope 'full' = whole device (admin
         # or own-dedicated); 'filtered' = shared, narrowed to the caller's slice.
         _fw0, _rscope = _authz_firewall(request, firewall_id)
+        if _fw0.get("model") in SNMP_MODELS:
+            if endpoint not in ("overview", "interfaces"):
+                raise HTTPException(400, "Only Overview and Interfaces support SNMP.")
+            job = _snmp_job(hub, _fw0)
+            snapshot = hub.warm_get(job.ns, job.key)
+            if snapshot is None:
+                raise HTTPException(503, "No SNMP sample yet. Check SNMPv3 settings and refresh.")
+            data = snapshot if endpoint == "overview" else snapshot["interfaces"]
+            return hub.cache_annotate({"status": "SUCCESS", "data": data, "snmp": True},
+                                      job.ns, job.key)
 
         async def _scoped(payload):
             """Apply the caller's tenant filter to ``payload`` (unless they see it all)."""
@@ -384,6 +553,8 @@ def register(app, hub, ctx):
         fw = next((f for f in firewalls if f["id"] == firewall_id), None)
         if not fw:
             raise HTTPException(status_code=404, detail="Firewall not found")
+        if fw.get("model") in SNMP_MODELS:
+            raise HTTPException(405, "This firewall is SNMP read-only.")
         spoke_id = fw.get("spoke_id")
         if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
             raise HTTPException(status_code=503, detail=f"Firewall spoke {spoke_id} not connected")
@@ -651,6 +822,33 @@ def register(app, hub, ctx):
         return await _impair_write(firewall_id, "OPNSENSE_DEL_IMPAIRMENT", {"uuid": impair_id})
 
     # Add a firewall to the setup.
+    async def _save_snmp(request, source, old=None):
+        """Only a global administrator can bind a target to a local LM Agent."""
+        sess = _session_user(request)
+        if not _is_admin(sess):
+            raise HTTPException(403, "Administrator access required for agent SNMP polling.")
+        if old and old.get("model") not in SNMP_MODELS:
+            raise HTTPException(400, "Create a separate SNMP firewall instead of changing protocols.")
+        if not source.get("name") or source.get("model") not in SNMP_MODELS:
+            raise HTTPException(400, "A name and SNMP firewall model are required.")
+        fid = old["id"] if old else str(uuid.uuid4())
+        record = await _snmp_record(hub, sess, source, fid)
+        # Re-read after the vault lookup, before replacing any saved state.
+        records = hub.state.system_state["global_config"].setdefault("firewalls", [])
+        if old:
+            if _fw_record(hub, fid) is not old:
+                raise HTTPException(409, "Firewall changed during save; reload and retry.")
+            records[records.index(old)] = record
+            if old.get("snmp_revision"):
+                hub.warm_drop(SNMP_NS, (old["snmp_revision"],), exact=True)
+        else:
+            records.append(record)
+        hub.state._mark_dirty()
+        job = _snmp_job(hub, record)
+        hub.cache_fetch_later(job.ns, job.key, job.fetch, tenants=job.tenants,
+                              lane=job.lane, refresh_s=job.refresh_s)
+        return {"status": "ok", "firewall": record, "message": "SNMP firewall saved."}
+
     @app.post("/setup/firewalls")
     async def add_firewall(request: Request):
         """Save a new firewall and push its config to its spoke."""
@@ -661,6 +859,8 @@ def register(app, hub, ctx):
             new_fw = data.get("firewall", {})
             if not new_fw.get("name") or not new_fw.get("model"):
                 raise HTTPException(status_code=400, detail="Missing firewall name or model")
+            if new_fw["model"] in SNMP_MODELS:
+                return await _save_snmp(request, new_fw)
             # A Credential Vault reference supplies api_key/api_secret at push
             # time, so the "both required" inline check only applies when no
             # vault_credential is present.
@@ -716,7 +916,7 @@ def register(app, hub, ctx):
             if pushed:
                 _redeploy_certs_soon(hub, new_spoke)
 
-            return {"status": "ok", "firewall": new_fw, "pushed": pushed}
+            return {"status": "ok", "firewall": public_firewall(new_fw), "pushed": pushed}
         except HTTPException:
             raise  # 400/403 must propagate as-is, not be re-wrapped as 500
         # Anything else is logged and a 500.
@@ -760,18 +960,21 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=404, detail="Firewall not found")
 
             # OPNsense still needs API credentials after the change.
+            keep_blank_credentials(update_data)
             merged = {**firewalls[fw_index], **update_data}
+            if merged.get("model") in SNMP_MODELS or firewalls[fw_index].get("model") in SNMP_MODELS:
+                return await _save_snmp(request, merged, firewalls[fw_index])
             if (merged.get("model") == "opnsense"
                     and not instance_vault.has_vault_ref(merged)
                     and not (merged.get("api_key") and merged.get("api_secret"))):
                 raise HTTPException(status_code=400, detail="OPNsense needs both an API key and an API secret")
             # Apply the changes, check any vault reference, drop inline secrets, and save.
             old_spoke = firewalls[fw_index].get("spoke_id")
-            firewalls[fw_index].update(update_data)
             sess = _session_user(request)
             await instance_vault.validate_ref(
-                hub, firewalls[fw_index], sess, is_admin=_is_admin(sess), storage_key="firewalls")
-            instance_vault.strip_inline_secrets(firewalls[fw_index], "firewalls")
+                hub, merged, sess, is_admin=_is_admin(sess), storage_key="firewalls")
+            instance_vault.strip_inline_secrets(merged, "firewalls")
+            firewalls[fw_index] = merged
             hub.state.system_state["global_config"] = global_config
             hub.state._mark_dirty()
 
@@ -800,7 +1003,7 @@ def register(app, hub, ctx):
 
     # Remove a firewall from the setup.
     @app.delete("/setup/firewalls/{firewall_id}")
-    async def delete_firewall(firewall_id: str):
+    async def delete_firewall(firewall_id: str, request: Request):
         """Delete a firewall and its cached data."""
         # Remove it from the saved list; unknown is a 404.
         hub = app.state.hub
@@ -808,6 +1011,11 @@ def register(app, hub, ctx):
         firewalls = global_config.get("firewalls", [])
 
         gone = [fw for fw in firewalls if fw["id"] == firewall_id]
+        if gone and gone[0].get("model") in SNMP_MODELS:
+            if not _is_admin(_session_user(request)):
+                raise HTTPException(403, "Administrator access required for agent SNMP polling.")
+            if gone[0].get("snmp_revision"):
+                hub.warm_drop(SNMP_NS, (gone[0]["snmp_revision"],), exact=True)
         firewalls[:] = [fw for fw in firewalls if fw["id"] != firewall_id]
 
         if not gone:
@@ -817,7 +1025,8 @@ def register(app, hub, ctx):
         hub.state.system_state["global_config"] = global_config
         hub.state._mark_dirty()
         # Its spoke drops it from its list (and forgets its credentials).
-        pushed = await _push_fw_spoke(hub, gone[0].get("spoke_id"))
+        pushed = (False if gone[0].get("model") in SNMP_MODELS
+                  else await _push_fw_spoke(hub, gone[0].get("spoke_id")))
         # Drop the deleted firewall's cached data (every fw_<endpoint>
         # namespace, exact key) so it isn't served or persisted any more.
         for _ep in FW_READ_CMDS:

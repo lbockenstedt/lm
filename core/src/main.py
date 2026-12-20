@@ -1971,7 +1971,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                     wrap(_aead_secret, payload_dict)
                     _encrypted_here = bool(_aead_secret) and is_encrypted(payload_dict)
             if isinstance(_ptype, str) and _ptype in REQUIRED_ENCRYPTION_TYPES and not _encrypted_here:
-                raise ConnectionError("Royal broker requires encrypted spoke transport")
+                raise ConnectionError(f"{_ptype} requires encrypted spoke transport")
 
             # Encode to the wire form <sig>.<body> (body serialized ONCE, signed
             # over those exact bytes) so the spoke verifies received bytes without
@@ -3976,6 +3976,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # a binding saved before/after the guid-identity migration must
         # still resolve to this spoke.
         mine = [f for f in firewalls if isinstance(f, dict) and f.get("spoke_id")
+                and f.get("model") not in ("juniper", "pfsense")
                 and self._primary_key(f.get("spoke_id")) == self._primary_key(spoke_id)]
         # Use only this spoke's firewalls (the first is the default for
         # commands without a firewall_id). There is no fallback to an unbound
@@ -6106,7 +6107,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         if (isinstance(payload, dict) and isinstance(payload.get("type"), str)
                 and payload["type"] in REQUIRED_ENCRYPTION_TYPES
                 and not is_encrypted(payload)):
-            logger.warning("Dropping unencrypted Royal broker frame from %s", spoke_id)
+            logger.warning("Dropping unencrypted %s frame from %s", payload["type"], spoke_id)
             return _H4_DROP
         # Plaintext frame: return the key unchanged.
         if not is_encrypted(payload):

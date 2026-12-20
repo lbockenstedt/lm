@@ -3929,7 +3929,7 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
             if required and (not getattr(self, "hub_enc_capable", False)
                              or not self.secret or not self.signer or not encryption_enabled()
                              or is_encrypted(payload)):
-                raise ConnectionError("Royal broker requires encrypted hub transport")
+                raise ConnectionError("Command requires encrypted hub transport")
             # Check that encryption applies.
             if (isinstance(payload, dict) and getattr(self, "hub_enc_capable", False)
                     and self.secret and encryption_enabled()):
@@ -4010,7 +4010,7 @@ class BaseControlPlane(CodeDriftWatchdogMixin, SelfUpdateMixin, LogRelayMixin, H
         if (isinstance(_payload, dict) and isinstance(_payload.get("type"), str)
                 and _payload["type"] in REQUIRED_ENCRYPTION_TYPES
                 and (not has_key or not sig or not is_encrypted(_payload))):
-            logger.warning("Dropping unauthenticated or unencrypted Royal broker frame")
+            logger.warning("Dropping unauthenticated or unencrypted %s frame", _payload["type"])
             return None, False
         # Encrypted payload: we need the key to read it.
         if is_encrypted(_payload):
