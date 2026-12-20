@@ -10,6 +10,56 @@ import instance_vault  # noqa: E402
 from routes import monitoring  # noqa: E402
 
 
+def test_monitoring_page_reads_only_scoped_persisted_snapshots(tmp_path):
+    """A failed or disconnected backend must not stall reads or erase good data."""
+    import pytest
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from test_ldap_firewall_hub_cache import _Hub
+
+    config = {"monitoring": {"url": "https://monitor.example.org"}}
+    hosts = [{"tenant": t, "name": t, "problems": [{"name": t}]} for t in ("red", "blue")]
+    replies = {("mon", "MON_HOSTS"): {"payload": {"data": {"status": "SUCCESS", "hosts": hosts}}},
+               ("mon", "MON_STATUS"): {"status": "SUCCESS", "version": "7", "managed_hosts": 2}}
+    hub = _Hub(replies, system_state={"global_config": config})
+    hub.cache_dir = str(tmp_path)
+    hub.get_spoke_by_type = lambda _: "mon"
+    session = {"user": {"tenants": ["red"]}}
+    app = FastAPI()
+    monitoring.register(app, hub, SimpleNamespace(_session_user=lambda _: session,
+                                                  _is_admin=lambda s: s.get("admin", False)))
+    client = TestClient(app)
+    path = "/api/monitoring/hosts"
+    assert client.get(path).status_code == 503
+    assert client.get("/api/monitoring/status").status_code == 403
+    assert not hub.calls
+
+    async def refresh():
+        """Exercise both real feed jobs and preserve the host snapshot on error."""
+        jobs = {j.key.split(":")[0]: j for j in hub._cache_collect_jobs()}
+        assert await hub.cache_refresh_tick() == 2
+        await hub.cache_wait_idle()
+        assert await hub.cache_refresh_tick() == 0
+        replies["mon", "MON_HOSTS"] = {"status": "ERROR", "hosts": []}
+        with pytest.raises(RuntimeError):
+            await hub._cache_fetch_store(jobs["MON_HOSTS"])
+        await hub.warm_cache_flush_now()
+
+    asyncio.run(refresh())
+    assert client.get(path).json()["stale"]
+    hub.warm_cache.clear()
+    hub.warm_cache_load()
+    hub.get_spoke_by_type = lambda _: None
+    assert [p["host"] for p in client.get(path).json()["problems"]] == ["red"]
+    assert client.get(path + "?tenant=blue").json()["hosts"] == []
+    session["admin"] = True
+    assert client.get("/api/monitoring/status").json()["managed_hosts"] == 2
+    assert client.get(path + "?tenant=blue").json()["hosts"] == hosts[1:]
+    config["monitoring"]["url"] = "https://new.example.org"
+    assert client.get(path).status_code == 503
+    assert len(hub.calls) == 3
+
+
 def test_inventory_devices_resolves_vault_and_shapes_devices(monkeypatch):
     async def fake_overlay_many(hub, records, storage_key):
         if storage_key == "nw_scan_credentials":

@@ -1730,6 +1730,23 @@ def test_a_read_only_admins_switch_stays_in_the_page(hub_url_and_session):  # no
         assert not errors
 
 
+def test_monitoring_hosts_survive_missing_status_and_distinguish_cold_cache(hub_url_and_session):  # noqa: F811
+    """A missing admin sample must neither hide devices nor turn a cold cache into zero hosts."""
+    base, token = hub_url_and_session
+    with sync_api.sync_playwright() as p:
+        page, errors = _open(p, base, token)
+        page.route("**/api/monitoring/status", _answer(503, {}))
+        page.route("**/api/monitoring/hosts*", _answer(200, {
+            "cached_at": 1, "hosts": [{"name": "sample", "tenant": "dxp", "problems": []}]}))
+        page.evaluate("setView('zabbix')")
+        page.locator("#monitoring-container").get_by_text("SAMPLE", exact=True).wait_for()
+        assert "Cached devices" in page.inner_text("#monitoring-container")
+        page.route("**/api/monitoring/hosts*", _answer(503, {}))
+        page.evaluate("loadMonitoringData()")
+        assert "Monitoring unavailable" in page.inner_text("#monitoring-container")
+        assert not errors
+
+
 def test_a_tenant_switch_takes_the_old_tenants_rows_off_the_page(hub_url_and_session):  # noqa: F811
     """Monitoring keeps what it last drew until its new read answers. A switch
     redraws the page from its template first, so once the page takes clicks
