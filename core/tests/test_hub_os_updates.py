@@ -1169,6 +1169,31 @@ async def test_cluster_patch_failure_keeps_node_drained_and_stops_roll(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_cluster_snapshot_failure_stops_the_roll_before_maintenance(monkeypatch):
+    """A failed pre-patch snapshot on a clustered node stops the roll: that host never enters
+    maintenance or is patched, and the second host is skipped and the run cancelled."""
+    import hub_os_updates as hou
+    hub, events = _cluster_hub(monkeypatch, [[], []])
+    snapshotted = []
+
+    async def _snapshot(n, run, item):
+        snapshotted.append(n["id"])
+        return False
+    hub._osu_prepatch_snapshot = _snapshot
+    await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
+                              reboot_after=["agent:pve1", "agent:pve2"])
+    for _ in range(8):
+        await _drain()
+    assert snapshotted == ["pve1"]
+    assert not any(e[0] in ("maint", "apply", "reboot") for e in events)
+    first, second = hub._osu_state()["run"]["items"]
+    assert first["auto_reboot"] == "failed: pre-patch snapshot failed"
+    assert first["reboot_state"] == hou._REBOOT_NOT_STARTED
+    assert second["status"] == "skipped"
+    assert hub._osu_state()["run"]["cancel_requested"] is True
+
+
+@pytest.mark.asyncio
 async def test_cluster_node_reboots_in_maintenance_mode_one_at_a_time(monkeypatch):
     hub, events = _cluster_hub(monkeypatch, [["vm:100"], ["vm:100"], [], [], []], back_after=2)
     await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
@@ -1974,6 +1999,62 @@ async def test_capable_node_with_an_unchanged_boot_id_stops_the_next_host(monkey
     first, second = hub._osu_state()["run"]["items"]
     assert first["reboot_state"] == "drained"
     assert second["status"] == "skipped"
+
+
+def _rolling_boot_hub(monkeypatch, reads):
+    """Two-node cluster whose pve1 and pve2 advertise reboot-boot-id. pve1's checks return ``reads``
+    in order (the last one repeats), so the first is the fresh pre-reboot read."""
+    _step_clock(monkeypatch)
+    hub, events = _cluster_hub(monkeypatch, [[], []])
+    nodes = [{**_node("agent", a, features=_BOOT_CAP), "spoke_id": "sp", "agent_id": a,
+              "pve_cluster": {"name": "lab", "node": a, "nodes": 2}} for a in ("pve1", "pve2")]
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    queue = list(reads)
+
+    async def _check(t, refresh):
+        return dict(queue.pop(0) if len(queue) > 1 else queue[0])
+    hub._osu_check_one = _check
+    return hub, events
+
+
+async def _run_to_end(hub):
+    """Let a fleet run finish on the event loop (the fake clock needs no real time)."""
+    for _ in range(1000):
+        await asyncio.sleep(0)
+        if hub._osu_state()["run"]["status"] != "running":
+            break
+
+
+@pytest.mark.asyncio
+async def test_rolling_apply_that_now_sees_no_reboot_stays_drained_and_stops_the_roll(monkeypatch):
+    """The apply said a reboot was needed, but the fresh pre-reboot check says it is not. The
+    conflict is not rebooted or handed back; the node stays drained and pve2 is skipped."""
+    hub, events = _rolling_boot_hub(monkeypatch, [_boot_row(_BOOT_A, reboot_required=False)])
+    await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
+                              reboot_after=["agent:pve1", "agent:pve2"])
+    await _run_to_end(hub)
+    assert not any(e[0] == "reboot" for e in events)
+    assert ("maint", "pve1", "disable") not in events
+    assert not any(e[1] == "pve2" for e in events)
+    first, second = hub._osu_state()["run"]["items"]
+    assert "reboot requirement changed" in first["auto_reboot"]
+    assert "operator reconciliation required" in first["auto_reboot"]
+    assert first["reboot_state"] == "drained"
+    assert second["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_rolling_apply_with_a_fresh_reboot_required_true_reboots_and_clears(monkeypatch):
+    """The valid case: the apply and the fresh pre-reboot check both say a reboot is needed, so the
+    node reboots, returns with a new boot ID and is handed back."""
+    hub, events = _rolling_boot_hub(monkeypatch, [_boot_row(_BOOT_A, reboot_required=True),
+                                                  _boot_row(_BOOT_B)])
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    await _run_to_end(hub)
+    assert ("reboot", "pve1", "auto-reboot") in events
+    assert ("maint", "pve1", "disable") in events
+    first = hub._osu_state()["run"]["items"][0]
+    assert first["auto_reboot"] == "rebooted (cluster maintenance mode)"
 
 
 @pytest.mark.asyncio

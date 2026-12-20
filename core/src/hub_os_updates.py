@@ -2009,8 +2009,9 @@ class HubOsUpdatesMixin:
         if preflight_id:
             n = {**n, "_preflight_id": preflight_id}
             preflight_completed = time.monotonic()
+            # Stop the roll too: the next clustered node must not be patched past a failed snapshot.
             if not await self._osu_prepatch_snapshot(n, run, apply_item):
-                return "failed: pre-patch snapshot failed", False, _REBOOT_NOT_STARTED
+                return "failed: pre-patch snapshot failed", True, _REBOOT_NOT_STARTED
             if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
                 return "failed: update cancelled before maintenance", True, _REBOOT_NOT_STARTED
             if time.monotonic() - preflight_completed > 45:
@@ -2142,6 +2143,16 @@ class HubOsUpdatesMixin:
                 return ("failed: boot ID not readable before reboot — not rebooted, not handed "
                         "back; operator reconciliation required, rest of the run stopped"), True, \
                     _REBOOT_DRAINED
+            # The rolling apply said a reboot was needed. A fresh check that no longer says so is a
+            # conflict, not a reason to reboot: stay drained and let the operator reconcile. A manual
+            # reboot (apply_item None) does not require reboot_required.
+            if apply_item is not None and pre.get("reboot_required") is not True:
+                logger.error("OS-UPDATE: %s reboot requirement changed after the update said a reboot "
+                             "was needed, not rebooted, not handed back; operator reconciliation "
+                             "required", label)
+                return ("failed: reboot requirement changed after the update said a reboot was "
+                        "needed — not rebooted, not handed back; operator reconciliation required, "
+                        "rest of the run stopped"), True, _REBOOT_DRAINED
         # Reboot; clear maintenance mode if that fails. _osu_reboot has already
         # logged the failed reboot at ERROR, so only a node left in maintenance
         # mode (new information) is logged at ERROR again.
