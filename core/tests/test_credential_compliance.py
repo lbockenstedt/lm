@@ -1,4 +1,5 @@
 """Verify tenant, vault, confirmation and uncertainty guards against a mock HPE transport."""
+import asyncio
 import copy
 import json
 import time
@@ -59,6 +60,9 @@ async def env(tmp_path, monkeypatch):
             return httpx.Response(200, json=state.malformed if state.malformed is not None else body)
         if state.mode == "forbidden":
             return httpx.Response(403)
+        if state.mode == "already_absent":
+            state.keys.pop(request.url.path.rsplit("/", 1)[-1], None)
+            return httpx.Response(404)
         if state.mode == "timeout":
             raise httpx.ReadTimeout("vendor-poison-secret", request=request)
         state.after_delete = True
@@ -91,6 +95,177 @@ async def inventory(env):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["vault", "unexpected", "cancelled"])
+async def test_pre_delete_context_failure_is_not_an_attempt(env, monkeypatch, failure):
+    """A durable journal is not evidence that the vendor DELETE was sent."""
+    await inventory(env)
+    original, calls = env.service.context, 0
+
+    async def context(*args):
+        """Fail only the final vault read after pending intent was durably saved."""
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            if failure == "cancelled":
+                raise asyncio.CancelledError
+            if failure == "unexpected":
+                raise OSError("vendor-poison-secret")
+            raise HTTPException(503, "synthetic vault failure")
+        return await original(*args)
+
+    monkeypatch.setattr(env.service, "context", context)
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else HTTPException):
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    history = env.accounts.instance("t1", env.instance_id)["credential_history"]
+    assert history[-1]["outcome"] == "not_attempted"
+    assert env.saved[-1][0]["credential_history"][-1]["outcome"] == "not_attempted"
+    assert not any(r.method == "DELETE" for r in env.calls)
+    assert "vendor-poison-secret" not in json.dumps(env.service.report("t1"))
+
+
+@pytest.mark.asyncio
+async def test_delete_404_records_absence_without_claiming_removal_or_retry(env):
+    """A single definite not-found DELETE is already absent, not removed or rejected."""
+    await inventory(env)
+    env.mode = "already_absent"
+    result = await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert result["outcome"] == "already_absent"
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+    report = env.service.report("t1")["instances"][0]
+    assert all(k["id"] != RETIRED for k in report["credentials"])
+    assert report["history"][-1]["outcome"] == "already_absent"
+    with pytest.raises(HTTPException):
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_preserves_original_error_when_final_save_also_fails(env, monkeypatch):
+    """Double failure surfaces the vendor rejection and the final persistence failure."""
+    await inventory(env)
+    env.mode = "forbidden"
+    original, saves = env.accounts.save, 0
+
+    async def save():
+        """Save the intent, but fail the final outcome write."""
+        nonlocal saves
+        saves += 1
+        if saves == 2:
+            raise HTTPException(503, "Account-compliance state could not be saved")
+        await original()
+
+    monkeypatch.setattr(env.accounts, "save", save)
+    with pytest.raises(HTTPException) as caught:
+        await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+    assert caught.value.status_code == 502
+    assert "HTTP 403" in caught.value.detail and "final outcome could not be saved" in caught.value.detail
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_inventory_backoff_is_bounded_and_manual_success_clears_it(env, monkeypatch):
+    """Counting vendor requests verifies backoff, manual floor and successful recovery."""
+    await inventory(env)
+    clock = [NOW + accounts.DAY + 1]
+    monkeypatch.setattr(credentials.time, "time", lambda: clock[0])
+    env.malformed = {"items": [], "count": 1}
+    for attempt in range(1, 12):
+        calls = len(env.calls)
+        await env.service.cycle()
+        assert len(env.calls) == calls + 1
+        audit = env.service.cache["t1"][env.instance_id]
+        delay = min(accounts.DAY, 300 * 2 ** min(attempt - 1, 9))
+        assert audit["failure_count"] == min(10, attempt)
+        assert audit["retry_at"] == clock[0] + delay
+        assert {k["id"] for k in audit["credentials"]} == {AUTOMATION, RETIRED, IMPORTANT}
+        await env.service.cycle()
+        assert len(env.calls) == calls + 1
+        clock[0] += delay - 1
+        await env.service.cycle()
+        assert len(env.calls) == calls + 1
+        clock[0] += 1
+    # Binding changes do not bypass an active backoff; an explicit manual retry can.
+    audit["bindings"] = {}
+    calls = len(env.calls)
+    clock[0] = audit["attempted_at"] + 1
+    with pytest.raises(HTTPException) as caught:
+        await env.service.audit("t1", env.instance_id)
+    assert caught.value.status_code == 429
+    await env.service.cycle()
+    assert len(env.calls) == calls
+    clock[0] = audit["attempted_at"] + 300
+    env.malformed = None
+    await env.service.audit("t1", env.instance_id)
+    audit = env.service.cache["t1"][env.instance_id]
+    assert audit["retry_at"] == 0 and audit["failure_count"] == 0
+    await env.service.cycle()
+    assert len(env.calls) == calls + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [True, "garbage", float("nan"), float("inf"), NOW + 20 * accounts.DAY])
+async def test_corrupt_retry_metadata_cannot_block_background_recovery(env, monkeypatch, bad):
+    """Invalid persisted retries are diagnosed and replaced by a real successful inventory."""
+    await inventory(env)
+    clock = NOW + accounts.DAY + 1
+    monkeypatch.setattr(credentials.time, "time", lambda: clock)
+    audit = env.service.cache["t1"][env.instance_id]
+    audit.update(error="Previous failure", retry_at=bad, attempted_at=bad)
+    calls = len(env.calls)
+    await env.service.cycle()
+    assert len(env.calls) == calls + 1
+    assert env.service.cache["t1"][env.instance_id]["retry_at"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_inventory_backoff_survives_restart(env, monkeypatch):
+    """Cancellation retains warm evidence and durably schedules a bounded retry."""
+    await inventory(env)
+    clock = NOW + accounts.DAY + 1
+    monkeypatch.setattr(credentials.time, "time", lambda: clock)
+
+    async def cancelled(*args):
+        """Cancel before the vendor inventory request."""
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(env.service, "context", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await env.service.audit("t1", env.instance_id)
+    await env.service.close()
+    restarted = credentials.CredentialCompliance(env.accounts)
+    try:
+        audit = restarted.cache["t1"][env.instance_id]
+        assert audit["failure_count"] == 1 and audit["retry_at"] == clock + 300
+        calls = len(env.calls)
+        await restarted.cycle()
+        assert len(env.calls) == calls
+        assert restarted.report("t1")["instances"][0]["deletion_blocked"]
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_report_distinguishes_inventory_scope_and_hidden_pending_history(env):
+    """Never-run, stale and wrong-workspace reasons do not obscure durable pending actions."""
+    report = env.service.report("t1")["instances"][0]
+    assert report["inventory_state"] == "not_run" and "No credential inventory" in report["error"]
+    assert not env.calls
+    await inventory(env)
+    audit = env.service.cache["t1"][env.instance_id]
+    next(k for k in audit["credentials"] if k["id"] == RETIRED)["scope_workspace"] = str(uuid.uuid4())
+    row = next(k for k in env.service.report("t1")["instances"][0]["credentials"] if k["id"] == RETIRED)
+    assert row["status"] == "unknown" and row["reason"] == "Credential belongs to another workspace"
+    audit["fetched_at"] = NOW - 301
+    assert env.service.report("t1")["instances"][0]["inventory_state"] == "stale"
+    record = env.accounts.instance("t1", env.instance_id)
+    record["credential_history"] = [{"id": RETIRED, "name": "Retired integration", "at": NOW,
+                                     "outcome": "pending", "actor": "Tenant administrator"}]
+    audit["credentials"] = []
+    report = env.service.report("t1")["instances"][0]
+    assert report["pending_count"] == 1 and report["history"][0]["outcome"] == "pending"
+
+
+@pytest.mark.asyncio
 async def test_removal_requires_real_sibling_credential_protection_and_invalidates_binding(env):
     """Connection removal cannot drop saved API-key protections on another instance."""
     await cred_vault.put_secret(env.hub, "t1", "sibling-identity", env.value,
@@ -109,7 +284,7 @@ async def test_removal_requires_real_sibling_credential_protection_and_invalidat
     report = env.service.report("t1")
     assert env.instance_id not in env.service.cache["t1"]
     assert [row["id"] for row in report["instances"]] == [sibling]
-    assert report["instances"][0]["error"] == "Run a fresh complete credential inventory"
+    assert report["instances"][0]["inventory_state"] == "connections_changed"
     assert next(row for row in report["instances"][0]["credentials"]
                 if row["id"] == IMPORTANT)["status"] == "protected"
     assert next(row for row in report["instances"][0]["credentials"]

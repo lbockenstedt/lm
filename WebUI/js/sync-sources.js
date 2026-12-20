@@ -1286,11 +1286,11 @@ async function loadSpokeAlerts() {
         const pill = isErr ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700';
         const mins = Math.max(0, Math.round((a.duration_s || 0) / 60));
         // Resolve a friendly name (the alert entry carries only spoke_id) —
-        // mirror the header-tray resolver: display_name/name on the entry, else
-        // the spokeHealth map, else the raw id. Keep the UUID in a hover title.
-        const _h = (window.spokeHealth || {})[a.spoke_id];
+        // use the shared resolver so UUID-valued names never become labels.
+        // Keep the raw UUID only in a diagnostic hover title.
         // Display only: the uppercase name is shown; the raw spoke_id stays in the title.
-        const _nm = String(a.display_name || a.name || (_h && _h.name) || a.spoke_id || '').toUpperCase();
+        const _nm = _repoSyncSpokeLabel(a.spoke_id || '', new Map([[a.spoke_id,
+            { display_name: a.display_name, hostname: a.name }]])).label;
         return `<div class="border border-slate-200 rounded-md p-3">
             <div class="flex items-center justify-between mb-1">
                 <span class="text-sm font-mono text-slate-700" title="${esc(a.spoke_id)}">${esc(_nm)}</span>
@@ -1328,7 +1328,8 @@ async function loadVmSyncSources() {
                 + agents.map(a => {
                     // Display only: name and nodes are uppercase; the option value stays a.agent_id.
                     const nodes = (a.nodes || []).join(', ').toUpperCase();
-                    const name = String(a.cluster || a.hostname || a.agent_id).toUpperCase();
+                    const name = _repoSyncSpokeLabel(a.agent_id || '', new Map([[a.agent_id,
+                        { display_name: a.cluster, hostname: a.hostname }]])).label;
                     const label = `${name}${nodes ? ' [' + nodes + ']' : ''} · ${a.vm_count || 0} VMs`;
                     return `<option value="${escapeHtml(a.agent_id)}">${escapeHtml(label)}</option>`;
                 }).join('');

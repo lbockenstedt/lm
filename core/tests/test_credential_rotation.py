@@ -1,4 +1,5 @@
 """Tenant rotation evidence, immutable credentials and failure recovery."""
+import asyncio
 import ast
 import copy
 from pathlib import Path
@@ -235,6 +236,9 @@ async def test_scan_ambiguity_or_unavailable_vault_cannot_keep_previous_success(
     ("trusted", "current"), ("legacy", "unknown"), ("different", "non_compliant"),
     ("added", "current"), ("added_legacy", "unknown"), ("added_no_id", "unknown"),
     ("failed", "unknown"),
+    ("vault_missing", "unknown"), ("failed_vault_missing", "unknown"),
+    ("scheduled_failed_vault_missing", "unknown"), ("storage_failure", "unknown"),
+    ("failed_storage", "unknown"), ("cancelled", "unknown"),
 ])
 async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidence(
         hub, monkeypatch, result_kind, expected):
@@ -267,7 +271,19 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
         assert payload["credentials"][0]["password_evidence"] is True
         assert payload["credentials"][0]["password"] == (
             "test-other" if result_kind == "different" else "old-test-password")
-        if result_kind == "failed":
+        if "vault_missing" in result_kind:
+            async def unavailable(*args):
+                """Lose vault automation access only after the actual discovery succeeds."""
+                raise cv.CredVaultError("unavailable")
+            monkeypatch.setattr(cv, "automation_get", unavailable)
+        if "storage" in result_kind or result_kind == "cancelled":
+            async def failed_save(*args):
+                """Fail observation persistence, distinctly from unavailable vault evidence."""
+                if result_kind == "cancelled":
+                    raise asyncio.CancelledError
+                raise cv.CredVaultError("synthetic storage failure")
+            monkeypatch.setattr(rotation, "_save", failed_save)
+        if "failed" in result_kind:
             raise OSError("test scan unavailable")
         hit = {"address": target["address"], "hostname": "SWITCH", "object_type": "switch",
                "method": "ssh", "credential_id": "scan1"}
@@ -311,13 +327,25 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
     exec(compile(ast.Module(body=[selection, executor], type_ignores=[]), "<normal-scan>", "exec"), namespace)  # noqa: S102
     request = {"credential_ids": ["scan1"], "targets": [target["address"]],
                "ip_sources": [], "auto_add": adding, "dry_run": not adding}
-    if result_kind == "failed":
+    if result_kind == "scheduled_failed_vault_missing":
+        response = await namespace["_execute_nw_scan"](
+            "t1", {"try_snmp": False}, sess=None, data=request)
+        assert response["status"] == "error" and response["reason"] == "test scan unavailable"
+        assert response["warnings"] and "Unknown" in response["warnings"][0]
+    elif "failed" in result_kind:
         with pytest.raises(nw.HTTPException) as error:
             await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
-        assert error.value.status_code == 500
+        assert error.value.status_code == 500 and "test scan unavailable" in error.value.detail
+    elif result_kind in ("storage_failure", "cancelled"):
+        with pytest.raises(asyncio.CancelledError if result_kind == "cancelled" else cv.CredVaultError):
+            await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
     else:
         response = await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
-        assert response["status"] == "ok"
+        assert response["status"] == ("partial" if result_kind == "vault_missing" else "ok")
+        if result_kind == "vault_missing":
+            assert response["credential_evidence"] == "unavailable"
+            assert response["warnings"] and response["identified"] and response["scanned"] == 1
+            assert "vault password is unavailable" in rotation.report(hub, "t1")["scan_credentials"][0]["reason"]
         if adding:
             stored = next(d for d in hub.state.system_state["global_config"]["nw_devices"]
                           if d.get("address") == target["address"])

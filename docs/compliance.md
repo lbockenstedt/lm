@@ -72,6 +72,7 @@ reference. No Aruba Central or Mist API call is made to discover or change keys.
 ## Credential rotation evidence
 
 Select **Current tenant password** in the tenant's Credential Vault rotation panel and supply the bucket pass-phrase. LM snapshots the chosen password as an immutable version; selecting or clearing it never changes a device password or deletes retained recovery versions. Staging another password in that group makes its latest version the current selection.
+Selection enrolls the original vault entry in managed rotation: ordinary vault editing/deletion remains guarded even after clearing selection; use **Rotation** to change it. Proof requires the tenant's own NW spoke, so shared-spoke discoveries remain Unknown. Proof-enabled scans disable keyboard-interactive authentication and may not identify interactive-only devices; clearing selection restores legacy scan authentication.
 **NW scan password evidence** appears in Compliance and the vault. Normal NW scans mark a device Current only after pinned, password-only SSH authenticates the inventory account and SSH endpoint with that password; another authenticated password is Non-compliant. SNMP, unpinned/key logins, older agents, ambiguous results, failed scans, changed device identities and evidence older than 24 hours are Unknown. Scan evidence does not establish the last password-change date.
 
 The page also displays the existing tenant Credential Vault report: current,
@@ -192,6 +193,8 @@ refreshes inventory daily. GreenLake returns credentials visible to the selected
 connection, not necessarily every user's keys. Creation and update dates are
 metadata, not evidence of last use. There is no automatic age-based deletion.
 
+Failed background inventories retain warm rows and back off for 5, 10, 20 minutes and so on, capped at 24 hours; connection changes do not bypass an active backoff. **Inventory now** can retry earlier after the existing five-minute minimum interval. Successful inventory or deletion inventory clears the retry state. Reports distinguish never-run, stale, failed, changed-connection and wrong-workspace evidence, and retain pending history even when its credential is missing from the current list.
+
 The connection needs GreenLake **Workspace View** permission for inventory and
 **Workspace Delete** for deletion. To permit deletion, every Accounts connection
 in this tenant must have available, identifiable workspace OAuth credentials
@@ -206,6 +209,7 @@ survive renames or temporarily missing rows. Identifiable Accounts connection
 clients are protected automatically; protect other integrations explicitly.
 These protections are separate from protected
 user accounts: reliable ownership mapping is not available.
+Unsaved protection edits disable inventory and deletion; reverting to the saved selections restores controls and clears old deletion consent.
 
 Deletion is manual, one named credential at a time, with explicit confirmation
 that dependent integrations may stop. It requires a complete inventory no more
@@ -213,6 +217,8 @@ than five minutes old, unchanged vault credentials, and a fresh provider check.
 A durable intent is saved before sending the single DELETE request. Confirmed
 absence from the same connection's credential inventory records deletion;
 token invalidation timing is not proven by that check.
+
+A failure before sending DELETE is `not_attempted`; a definite DELETE HTTP 404 is `already_absent`, never a claim that LM removed the credential. If an operation and its final history write both fail, the error retains the original cause and explicitly reports that the final outcome could not be saved.
 
 Inspect **Deletion history** after every attempt. A definite provider rejection
 is recorded as `rejected`; an uncertain request or failed verification remains
