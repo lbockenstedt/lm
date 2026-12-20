@@ -61,6 +61,18 @@ _NW_TOPO_DEV_FIELDS = ("id", "tenant_id", "spoke_id", "name", "hostname", "addre
                        "remote_chassis", "remote_name", "remote_mgmt_ip", "remote_port")
 
 
+async def _observe_scan_password(*args, **kwargs):
+    """Surface unavailable vault evidence explicitly after a completed NW scan."""
+    import cred_vault
+    import credential_rotation
+    try:
+        await credential_rotation.observe_scan(*args, **kwargs)
+    except cred_vault.CredVaultError as exc:
+        raise HTTPException(
+            status_code=502, detail="NW scan completed, but current-password evidence "
+            "is unavailable. Check the selected vault password and retry.") from exc
+
+
 def _nb_rows(resp, key):
     """The ``key`` list from a NetBox reply, or None when the call failed
     (an exception or an error reply, as opposed to an empty list)."""
@@ -3104,11 +3116,16 @@ def register(app, hub, ctx):
             logger.info("nw scan tenant=%s: no scan credentials — discovery-only pass",
                         tenant_id)
         # Fill in each set's secrets from the vault and shape them for the spoke.
+        import copy
+        import credential_rotation
+        chosen = copy.deepcopy(chosen)
         overlaid = await instance_vault.overlay_many(hub, chosen, "nw_scan_credentials")
+        rotation_context = credential_rotation.scan_context(hub, tenant_id)
         push_creds = [{
             "id": c.get("id"), "name": c.get("name") or c.get("id"),
             "username": c.get("username") or c.get("user") or "",
             "password": c.get("password") or "",
+            "password_evidence": bool(rotation_context["current"]),
             "enable_secret": c.get("enable_secret") or "",
             "snmp_community": c.get("snmp_community") or "",
         } for c in overlaid]
@@ -3206,6 +3223,8 @@ def register(app, hub, ctx):
         # Every batch failed: a scheduled scan reports an error, an interactive one gets a 500.
         if len(failed) == len(outcomes):
             e = failed[0]
+            await _observe_scan_password(
+                hub, tenant_id, spoke_id, [], overlaid, rotation_context, scanned_addresses=targets)
             logger.error("nw scan failed (tenant=%s): %s", tenant_id, e)
             if system:
                 return {"status": "error", "reason": str(e), "tenant": tenant_id,
@@ -3332,7 +3351,9 @@ def register(app, hub, ctx):
                    for d in mine if nw_short_name(d.get("name"))}
         # Whether any alternate address was recorded, and credential sets by id.
         alt_added = False
+        # Retain original vault references; overlays provide only the resolved scan username.
         by_cred = {c.get("id"): c for c in chosen}
+        scan_users = {c.get("id"): c.get("username") or c.get("user") for c in overlaid}
 
         dry_run = bool(data.get("dry_run", False)) or not bool(
             data.get("auto_add", saved.get("auto_add", True)))
@@ -3411,7 +3432,7 @@ def register(app, hub, ctx):
                 # Keep the transport the scan actually authenticated over; "auto"
                 # would resolve a gateway to REST and every poll would time out.
                 "transport": (dev.get("method") if dev.get("method") in ("ssh", "snmp") else "auto"),
-                "username": cred_set.get("username") or cred_set.get("user") or "",
+                "username": scan_users.get(cred_set.get("id")) or cred_set.get("username") or cred_set.get("user") or "",
                 "tenant_id": tenant_id,
                 "spoke_id": spoke_id,
                 "source": "scanned",
@@ -3497,6 +3518,10 @@ def register(app, hub, ctx):
             _nw_spawn_refresh(f"discovery-poll:{poll_ids[0]}",
                               lambda: _nw_poll_discovered(hub, poll_ids))
 
+        # Password evidence uses only hub-held candidates and the pre-scan tenant/identity binding.
+        await _observe_scan_password(
+            hub, tenant_id, spoke_id, identified + reachable, overlaid, rotation_context,
+            added_ids={device["id"] for device in added}, scanned_addresses=targets)
         # The full scan result.
         return {
             "status": "ok",
