@@ -301,6 +301,7 @@ def scan_report(hub, tenant, now):
             continue
         observation = observations.get(record.get("id"), {})
         checked = observation.get("checked_at")
+        # Changed identities or desired versions invalidate historical success.
         usable = (current and observation.get("current") == current
                   and observation.get("identity") == _identity(record)
                   and isinstance(checked, int) and 0 <= now - checked <= _DAY)

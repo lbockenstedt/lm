@@ -27,6 +27,12 @@ function date(value) {
     return value ? new Date(value * 1000).toLocaleString() : 'Unknown';
 }
 
+// Build original tenant-vault choices; immutable snapshots are never selectable.
+function vaultSelect(groups, selected) {
+    return groups.map(group => safeHtml`<option value="${group.name}"
+        ${group.name === selected ? safeHtml`selected` : ''}>${group.name}</option>`);
+}
+
 // Share secret-free normal-scan evidence between Compliance and the vault.
 export function scanPasswordMarkup(data) {
     const rows = data?.scan_credentials || [];
@@ -72,8 +78,7 @@ function markup(state) {
                 <select name="name" data-action="currentInput" title="Select a vault password for normal NW scan reporting; not a device reset"
                     class="border rounded px-2 py-1">
                     <option value="">Not set</option>
-                    ${data.groups.map(group => safeHtml`<option value="${group.name}"
-                        ${group.name === data.current_password ? safeHtml`selected` : ''}>${group.name}</option>`)}
+                    ${vaultSelect(data.groups, data.current_password)}
                 </select></label>
             <input name="psk" data-input="currentInput" type="password" autocomplete="off" placeholder="Bucket pass-phrase to select"
                 class="border rounded px-2 py-1">
@@ -84,7 +89,7 @@ function markup(state) {
             <div class="flex flex-wrap gap-2">
                 <select name="name" required title="Credential in this tenant's vault" class="border rounded px-2 py-1">
                     <option value="">Select credential</option>
-                    ${data.groups.map(g => safeHtml`<option value="${g.name}">${g.name}</option>`)}
+                    ${vaultSelect(data.groups)}
                 </select>
                 <select name="field" required title="Existing credential field to rotate" class="border rounded px-2 py-1">
                     ${fields.map(f => safeHtml`<option value="${f}">${f}</option>`)}
