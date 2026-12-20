@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 import weakref
@@ -257,6 +258,21 @@ class AccountCompliance:
         except Exception:  # noqa: BLE001 -- persistence errors may embed private state
             logger.error("Account-compliance security state could not be persisted")
             raise HTTPException(503, "Account-compliance state could not be saved") from None
+
+    async def save_outcome(self):
+        """Persist final history without replacing an already active operation failure."""
+        operation_error = sys.exception()
+        try:
+            await self.save()
+        except HTTPException:
+            if operation_error is None:
+                raise
+            logger.error("Compliance outcome could not be saved; retaining the operation failure")
+            if isinstance(operation_error, HTTPException):
+                raise HTTPException(
+                    operation_error.status_code,
+                    f"{operation_error.detail}; additionally, the final outcome could not be saved") from None
+            raise operation_error
 
     async def credential(self, tenant, instance):
         """Resolve privately and bind approval to the actual value, not just its timestamp."""
@@ -540,7 +556,7 @@ class AccountCompliance:
                 raise HTTPException(502, "Removal outcome unknown; review the action history") from None
             finally:
                 # Only requests that may have reached DELETE remain pending; unstarted rows are distinct.
-                await self.save()
+                await self.save_outcome()
         return actions
 
     async def cycle(self):

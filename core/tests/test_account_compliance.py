@@ -73,6 +73,38 @@ async def approve(env):
 
 
 @pytest.mark.asyncio
+async def test_purge_keeps_vendor_failure_when_final_history_save_also_fails(env, monkeypatch):
+    """Double failure preserves both sanitized causes and never retries the membership DELETE."""
+    await approve(env)
+    rejected = False
+    original_save = env.hub.state.save_state_now
+
+    def transport(request):
+        """Reject the real guarded membership DELETE, retaining the existing read transport."""
+        nonlocal rejected
+        if request.method == "DELETE":
+            rejected = True
+            env.calls.append(request)
+            return httpx.Response(403)
+        return env.transport(request)
+
+    async def save():
+        """Allow durable intent, then fail only the final outcome write."""
+        if rejected:
+            raise OSError("synthetic storage failure")
+        await original_save()
+
+    env.service.client_factory = lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), **kw)
+    monkeypatch.setattr(env.hub.state, "save_state_now", save)
+    with pytest.raises(HTTPException) as caught:
+        await env.service.purge("t1", env.identifier, [OLD])
+    assert caught.value.status_code == 502
+    assert "HTTP 403" in caught.value.detail and "final outcome could not be saved" in caught.value.detail
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [False, True])
 async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
     """Exercise the actual OAuth helper with a vaulted UI-shaped client, never a stubbed token method."""

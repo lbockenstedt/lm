@@ -41,9 +41,12 @@ function markup(state) {
             <p class="text-sm">Vault: ${selected.vault_name} | Inventoried: ${date(selected.fetched_at)}
                 ${selected.cached ? '(cached)' : ''}</p>
             ${selected.error ? safeHtml`<p role="status" class="text-sm text-amber-700">${selected.error}</p>` : ''}
-            ${selected.deletion_blocked ? safeHtml`<p class="text-sm text-amber-700">
-                Deletion blocked: every linked connection needs identifiable workspace OAuth credentials.
-                Opaque tokens or unavailable credentials cannot identify every Accounts connection client.</p>` : ''}
+            ${selected.deletion_blocked && !selected.error ? safeHtml`<p class="text-sm text-amber-700">
+                Deletion blocked: ${selected.deletion_reason || 'Collect a fresh complete inventory.'}</p>` : ''}
+            ${selected.pending_count ? safeHtml`<p class="text-sm text-amber-700">
+                ${selected.pending_count} deletion outcome(s) await reconciliation, including credentials absent from this inventory.</p>` : ''}
+            ${selected.retry_at ? safeHtml`<p class="text-xs text-slate-500">Next background retry: ${date(selected.retry_at)}.
+                Manual inventory remains available after the five-minute minimum interval.</p>` : ''}
             ${canEdit ? safeHtml`<button data-action="audit" data-id="${selected.id}"
                 ${busy ? safeHtml`disabled` : ''} title="Collect public metadata only; never delete a key"
                 class="border rounded px-3 py-1">Inventory now</button>` : ''}
@@ -52,7 +55,7 @@ function markup(state) {
                     <th>Last use</th><th>Status</th></tr></thead>
                 <tbody>${keys.map(k => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${name(k)}</td>
                     <td class="pr-3">${date(k.created_at)}</td><td class="pr-3">${date(k.updated_at)}</td>
-                    <td class="pr-3">Not reported</td><td>${k.status === 'linked' ? 'Accounts connection client at audit' : k.status}</td></tr>`)}</tbody>
+                    <td class="pr-3">Not reported</td><td title="${k.reason || ''}">${k.status === 'linked' ? 'Accounts connection client at audit' : k.status}</td></tr>`)}</tbody>
             </table></div>
             ${canEdit ? safeHtml`<form data-submit="protection" data-id="${selected.id}" class="space-y-3 border rounded p-3">
                 <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-3">
@@ -160,8 +163,13 @@ function renderCredentials(root) {
         audit(button) { if (!dirty) return action('/audit', { instance_id: button.dataset.id }, 'Credential inventory collected'); },
         // Freeze destructive and refresh controls until protections have been saved.
         protectionInput(input) {
-            dirty = true;
-            input.closest('form').querySelector('button[type="submit"]').disabled = false;
+            const form = input.closest('form');
+            const instance = view.state.data.instances.find(i => i.id === form.dataset.id);
+            const selected = [...form.querySelectorAll('input[name="protected"]:checked:not(:disabled)')].map(el => el.value);
+            const saved = (instance?.protected || []).map(row => row.id);
+            dirty = selected.length !== saved.length || selected.some(id => !saved.includes(id));
+            form.querySelector('button[type="submit"]').disabled = !dirty;
+            if (!dirty) { view.setState({ confirmed: false }); return; }
             root.querySelectorAll('[data-action="audit"], [data-action="refresh"], form[data-submit="remove"] input, form[data-submit="remove"] select, form[data-submit="remove"] button')
                 .forEach(el => el.setAttribute('disabled', ''));
         },
