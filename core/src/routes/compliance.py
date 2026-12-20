@@ -149,7 +149,9 @@ def register(app, hub, ctx):
         except Exception:  # noqa: BLE001 -- no internal storage details in the response
             logger.error("Compliance key metadata persistence failed")
             raise HTTPException(503, "Key tracking metadata could not be saved") from None
-        return JSONResponse(compliance.report(hub, tenant), headers={"Cache-Control": "no-store"})
+        sess = ctx._session_user(request) or {}
+        return JSONResponse(compliance.report(hub, tenant, sess.get("user_id")),
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/tenant/compliance/audit")
     async def audit_firewall(request: Request):
@@ -164,7 +166,8 @@ def register(app, hub, ctx):
             raise HTTPException(400, "tenant and device_id are required")
         authorize(request, body["tenant"], write=True)
         try:
-            data = await compliance.audit(hub, body["tenant"], body["device_id"])
+            sess = ctx._session_user(request) or {}
+            data = await compliance.audit(hub, body["tenant"], body["device_id"], sess.get("user_id"))
         except HTTPException:
             raise
         except Exception:  # noqa: BLE001 -- redact vault/transport exception contents

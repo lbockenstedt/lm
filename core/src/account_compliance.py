@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import uuid
+import weakref
 from datetime import UTC, datetime
 
 import access
@@ -199,7 +200,8 @@ class AccountCompliance:
         """Warm the tenant-sharded, owner-only JSON cache before the hub event loop starts."""
         self.hub = hub
         self.client_factory = client_factory
-        self.cache, self.files, self.operations = {}, {}, {}
+        self.cache, self.files = {}, {}
+        self.operations = weakref.WeakValueDictionary()
         self.policy_lock = asyncio.Lock()
         self.http_lock, self.next_request = asyncio.Lock(), 0.0
         self.staleness = StalenessPolicy()
@@ -306,24 +308,42 @@ class AccountCompliance:
                     raise HTTPException(409, "Resolve pending vendor removals before removing this instance")
                 # Removing a connection must not silently unprotect a sibling's targets.
                 siblings = [r for r in self.instances(tenant) if r["id"] != identifier]
+                transfers = []
                 for field, key in (("protected", "username"), ("protected_credentials", "client_id")):
                     remaining = {(p["id"], p[key].casefold() if key == "username" else p[key])
                                  for r in siblings for p in r.get(field, [])}
-                    if siblings and any(
-                            (p["id"], p[key].casefold() if key == "username" else p[key]) not in remaining
-                            for p in record.get(field, [])):
-                        raise HTTPException(
-                            409, "Save this instance's protections on a remaining instance before removing it")
+                    for protection in record.get(field, []):
+                        pair = (protection["id"], protection[key].casefold()
+                                if key == "username" else protection[key])
+                        if not siblings or pair in remaining:
+                            continue
+                        target = next((r for r in sorted(siblings, key=lambda r: r["id"])
+                                       if field == "protected" and any(
+                                           p["id"] == protection["id"] for p in r.get(field, []))), None)
+                        if target is None:
+                            raise HTTPException(
+                                409, "Save this instance's protections on a remaining instance before removing it")
+                        transfers.append((target, copy.deepcopy(protection)))
                 records = self.hub.state.system_state["global_config"][STORE]
                 position = records.index(record)
+                backups = {r["id"]: copy.deepcopy(r["protected"]) for r, _ in transfers}
+                for target, protection in transfers:
+                    if protection not in target["protected"]:
+                        target["protected"].append(protection)
                 records.pop(position)
                 try:
                     await self.save()
                 except HTTPException:
                     records.insert(position, record)
+                    for target, _ in transfers:
+                        target["protected"] = backups[target["id"]]
                     raise
             self.cache.get(tenant, {}).pop(identifier, None)
             self.cache_file(tenant).schedule_save()
+            credentials = getattr(self.hub, "credential_compliance", None)
+            if credentials is not None:
+                credentials.cache.get(tenant, {}).pop(identifier, None)
+                credentials.cache_file(tenant).schedule_save()
 
     async def set_policy(self, tenant, identifier, body):
         """Save explicit exemptions and bind removal approval to a complete fresh audit."""
@@ -345,6 +365,9 @@ class AccountCompliance:
                 raise HTTPException(400, "Select protected accounts from this instance's audited user list")
             exemptions = [{"id": i, "username": known[i]["username"]}
                           for i in sorted(set(body["protected_ids"]))]
+            # Keep historical names while the stable identity remains explicitly protected.
+            exemptions.extend(copy.deepcopy(p) for p in instance["protected"]
+                              if p["id"] in body["protected_ids"] and p not in exemptions)
             revision = self.revision(instance) if body["auto_purge"] else None
             safer_change = (instance["auto_purge"] and body["auto_purge"]
                             and instance.get("approved_revision") == revision

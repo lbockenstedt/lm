@@ -93,6 +93,36 @@ def test_compliance_discards_a_slow_previous_tenant():
     assert result["hidden"]
 
 
+def test_partial_firewall_audit_never_toasts_complete_success():
+    """Parsed configuration without runtime evidence is visibly incomplete."""
+    module = (WEBUI / "js/views/compliance.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        const toasts = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const report = {{
+            tenant_name: 'One', coverage: {{}},
+            firewalls: [{{id: 'f1', name: 'Firewall', status: 'partial',
+                evidence: {{rules: [], nat: [], limitations: []}}}}],
+            credentials: {{targets: []}}, api_keys: [],
+        }};
+        globalThis.fetch = async () => ({{ok: true, json: async () => report}});
+        await import({json.dumps(module)});
+        lmViews.compliance(root);
+        await new Promise(setImmediate);
+        await root._lmActions.audit({{dataset: {{id: 'f1'}}}});
+        console.log(JSON.stringify({{toasts}}));
+    """)
+    assert result["toasts"][-1][1] == "info"
+    assert "partial" in result["toasts"][-1][0].lower()
+
+
 def test_compliance_discards_an_older_same_tenant_refresh():
     """Older reads cannot overwrite the newest evidence on the same tenant."""
     module = (WEBUI / "js/views/compliance.js").as_uri()

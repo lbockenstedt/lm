@@ -91,6 +91,60 @@ async def inventory(env):
 
 
 @pytest.mark.asyncio
+async def test_removal_requires_real_sibling_credential_protection_and_invalidates_binding(env):
+    """Connection removal cannot drop saved API-key protections on another instance."""
+    await cred_vault.put_secret(env.hub, "t1", "sibling-identity", env.value,
+                               mode="hub", psk="fake-tenant-psk")
+    sibling = await env.accounts.add("t1", "Other workspace", {"bucket": "t1", "name": "sibling-identity"})
+    await inventory(env)
+    await env.service.audit("t1", sibling)
+    await env.service.set_protections("t1", env.instance_id, [IMPORTANT])
+    assert next(row for row in env.service.report("t1")["instances"][1]["credentials"]
+                if row["id"] == IMPORTANT)["status"] == "protected"
+    with pytest.raises(HTTPException) as caught:
+        await env.accounts.remove_instance("t1", env.instance_id, "Workspace", True)
+    assert caught.value.status_code == 409
+    await env.service.set_protections("t1", sibling, [IMPORTANT])
+    await env.accounts.remove_instance("t1", env.instance_id, "Workspace", True)
+    report = env.service.report("t1")
+    assert env.instance_id not in env.service.cache["t1"]
+    assert [row["id"] for row in report["instances"]] == [sibling]
+    assert report["instances"][0]["error"] == "Run a fresh complete credential inventory"
+    assert next(row for row in report["instances"][0]["credentials"]
+                if row["id"] == IMPORTANT)["status"] == "protected"
+    assert next(row for row in report["instances"][0]["credentials"]
+                if row["id"] == RETIRED)["status"] == "unknown"
+    assert all(request.method == "GET" for request in env.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_instance_removal_preserves_real_credential_journal_and_invalidates_cache(env, pending):
+    """The published producer and connection-removal consumer share durable intent and caches."""
+    await inventory(env)
+    if pending:
+        env.mode = "pending"
+        action = await env.service.delete("t1", env.instance_id, RETIRED, "Retired integration", True)
+        assert action["outcome"] == "pending"
+        with pytest.raises(HTTPException) as caught:
+            await env.accounts.remove_instance("t1", env.instance_id, "Workspace", True)
+        assert caught.value.status_code == 409
+        assert env.accounts.instance("t1", env.instance_id)["credential_history"][-1]["outcome"] == "pending"
+        assert env.instance_id in env.service.cache["t1"]
+    else:
+        calls = len(env.calls)
+        await env.accounts.remove_instance("t1", env.instance_id, "Workspace", True)
+        assert env.instance_id not in env.service.cache["t1"]
+        assert env.service.report("t1")["instances"] == []
+        await env.service.cycle()
+        assert len(env.calls) == calls
+        await env.service.close()
+        restarted = credentials.CredentialCompliance(env.accounts)
+        assert env.instance_id not in restarted.cache["t1"]
+        await restarted.close()
+
+
+@pytest.mark.asyncio
 async def test_cached_public_inventory_and_verified_named_deletion(env):
     """Reports make no vendor call, discard secrets, and deletion journals before one DELETE."""
     report = await inventory(env)

@@ -75,6 +75,10 @@ The page also displays the existing tenant Credential Vault report: current,
 non-compliant, overdue, unknown and policy-disabled targets, last verified
 change and next due date. Configure the period, stage encrypted versions and
 run bounded SSH checks in **Credential Vault → Credential rotation**.
+An initial **Check** enrolls the credential for recovery even when authentication fails.
+The retained credential/version is then protected from ordinary vault edits and deletion.
+Use **Stage** to supply a new immutable version, then **Check** or an explicitly supported
+**Reset password** to verify the target; a failed check never establishes rotation age.
 Staging does not reset a device password. **Reset password** is available only
 for a supported SSH-managed Aruba switch with a staged newest and previous password.
 The adapter keeps the existing account/group, requires a pinned SSH host and
@@ -114,6 +118,7 @@ workspace users for purge; verify these permissions on the intended workspace.
 Never paste a token into the Accounts page.
 
 **Remove instance** removes the selected LM connection, policy, cached report and local removal history after named confirmation. It never deletes the vault secret, GreenLake users or API keys. Pending vendor removals block it; saved protections must remain on another instance when other connections exist. It waits for in-flight work and stops future scheduled work for the removed connection.
+Historical account names remain protected while their stable account ID is selected. On connection removal, names are retained on a sibling already protecting that ID; otherwise removal is blocked. Deselecting the ID explicitly removes its historical names. Removal also clears API-credential inventory and makes remaining inventory require a fresh audit when its connection bindings change.
 
 New instances are **audit only**. **Audit now** reads all bounded pages of users
 and GreenLake's reported `lastLogin`, without removing anyone. Reports render
