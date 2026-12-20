@@ -88,6 +88,7 @@ def test_empty_input():
 # ── no auto-reboot, ever ─────────────────────────────────────────────────────
 def test_apply_never_invokes_reboot(monkeypatch):
     monkeypatch.setattr(os_update, "_is_root", lambda: True)
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: [])
     monkeypatch.setattr(os_update, "detect_capability",
                         lambda: {"eligible": True, "manager": "apt",
                                  "flavor": "proxmox", "reason": ""})
@@ -251,6 +252,26 @@ def test_helper_script_rejects_bad_package_names_before_apt():
     assert r.returncode == 2
 
 
+def test_helper_only_runs_fixed_headless_dpkg_configuration(tmp_path):
+    """The privileged recovery action accepts no arbitrary arguments."""
+    import os
+    helper = Path(__file__).resolve().parents[2] / "scripts" / "lm-os-update"
+    dpkg = tmp_path / "dpkg"
+    dpkg.write_text('#!/bin/sh\nprintf "%s\\n" "$DEBIAN_FRONTEND" "$LC_ALL" "$@"\n')
+    dpkg.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "LM_OS_UPDATE_UNIT": "1"}
+    result = subprocess.run(["bash", str(helper), "configure"], env=env,
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == ["noninteractive", "C", "--force-confdef", "--force-confold",
+                                          "--configure", "-a"]
+    assert subprocess.run(["bash", str(helper), "configure", "--force-all"],
+                          capture_output=True, text=True, check=False).returncode == 2
+    probe = subprocess.run(["bash", str(helper), "supports-configure"],
+                           capture_output=True, text=True, check=False)
+    assert probe.returncode == 0 and probe.stdout.strip() == "dpkg-configure-v1"
+
+
 # ── fix_access: one-time root/sudo login installs the helper ─────────────────
 
 _FAKE_SU = r'''
@@ -290,11 +311,13 @@ def _blocked(monkeypatch):
     state = {"blocked": True}
     monkeypatch.setattr(os_update, "_privilege_blocker",
                         lambda: "blocked" if state["blocked"] else "")
+    monkeypatch.setattr(os_update, "_supports_dpkg_configure", lambda: not state["blocked"])
     return state
 
 
 def test_fix_access_is_a_noop_when_not_blocked(monkeypatch):
     monkeypatch.setattr(os_update, "_privilege_blocker", lambda: "")
+    monkeypatch.setattr(os_update, "_supports_dpkg_configure", lambda: True)
     assert os_update.fix_access("root", "pw")["status"] == "SUCCESS"
 
 
@@ -363,7 +386,7 @@ def test_apply_names_a_dead_repository_when_apt_gets_a_404(root_node, monkeypatc
         returncode = 100
         stdout = ""
         stderr = _APT_404
-    monkeypatch.setattr(os_update, "_run", lambda argv, t: _R404())
+    monkeypatch.setattr(os_update, "_run", lambda argv, t: _OkRun() if "dpkg" in argv else _R404())
     r = os_update.apply_updates()
     assert r["status"] == "ERROR" and "404" in r["message"]
     assert "past end of support" in r["message"] and "fix the apt sources" in r["message"]
@@ -437,20 +460,157 @@ def test_lists_lock_retries_within_original_timeout(root_node, monkeypatch):
     assert len(calls) == 2 and 0 < calls[1] < calls[0] <= os_update.CHECK_TIMEOUT_S
 
 
-def test_dpkg_journal_blocks_without_configuring(root_node, monkeypatch):
-    """An active or interrupted transaction is not permission to run maintainer scripts."""
+def test_dpkg_journal_is_repaired_only_during_apply(root_node, monkeypatch):
+    """Checks are read-only; an apply recovers before upgrading."""
     calls = _recording_run(monkeypatch)
-    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["0000", "tmp.i"])
+    journal = ["0000"]
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: journal)
     check = os_update.check_updates(refresh=False)
-    assert "dpkg --audit" in check["apply_blocker"] and "fix_access" not in check["features"]
+    assert not check["apply_blocker"] and any("resumed" in w for w in check["warnings"])
+    assert not any("--configure" in cmd for cmd in calls)
+
+    def run(argv, timeout):
+        """Complete the journal when configuration runs."""
+        calls.append(argv)
+        if "--configure" in argv:
+            journal.clear()
+        return _OkRun()
+
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update.apply_updates()["status"] == "SUCCESS"
+    configure = next(i for i, cmd in enumerate(calls) if "--configure" in cmd)
+    upgrade = next(i for i, cmd in enumerate(calls) if "dist-upgrade" in cmd)
+    assert configure < upgrade
+
+
+@pytest.mark.parametrize("packages", [None, ["openssl"]])
+def test_failed_dpkg_configuration_stops_upgrade(root_node, monkeypatch, packages):
+    """A failed recovery never proceeds to full or selected upgrades."""
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    calls = []
+
+    def run(argv, timeout):
+        """Fail the recovery step."""
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "package configuration failed")
+
+    monkeypatch.setattr(os_update, "_run", run)
+    result = os_update.apply_updates(packages)
+    assert result["status"] == "ERROR" and "package configuration failed" in result["message"]
+    assert len(calls) == 1 and "--configure" in calls[0]
+
+
+@pytest.mark.parametrize("lock_error", [
+    "dpkg: error: dpkg frontend lock is locked by another process",
+    "dpkg: error: dpkg database lock was locked by another process",
+    "dpkg: error: dpkg frontend lock was locked by apt process with pid 123",
+    "dpkg: error: dpkg database lock was locked by <unknown> process with pid 123",
+])
+def test_dpkg_lock_is_retried_without_removing_lock_files(root_node, monkeypatch, lock_error):
+    """Wait for a recognized competing dpkg process, then retry."""
+    calls = []
+    now = [0]
+    monkeypatch.setattr(os_update.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(os_update.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+
+    def run(argv, timeout):
+        """Release the lock on the second attempt."""
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 2 if len(calls) == 1 else 0, "", lock_error if len(calls) == 1 else "")
+
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update._configure_dpkg().returncode == 0
+    assert len(calls) == 2 and all("--configure" in cmd for cmd in calls)
+    assert calls[0][:3] == ["env", "LC_ALL=C", "dpkg"]
+
+
+def test_legacy_helper_does_not_make_an_interrupted_node_patchable(monkeypatch):
+    """A node with an old privileged helper needs an authenticated upgrade."""
+    monkeypatch.setattr(os_update, "_is_root", lambda: False)
+    monkeypatch.setattr(os_update, "_privilege_blocker", lambda: "")
+    monkeypatch.setattr(os_update, "detect_capability", lambda: dict(_ELIGIBLE))
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["0001"])
+    monkeypatch.setattr(os_update, "_supports_dpkg_configure", lambda: False)
+    calls = _recording_run(monkeypatch)
+    check = os_update.check_updates(refresh=False)
+    assert "Fix access" in check["apply_blocker"] and "fix_access" in check["features"]
     assert os_update.apply_updates()["status"] == "ERROR"
-    assert not any("dist-upgrade" in cmd or "--configure" in cmd for cmd in calls)
-    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["tmp.i"])
-    assert not os_update.check_updates()["apply_blocker"]
-    monkeypatch.setattr(os_update.os, "listdir", Mock(side_effect=[[], ["0001"], PermissionError(), FileNotFoundError()]))
-    assert "could not be verified" in os_update.apply_updates()["message"]
+    assert not any("--configure" in cmd or "dist-upgrade" in cmd for cmd in calls)
+
+
+def test_unrelated_error_mentioning_dpkg_lock_is_not_retried(root_node, monkeypatch):
+    """Only dpkg's own lock error is safe to retry."""
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 1, "", "package script: dpkg frontend lock was locked by apt process with pid 123"))
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update._configure_dpkg().returncode == 1
+    assert run.call_count == 1
+
+
+@pytest.mark.parametrize("error", [PermissionError(), FileNotFoundError()])
+def test_unreadable_dpkg_journal_still_blocks(root_node, monkeypatch, error):
+    """An unreadable journal is not treated as an interrupted transaction."""
+    monkeypatch.setattr(os_update.os, "listdir", Mock(side_effect=error))
     assert "cannot inspect dpkg" in os_update.apply_updates()["message"]
-    assert "cannot inspect dpkg" in os_update.apply_updates(["openssl"])["message"]
+
+
+def test_successful_configuration_with_remaining_journal_stops_upgrade(root_node, monkeypatch):
+    """Never install when dpkg reports success but its journal remains unfinished."""
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: ["0001"])
+    calls = _recording_run(monkeypatch)
+    assert "could not be verified" in os_update.apply_updates()["message"]
+    assert len(calls) == 1 and "--configure" in calls[0]
+
+
+def test_selected_packages_are_rechecked_after_configuration(root_node, monkeypatch):
+    """Already-unpacked selected packages must not be fetched again."""
+    checks = Mock(side_effect=[_pending("openssl")(), _pending()()])
+    monkeypatch.setattr(os_update, "check_updates", checks)
+    calls = _recording_run(monkeypatch)
+    result = os_update.apply_updates(["openssl"])
+    assert result["status"] == "SUCCESS" and result["skipped"] == ["openssl"]
+    assert len(calls) == 1 and "--configure" in calls[0]
+
+
+def test_old_helper_preserves_healthy_patching_with_visible_warning(monkeypatch):
+    """Older root-owned helpers remain compatible until updated by the operator."""
+    monkeypatch.setattr(os_update, "_is_root", lambda: False)
+    monkeypatch.setattr(os_update, "_privilege_blocker", lambda: "")
+    monkeypatch.setattr(os_update, "_supports_dpkg_configure", lambda: False)
+    monkeypatch.setattr(os_update, "detect_capability", lambda: dict(_ELIGIBLE))
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: [])
+    monkeypatch.setattr(os_update, "_reboot_required", lambda: False)
+    calls = _recording_run(monkeypatch)
+    result = os_update.apply_updates()
+    assert result["status"] == "SUCCESS" and "cannot repair" in result["output"]
+    assert len(calls) == 1 and "dist-upgrade" in calls[0]
+
+
+def test_legacy_helper_warning_survives_long_upgrade_output(monkeypatch):
+    """The operator still sees that automatic recovery was unavailable."""
+    monkeypatch.setattr(os_update, "_is_root", lambda: False)
+    monkeypatch.setattr(os_update, "_privilege_blocker", lambda: "")
+    monkeypatch.setattr(os_update, "_supports_dpkg_configure", lambda: False)
+    monkeypatch.setattr(os_update, "detect_capability", lambda: dict(_ELIGIBLE))
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    monkeypatch.setattr(os_update.os, "listdir", lambda path: [])
+    monkeypatch.setattr(os_update, "_reboot_required", lambda: False)
+    monkeypatch.setattr(os_update, "_run", lambda argv, timeout:
+                        subprocess.CompletedProcess(argv, 0, "x" * 8000, ""))
+    result = os_update.apply_updates()
+    assert "cannot repair" in result["output"] and len(result["output"]) <= 4000
+
+
+def test_unfinished_journal_after_upgrade_is_not_reported_as_success(root_node, monkeypatch):
+    """Post-upgrade verification still checks the journal."""
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    monkeypatch.setattr(os_update, "_dpkg_blocker", Mock(side_effect=["", os_update._DPKG_PENDING]))
+    _recording_run(monkeypatch)
+    result = os_update.apply_updates()
+    assert result["status"] == "ERROR" and "could not be verified" in result["message"]
 
 
 def test_failed_listing_is_not_a_successful_selective_skip(root_node, monkeypatch):
@@ -458,3 +618,77 @@ def test_failed_listing_is_not_a_successful_selective_skip(root_node, monkeypatc
     monkeypatch.setattr(os_update, "_run", lambda argv, timeout:
                         subprocess.CompletedProcess(argv, 100 if "list" in argv else 0, "", ""))
     assert os_update.apply_updates(["openssl"])["status"] == "ERROR"
+
+
+def test_helper_probe_is_unprivileged(monkeypatch):
+    """The capability-restricted AB service can probe without sudo."""
+    monkeypatch.setattr(os_update, "_is_root", lambda: False)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "dpkg-configure-v1\n", ""))
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update._supports_dpkg_configure()
+    assert run.call_args.args[0] == [os_update.HELPER, "supports-configure"]
+
+
+def test_recovery_and_upgrade_share_timeout(root_node, monkeypatch):
+    """Recovery time reduces the time available for the upgrade."""
+    now = [0.0]
+    monkeypatch.setattr(os_update.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    calls = []
+
+    def run(argv, timeout):
+        calls.append((argv, timeout))
+        if "--configure" in argv:
+            now[0] += 100
+        return _OkRun()
+
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update.apply_updates()["status"] == "SUCCESS"
+    assert calls[-1][1] == os_update.APPLY_TIMEOUT_S - 100
+
+
+def test_exhausted_recovery_budget_never_starts_upgrade(root_node, monkeypatch):
+    """Do not start apt after recovery consumes the allotted time."""
+    now = [0.0]
+    monkeypatch.setattr(os_update.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    calls = []
+
+    def run(argv, timeout):
+        calls.append(argv)
+        now[0] += os_update.APPLY_TIMEOUT_S
+        return _OkRun()
+
+    monkeypatch.setattr(os_update, "_run", run)
+    result = os_update.apply_updates()
+    assert result["status"] == "ERROR" and "upgrade was not started" in result["message"]
+    assert len(calls) == 1 and "--configure" in calls[0]
+
+
+def test_dpkg_lock_exhaustion_stops_without_upgrading(root_node, monkeypatch):
+    """A persistently held dpkg lock is reported without deleting it."""
+    now = [0.0]
+    monkeypatch.setattr(os_update.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(os_update.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(os_update, "_APPLY_LOCK_TIMEOUT_S", 5)
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    calls = []
+
+    def run(argv, timeout):
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 2, "", "dpkg: error: dpkg frontend lock was locked by another process")
+
+    monkeypatch.setattr(os_update, "_run", run)
+    assert os_update.apply_updates()["status"] == "ERROR"
+    assert len(calls) == 2 and all("--configure" in cmd for cmd in calls)
+
+
+def test_dpkg_timeout_does_not_run_upgrade(root_node, monkeypatch):
+    """A timed-out recovery leaves the outcome unknown and never starts apt."""
+    monkeypatch.setattr(os_update, "check_updates", _pending("openssl"))
+    run = Mock(side_effect=subprocess.TimeoutExpired("dpkg", 1))
+    monkeypatch.setattr(os_update, "_run", run)
+    result = os_update.apply_updates()
+    assert result["status"] == "ERROR" and "mid-configuration" in result["message"]
+    assert run.call_count == 1
