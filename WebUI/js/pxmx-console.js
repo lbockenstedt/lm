@@ -3405,6 +3405,7 @@ function openConsoleDpaModal() {
         <input type="checkbox" id="dpa-ssh-enabled" class="rounded">
         <span class="text-sm">SSH (authenticated, encrypted)</span>
       </label>
+      <p class="ml-6 mt-1 text-xs text-slate-500">Recommended SSH username: <code>dpa</code>. DPA does not validate the username; authentication uses the DPA password or authorized key.</p>
       <div class="ml-6 mt-1 grid grid-cols-2 gap-2">
         <div><label class="text-xs text-slate-500">Bind address</label>
           <input id="dpa-ssh-bind" placeholder="0.0.0.0" class="w-full border border-slate-300 rounded-md px-3 py-1 text-sm"></div>
