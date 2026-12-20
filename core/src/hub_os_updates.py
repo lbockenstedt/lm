@@ -149,7 +149,7 @@ _APPLY_TIMEOUT_S = 3700.0
 _REBOOT_TIMEOUT_S = 60.0
 # Auto-reboot of a clustered Proxmox node (see _osu_cluster_reboot).
 _MAINT_POLL_S = 15.0
-_MAINT_MIGRATE_TIMEOUT_S = 15 * 60.0
+_MAINT_MIGRATE_TIMEOUT_S = 60 * 60.0
 _REBOOT_GRACE_S = 90.0          # shutdown -r +1, plus time to go down
 _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 # How a run item's automatic reboot ended (``reboot_state``; ``auto_reboot`` is the text). They

@@ -1129,6 +1129,34 @@ async def test_cluster_node_that_does_not_return_stops_the_run(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cluster_reboot_waits_past_15_minutes_for_a_slow_ha_guest(monkeypatch):
+    """An HA guest that takes 59 simulated minutes to leave must not trip the guest-migration
+    deadline (60 min): the node still reboots once the guest clears. Each maintenance status
+    poll advances a fake clock by one minute; only this module's ``time`` is replaced."""
+    import types
+    import hub_os_updates as hou
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(hou, "time", types.SimpleNamespace(time=lambda: clock["t"]))
+    hub, events = _cluster_hub(monkeypatch, [["vm:100"]] * 59 + [[]])
+    maint = hub._osu_maintenance
+
+    async def _slow_poll(n, action):
+        if action == "status":
+            clock["t"] += 60.0  # one simulated minute per poll
+        return await maint(n, action)
+    hub._osu_maintenance = _slow_poll
+    start = clock["t"]
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    reached = {}
+    text, stop, _state = await hub._osu_cluster_reboot_steps(n, {"current": ""}, "auto-reboot",
+                                                             reached)
+    assert clock["t"] - start >= 59 * 60
+    assert reached == {"reboot": True}
+    assert ("reboot", "pve1", "auto-reboot") in events
+    assert "failed" not in text and stop is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["maintenance", "drain", "reboot"])
 async def test_cluster_reboot_that_fails_is_logged_at_error(monkeypatch, caplog, failure):
     """The 'entering maintenance mode' line is INFO, so every way the reboot
