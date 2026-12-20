@@ -10,7 +10,7 @@ import access
 import credential_rotation
 import instance_vault
 from test_push_config_instance_no_cross_spoke_leak import _FakeHub, _config_pushed, _push
-from test_nw_tenant_scoping import _build, _mint
+from test_nw_tenant_scoping import _add_second_acme_scanner, _build, _mint, _scan_stubs
 
 
 def _route_push():
@@ -137,8 +137,9 @@ async def test_bound_current_device_matches_primary_spoke_alias(reconnect, monke
 
 
 @pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("distributed", [False, True])
 def test_current_scan_refuses_shared_spoke_before_resolving_password(
-        scheduled, monkeypatch, tmp_path):
+        scheduled, distributed, monkeypatch, tmp_path):
     """Interactive and scheduled scans cannot send a tenant's current source to shared."""
     import asyncio
     source = {"id": "current", "name": "Current Password", "tenant_id": "beta",
@@ -146,6 +147,13 @@ def test_current_scan_refuses_shared_spoke_before_resolving_password(
               "vault_credential": {"bucket": "beta", "source": "current_password"}}
     client, hub = _build(monkeypatch, tmp_path, shared=True,
                          gc_extra={"nw_scan_credentials": [source]})
+    if distributed:
+        hub.spoke_module_types["nw-shared-2"] = "nw"
+        hub.active_connections.add("nw-shared-2")
+        hub.approved_modules["nw-shared-2"] = True
+        hub.state.system_state["module_metadata"]["nw-shared-2"] = {"tenant_id": "shared"}
+        hub.state.system_state["global_config"]["nw_tenant_cfg"] = {
+            "beta": {"scan": {"distributed": True}}}
     resolved = []
 
     async def current(_hub, tenant):
@@ -163,7 +171,8 @@ def test_current_scan_refuses_shared_spoke_before_resolving_password(
         response = client.post("/setup/nw-scan/run?tenant=beta",
                                cookies={"lm_session": token},
                                json={"credential_ids": ["current"], "targets": ["10.0.0.6"],
-                                     "ip_sources": ["explicit"], "dry_run": True})
+                                     "ip_sources": ["explicit"], "dry_run": True,
+                                     "distributed": distributed})
         assert response.status_code == 503, response.text
         assert "own-tenant NW spoke" in response.json()["detail"]
     assert resolved == []
@@ -203,4 +212,31 @@ def test_current_own_scan_and_legacy_named_shared_scan_remain_available(
     scans = [(sid, payload) for sid, command, payload in hub.calls if command == "NW_SCAN"]
     assert len(scans) == 1 and scans[0][0] == spoke
     assert "test-scan-password" in str(scans[0][1])
+    assert "test-scan-password" not in response.text
+
+
+def test_current_password_distributed_only_to_own_tenant_scanners(monkeypatch, tmp_path):
+    """A distributed current-password scan sends credentials only to own agents."""
+    source = {"id": "current", "tenant_id": "acme", "username": "device-user",
+              "vault_credential": {"bucket": "acme", "source": "current_password"}}
+    client, hub = _build(monkeypatch, tmp_path, shared=True,
+                         gc_extra={"nw_scan_credentials": [source]})
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+
+    async def current(_hub, tenant):
+        """Return the selected tenant's mocked current credential."""
+        assert tenant == "acme"
+        return {"password": "test-scan-password"}
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    token = _mint(hub, "operator", ["acme"], role="tenant_admin")
+    response = client.post("/setup/nw-scan/run?tenant=acme", cookies={"lm_session": token}, json={
+        "distributed": True, "credential_ids": ["current"], "targets": ["10.0.0.6", "10.0.0.7"],
+        "ip_sources": ["explicit"], "dry_run": True})
+    assert response.status_code == 200, response.text
+    scans = [(sid, payload) for sid, command, payload in hub.calls
+             if command == "NW_SCAN" and not payload.get("options", {}).get("pinged")]
+    assert {sid for sid, _ in scans} == {"nw-acme", "nw-acme-2"}
+    assert all("test-scan-password" in str(payload) for _, payload in scans)
     assert "test-scan-password" not in response.text
