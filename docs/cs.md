@@ -31,6 +31,8 @@ The **Configured pairs** table shows each host's reported diagnostic beneath the
 
 **Check-type icons.** Dashboard and Checks rows are tagged by type — 🔔 for an alert check, ℹ️ for an insight (earlier rendered as `(A)` / `(I)`) — keyed off the tenant's `monitored_checks` (`csCheckTypeTag` in `WebUI/sim-views.js`), so you can tell at a glance whether a row is an alert you're meant to keep firing or a softer insight.
 
+New Central workspace OAuth accepts compact hexadecimal or hyphenated workspace IDs and sends compact IDs to the GreenLake token endpoint. An explicit token URL override still takes priority.
+
 ## Entrypoints
 
 - **lm-spoke (native):** `python3 -m src.control_plane` (`CSControlPlane`), systemd `lm-cs.service`, `User=svc_lm`, `--port $CS_API_PORT --host $CS_API_HOST`. Installer `lm-spoke/install_cs.sh` (clones lm core `core/` to `/opt/lm/core`, cs to `/opt/lm/cs`, a cs-OWNED Kea DHCP4 sim instance on the 2nd NIC, `lm-cs.service`, rollback watchdog + sudoers). `--standalone` opts out of hub mode.
