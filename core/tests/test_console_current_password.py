@@ -66,6 +66,30 @@ def test_current_source_follows_latest_version_without_reselection(current_conso
         "t1": "current_password"}
 
 
+@pytest.mark.parametrize("start_current", [False, True])
+def test_blank_named_password_keeps_named_value_even_in_current_mode(
+        current_console, monkeypatch, start_current):
+    """Editing a named login must never copy the unrelated current-source password."""
+    import cred_vault
+    hub, client, value, _calls = current_console
+    value["username"] = "u1"
+    if start_current:
+        assert client.post("/api/console/credentials/selection",
+                           json={"source": "current_password"}).status_code == 200
+    saved = []
+
+    async def put(_hub, bucket, name, payload, **_kwargs):
+        """Capture the actual named vault write."""
+        saved.append((bucket, name, payload))
+
+    monkeypatch.setattr(cred_vault, "put_secret", put, raising=False)
+    result = client.post("/api/console/credentials/set", json={
+        "tenant": "t1", "credentials": [{"username": "u1", "password": ""}]})
+    assert result.status_code == 200, result.text
+    assert saved == [("t1", "console-auto-credentials", {
+        "credentials": [{"username": "u1", "password": "p1"}]})]
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "timeout"])
 def test_current_seed_failure_does_not_break_another_tenants_ports(
         monkeypatch, caplog, failure):

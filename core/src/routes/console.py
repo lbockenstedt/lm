@@ -882,13 +882,13 @@ def register(app, hub, ctx):
                            exc_info=True)
         return creds
 
-    async def _console_creds_in_bucket(hub, bucket):
+    async def _console_creds_in_bucket(hub, bucket, *, named_only=False):
         """Console auto-login creds from ONE explicit vault bucket only — no
         ``__admin__`` fallback and no legacy list secret. Used to show a tenant
         admin exactly the logins it manages (its own tenant bucket), kept
         separate from the inherited global logins it may not enumerate."""
         import credential_rotation
-        if credential_rotation.console_uses_current(hub, bucket):
+        if not named_only and credential_rotation.console_uses_current(hub, bucket):
             return await _console_current_credentials(hub, bucket)
         # Collected logins and the pairs already seen.
         creds, seen = [], set()
@@ -2395,7 +2395,7 @@ def register(app, hub, ctx):
         # Merge blank passwords with the currently-stored login (a kept row
         # submits an empty password because secrets are never echoed back).
         # Build the new list: one row per username, blank passwords keep the stored one.
-        existing = await _console_creds_in_bucket(hub, bucket)
+        existing = await _console_creds_in_bucket(hub, bucket, named_only=True)
         existing_pw = {c.get("username", ""): c.get("password", "") for c in existing}
         creds, seen = [], set()
         for c in ((body or {}).get("credentials") or []):
