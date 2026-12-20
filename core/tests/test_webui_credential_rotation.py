@@ -72,6 +72,30 @@ def test_console_current_source_is_write_only_and_reports_pending():
     assert result["removed"]
 
 
+def test_named_source_save_without_candidate_boxes_preserves_selection():
+    """Omit selection when the modal cannot display named-account checkboxes."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        globalThis.showToast = () => {{}};
+        globalThis.openConsoleCredentialsModal = () => {{}};
+        let body;
+        globalThis.fetch = async (_url, options) => {{
+            body = JSON.parse(options.body);
+            return {{ok: true, json: async () => ({{}})}};
+        }};
+        const root = {{isConnected: true, addEventListener() {{}},
+            querySelector: () => ({{value: 'named'}}), querySelectorAll: () => [],
+            remove() {{this.isConnected = false;}}}};
+        const module = await import({json.dumps(module)});
+        module.bindConsoleSource(root, () => true);
+        await root._lmActions.saveConsoleSource({{dataset: {{tenant: 't1'}}}});
+        console.log(JSON.stringify(body));
+    """)
+    assert result == {"tenant": "t1", "source": "named"}
+
+
 def test_console_source_escapes_unavailable_reason_and_keeps_selection():
     """Unavailable current mode remains identifiable without injecting provider text."""
     module = (WEBUI / "js/views/credential-rotation.js").as_uri()

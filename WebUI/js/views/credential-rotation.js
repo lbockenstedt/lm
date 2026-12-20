@@ -259,11 +259,13 @@ export function bindConsoleSource(root, scopeActive) {
             }
             button.disabled = true;
             try {
+                const body = { tenant: button.dataset.tenant, source };
+                if (source === 'current_password' || boxes.length)
+                    body.selected = source === 'current_password' || names.length === boxes.length ? null : names;
                 const response = await fetch('/api/console/credentials/selection', {
                     method: 'POST', credentials: 'same-origin',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ tenant: button.dataset.tenant, source,
-                        selected: source === 'current_password' || names.length === boxes.length ? null : names }),
+                    body: JSON.stringify(body),
                 });
                 const result = await response.json();
                 if (!response.ok) throw new Error(result.detail || 'Could not save the Console source');

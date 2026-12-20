@@ -117,7 +117,10 @@ Configuration delivery is not evidence that a device password changed: use the
 verified rotation report and current-password scan evidence described above.
 
 API: POST `/api/console/credentials/selection` accepts
-`{"source":"current_password","tenant":"<tenant>"}`; the NW vault reference is
+`{"source":"current_password","tenant":"<tenant>"}`. Explicit `"source":"named"`
+without `selected` preserves the named selection; `selected: null` clears it.
+Legacy requests without `source` retain their existing selection semantics.
+The NW vault reference is
 `{"bucket":"<tenant>","source":"current_password"}`. Source/report responses
 contain no password values. Description edits use
 POST `/tenant/cred-vault/secret/description` with bucket, name, description and PSK.

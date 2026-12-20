@@ -179,6 +179,39 @@ def test_switch_back_to_named_accounts_is_explicit_and_tenant_scoped(current_con
     assert not credential_rotation.console_uses_current(hub, "t1")
 
 
+@pytest.mark.parametrize("start_current", [False, True])
+def test_named_source_without_selection_preserves_existing_subset(current_console, start_current):
+    """Saving a source without rendered candidates must not widen a named selection."""
+    hub, client, _value, _calls = current_console
+    result = client.post("/api/console/credentials/selection",
+                         json={"selected": ["primary"]})
+    assert result.status_code == 200
+    if start_current:
+        assert client.post("/api/console/credentials/selection",
+                           json={"source": "current_password"}).status_code == 200
+    hub.sent.clear()
+    result = client.post("/api/console/credentials/selection", json={"source": "named"})
+    assert result.status_code == 200, result.text
+    assert result.json()["selection_active"] is True
+    assert hub.state.system_state["global_config"]["console_credential_selection"]["t1"] == ["primary"]
+    assert not credential_rotation.console_uses_current(hub, "t1")
+    if start_current:
+        assert hub.sent == [("own", "CONSOLE_SET_CREDENTIALS", {
+            "credentials": [{"username": "u1", "password": "p1"}]})]
+
+
+@pytest.mark.parametrize("body", [{"source": "named", "selected": None}, {}])
+def test_explicit_clear_and_legacy_omission_still_use_all(current_console, body):
+    """Explicit null and older clients without a source retain clear semantics."""
+    hub, client, _value, _calls = current_console
+    assert client.post("/api/console/credentials/selection",
+                       json={"selected": ["primary"]}).status_code == 200
+    result = client.post("/api/console/credentials/selection", json=body)
+    assert result.status_code == 200
+    assert result.json()["selection_active"] is False
+    assert "t1" not in hub.state.system_state["global_config"]["console_credential_selection"]
+
+
 def test_named_source_switch_clears_an_equivalent_stored_tenant_key(current_console):
     """A deliberate named switch cannot leave an equivalent current-source flag behind."""
     hub, client, _value, _calls = current_console

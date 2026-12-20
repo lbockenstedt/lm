@@ -492,7 +492,8 @@ front door, so many console servers are reachable through one address.
    source is an explicit error. Saving/staging refreshes only this tenant's consoles;
    pending delivery is shown separately, and offline agents use the latest source
    on reconnect/next seed. Choose **Named credentials** to return to the existing
-   selection/sweep behavior. Delivery alone is not proof of device-password rotation.
+   selection/sweep behavior; when named candidates cannot be displayed, saving the
+   source preserves the prior selection. Delivery alone is not proof of rotation.
 
 ## Troubleshooting / common questions
 

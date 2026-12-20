@@ -2535,6 +2535,14 @@ def register(app, hub, ctx):
         sources = hub.state.system_state.get("global_config", {}).get("console_credential_sources", {})
         current_key = credential_rotation.console_current_tenant(hub, bucket) or bucket
         was_current = credential_rotation.console_uses_current(hub, bucket)
+        if "source" in body and "selected" not in body:
+            selection_active = _console_get_selection(hub, bucket) is not None
+            result = {"status": "ok", "bucket": bucket, "selection_active": selection_active}
+            if was_current:
+                sources.pop(current_key, None)
+                hub.state._mark_dirty()
+                result["module_refresh"] = await _console_refresh_current_credentials(bucket)
+            return result
         # No selection clears it back to "use everything".
         selected = body.get("selected", None)
         if selected is None:
