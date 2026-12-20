@@ -26,8 +26,7 @@ tenant administrator, not inferred from vault updates; provider-side rotation
 is not implemented. See [Compliance](compliance.md).
 
 **Compliance → Accounts** uses automation-readable GreenLake identity credentials
-from the selected tenant's vault. Use a bearer token or a generic secret containing
-`client_id`, `client_secret` and `workspace_id`; the Accounts page accepts references
+from the selected tenant's vault. Choose **Login (password or OAuth2)**, check **OAuth2 account (ClearPass / GreenLake)**, enter **Client ID**, **Client secret**, and **GreenLake workspace ID**, and select **Automation-readable**. The resulting secret contains `client_id`, `client_secret` and `workspace_id`. A personal client ID alone is not an access token; **API key / token** requires a generated, current GreenLake access token. The Accounts page accepts references
 only. Multiple instances have separate audit policies and shared tenant protections.
 Credential changes require fresh audit/approval before workspace removal.
 
@@ -140,7 +139,7 @@ The add-secret form (`WebUI/main.js:4486-4625`) supports:
 
 | Type | Value shape | Used by |
 | :--- | :--- | :--- |
-| `login` | `{username, password}` | generic |
+| `login` | `{username, password}` or OAuth `{client_id, client_secret}` with `workspace_id` for GreenLake | logins, ClearPass, GreenLake |
 | `apikey` | `{apikey}` | generic |
 | `apipair` (API key + secret) | `{api_key, api_secret}` — always automation-readable | firewalls (e.g. OPNsense) |
 | `token` | `{token}` | generic |
