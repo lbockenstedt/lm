@@ -19,6 +19,43 @@ def test_compliance_navigation_and_inventory_are_wired():
     assert "case 'pfsense':" in (WEBUI / "js/nw.js").read_text()
 
 
+def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_vendor_actions():
+    """The actual credential table, choices and history hide UUID names and read only the hub cache."""
+    module = (WEBUI / "js/views/compliance-credentials.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance';
+        globalThis.currentSubView = 'API Credentials';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => true;
+        globalThis.isAdmin = () => false;
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const uuid = 'ABCDEFAB-1234-4123-8123-123456789ABC';
+        const report = {{instances: [{{id: 'connection-1', name: '<connection>', vault_name: '<vault>',
+            protected: [], credentials: [
+                {{id: 'key-1', name: uuid, status: 'available', can_delete: true}},
+                {{id: 'key-2', name: '<integration>', status: 'protected', can_delete: false}}],
+            history: [{{name: uuid, at: 100000, outcome: 'deleted', actor: '<admin>'}}]}}]}};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.method]);
+            return {{ok: true, json: async () => report}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.complianceCredentials(root);
+        await new Promise(setImmediate);
+        root._lmActions.chooseCredential({{value: 'key-1'}});
+        console.log(JSON.stringify({{hidden: !root.innerHTML.includes(uuid),
+            unnamed: root.innerHTML.includes('Unnamed API credential'),
+            escaped: ['connection', 'vault', 'integration', 'admin'].every(
+                text => root.innerHTML.includes('&lt;' + text + '&gt;')), calls}}));
+    """)
+    assert all(result[key] for key in ("hidden", "unnamed", "escaped"))
+    assert result["calls"] == [["/tenant/compliance/credentials?tenant=t1", "GET"]]
+
+
 def test_real_compliance_actions_escape_evidence_and_save_key_dates():
     """Rendering performs only a cache read; audits and date saves are explicit."""
     module = (WEBUI / "js/views/compliance.js").as_uri()
