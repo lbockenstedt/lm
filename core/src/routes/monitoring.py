@@ -6,6 +6,7 @@ backend — the LM WebUI is the only front end.
 """
 # Regular expressions, used to validate the monitoring server address.
 import hashlib
+import nw_exclusions
 import re
 
 # Request/exception types and the shared logger from the main API module.
@@ -112,19 +113,28 @@ async def inventory_devices(hub):
     # Hosts the nw scan/sweep saw answering SNMP within the last day.
     import time
     import nw_seen_hosts
+    # Do not reintroduce excluded sightings from before a policy change.
+    registries = gc.get("nw_seen_hosts") or {}
+    addresses = {tid: set(reg) for tid, reg in registries.items() if isinstance(reg, dict)}
+    for row in extra:
+        addresses.setdefault(row.get("tenant_id"), set()).add(row["address"])
+    hidden = {tid: nw_exclusions.hidden(hub, tid, ips) for tid, ips in addresses.items()}
+    extra = [row for row in extra if row["address"] not in hidden[row.get("tenant_id")]]
+    visible = {tid: {ip: row for ip, row in reg.items() if ip not in hidden[tid]}
+               for tid, reg in registries.items() if isinstance(reg, dict)}
     # Every address already covered (primary and alternates), so seen hosts do not duplicate them.
     addrs = {str(a or "").strip() for d in list(inv) + extra
              for a in [d.get("address")] + list(d.get("alt_addresses") or [])}
     # Append recently seen hosts that are not already in the list by address or name.
     extra += nw_seen_hosts.monitor_rows(
-        gc.get("nw_seen_hosts") or {}, time.time(), addrs,
+        visible, time.time(), addrs,
         names | {str(n["name"]).casefold() for n in extra})
     # A TrueNAS appliance is named in LM, not by the box's own sysName.
     import access as _acc
     nw_seen_hosts.apply_appliance_names(extra, gc.get("truenas_appliances") or [], _acc.tenant_in)
     # Addresses a scan reached over SNMP, with the vault credential that worked.
     snmp_seen = {ip: e["snmp_credential_id"]
-                 for reg in (gc.get("nw_seen_hosts") or {}).values() if isinstance(reg, dict)
+                 for reg in visible.values()
                  for ip, e in reg.items()
                  if isinstance(e, dict) and e.get("snmp_ok") and e.get("snmp_credential_id")}
     # IPs a user chose to monitor from IPAM (Monitor button): always monitored,
@@ -267,6 +277,9 @@ async def verify_credentials(hub, tenant="default", apply=False):
     gc = hub.state.system_state.get("global_config", {})
     devices = [d for d in (gc.get("nw_devices", []) or []) if isinstance(d, dict)
                and d.get("address") and (d.get("tenant_id") or "default") == tenant]
+    # Excluded devices must not participate as either sources or destinations.
+    blocked = nw_exclusions.hidden(hub, tenant, {d["address"] for d in devices})
+    devices = [d for d in devices if d["address"] not in blocked]
     # Build one SSH credential set per distinct vault login used by these devices.
     sets, seen = [], set()
     for d in devices:
@@ -321,6 +334,12 @@ async def verify_credentials(hub, tenant="default", apply=False):
     # nmap/crawl).
     for spoke_id, devs in by_spoke.items():
         extra_ips = sorted(ip for ip, n in neighbours.items() if n["spoke_id"] == spoke_id)
+        blocked = await nw_exclusions.excluded(
+            hub, tenant, {d["address"] for d in devs} | set(extra_ips), spoke_id)
+        devs = [d for d in devs if d["address"] not in blocked]
+        extra_ips = [ip for ip in extra_ips if ip not in blocked]
+        if not devs and not extra_ips:
+            continue
         res = await hub.request_response(
             spoke_id, "NW_SCAN",
             {"targets": sorted({d["address"] for d in devs} | set(extra_ips)), "credentials": creds,
