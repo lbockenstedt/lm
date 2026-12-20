@@ -224,7 +224,7 @@ export function consoleSourceMarkup(current, tenant) {
     if (!tenant) return '';
     return safeHtml`<div class="pt-2 border-t border-slate-100">
         <label class="block text-xs font-semibold text-slate-600 mb-1">Console credential source</label>
-        <select data-console-source data-change="consoleSourceChanged" class="border border-slate-300 rounded px-2 py-1 text-sm">
+        <select data-console-source data-action="consoleSourceChanged" class="border border-slate-300 rounded px-2 py-1 text-sm">
             <option value="named" ${!current?.selected ? safeHtml`selected` : ''}>Named credentials</option>
             <option value="current_password" ${current?.selected ? safeHtml`selected` : ''}
                 ${!current?.available ? safeHtml`disabled` : ''}>Current Password</option>

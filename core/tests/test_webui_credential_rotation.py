@@ -5,6 +5,45 @@ from test_webui_safe_html import _run
 from webui_src import WEBUI
 
 
+def test_console_source_change_event_allows_leaving_unavailable_current_mode():
+    """Real delegated change events enable named mode, reject unavailable current and ignore stale scope."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.lmViews = {{}};
+        const module = await import({json.dumps(module)});
+        const html = String(module.consoleSourceMarkup({{selected: true, available: false}}, 't1'));
+        // Derive the event attributes from rendered markup, not the handler itself.
+        const tag = html.match(/<select\\b[^>]*>/)[0];
+        const attrs = Object.fromEntries([...tag.matchAll(/(data-[\\w-]+)="([^"]*)"/g)]
+            .map(match => [match[1], match[2]]));
+        const button = {{disabled: /<button\\b[^>]*\\bdisabled\\b/.test(html)}};
+        const select = {{tagName: 'SELECT', value: 'named', selectedOptions: [{{disabled: false}}],
+            getAttribute: attr => attrs[attr],
+            closest: selector => attrs[selector.slice(1, -1)] ? select : null}};
+        const listeners = {{}};
+        const root = {{isConnected: true, contains: el => el === select,
+            addEventListener: (type, handler) => listeners[type] = handler,
+            querySelector: () => button}};
+        let active = true;
+        module.bindConsoleSource(root, () => active);
+        const initiallyDisabled = button.disabled;
+        listeners.change({{target: select}});
+        const namedEnabled = !button.disabled;
+        select.value = 'current_password';
+        select.selectedOptions = [{{disabled: true}}];
+        listeners.change({{target: select}});
+        const currentDisabled = button.disabled;
+        active = false;
+        select.value = 'named';
+        select.selectedOptions = [{{disabled: false}}];
+        listeners.change({{target: select}});
+        console.log(JSON.stringify({{initiallyDisabled, namedEnabled, currentDisabled,
+            staleUnchanged: button.disabled}}));
+    """)
+    assert all(result.values())
+
+
 def test_console_current_source_is_write_only_and_reports_pending():
     """Saving a source sends no secret and distinguishes pending delivery."""
     module = (WEBUI / "js/views/credential-rotation.js").as_uri()
