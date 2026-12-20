@@ -2793,7 +2793,9 @@ async function runNwScan(btn, dryRun) {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) { if (out) out.innerHTML = `<p class="text-red-500">Scan failed: ${escapeHtml(d.detail || String(r.status))}</p>`; return; }
         _renderNwScanResults(d);
-        if (!dryRun && (d.added || []).length) { showToast(`Added ${d.added.length} discovered device(s).`, 'success'); loadAllDevices(); }
+        if (d.status === 'partial') showToast((d.warnings || []).join('; '), 'warning');
+        else if (!dryRun && (d.added || []).length) showToast(`Added ${d.added.length} discovered device(s).`, 'success');
+        if (!dryRun && (d.added || []).length) loadAllDevices();
     } catch (e) {
         if (out) out.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(e.message)}</p>`;
     } finally {

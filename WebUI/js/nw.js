@@ -1920,7 +1920,8 @@ async function runNwTenantScan(btn, dryRun) {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) { if (out) out.innerHTML = `<p class="text-red-500">Scan failed: ${escapeHtml(d.detail || String(r.status))}</p>`; return; }
         _renderNwScanResults2(out, d);
-        if (!dryRun && (d.added || []).length) showToast(`Added ${d.added.length} discovered device(s).`, 'success');
+        if (d.status === 'partial') showToast((d.warnings || []).join('; '), 'warning');
+        else if (!dryRun && (d.added || []).length) showToast(`Added ${d.added.length} discovered device(s).`, 'success');
     } catch (e) {
         if (out) out.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(e.message)}</p>`;
     } finally {

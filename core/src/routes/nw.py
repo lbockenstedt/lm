@@ -63,14 +63,15 @@ _NW_TOPO_DEV_FIELDS = ("id", "tenant_id", "spoke_id", "name", "hostname", "addre
 
 async def _observe_scan_password(*args, **kwargs):
     """Surface unavailable vault evidence explicitly after a completed NW scan."""
-    import cred_vault
     import credential_rotation
     try:
         await credential_rotation.observe_scan(*args, **kwargs)
-    except cred_vault.CredVaultError as exc:
-        raise HTTPException(
-            status_code=502, detail="NW scan completed, but current-password evidence "
-            "is unavailable. Check the selected vault password and retry.") from exc
+    except credential_rotation.ScanEvidenceUnavailable:
+        return ("Current-password evidence is unavailable and was recorded as Unknown. "
+                "Check the selected vault password and retry.")
+    except Exception:
+        logger.error("NW scan current-password evidence could not be persisted")
+        raise
 
 
 def _nb_rows(resp, key):
@@ -3223,12 +3224,17 @@ def register(app, hub, ctx):
         # Every batch failed: a scheduled scan reports an error, an interactive one gets a 500.
         if len(failed) == len(outcomes):
             e = failed[0]
-            await _observe_scan_password(
-                hub, tenant_id, spoke_id, [], overlaid, rotation_context, scanned_addresses=targets)
             logger.error("nw scan failed (tenant=%s): %s", tenant_id, e)
+            warning = None
+            try:
+                warning = await _observe_scan_password(
+                    hub, tenant_id, spoke_id, [], overlaid, rotation_context, scanned_addresses=targets)
+            except Exception:
+                logger.error("Failed NW scan evidence could not be persisted; retaining original scan failure")
+                warning = "Current-password evidence could not be persisted; the scan failed."
             if system:
                 return {"status": "error", "reason": str(e), "tenant": tenant_id,
-                        "added": [], "identified": []}
+                        "added": [], "identified": [], "warnings": [warning] if warning else []}
             raise HTTPException(status_code=500, detail=f"scan failed: {e}")
         # Some batches failed: log it and keep the rest.
         if failed:
@@ -3519,12 +3525,14 @@ def register(app, hub, ctx):
                               lambda: _nw_poll_discovered(hub, poll_ids))
 
         # Password evidence uses only hub-held candidates and the pre-scan tenant/identity binding.
-        await _observe_scan_password(
+        warning = await _observe_scan_password(
             hub, tenant_id, spoke_id, identified + reachable, overlaid, rotation_context,
             added_ids={device["id"] for device in added}, scanned_addresses=targets)
         # The full scan result.
         return {
-            "status": "ok",
+            "status": "partial" if warning else "ok",
+            "warnings": [warning] if warning else [],
+            **({"credential_evidence": "unavailable"} if warning else {}),
             "tenant": tenant_id,
             "spoke_id": spoke_id,
             "targets": len(targets),
