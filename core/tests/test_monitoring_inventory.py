@@ -204,6 +204,8 @@ def test_monitoring_sync_config_defaults_and_status_record():
     monitoring.record_monitoring_sync(hub, res={"payload": {"data": {"created": 2, "errors": ["x"]}}})
     st = hub.state.system_state["global_config"]["monitoring_sync_status"]
     assert st["status"] == "error" and st["created"] == 2 and st["errors"] == 1
+    monitoring.record_monitoring_sync(hub, res={"payload": {"data": {"status": "ERROR", "message": "offline"}}})
+    assert hub.state.system_state["global_config"]["monitoring_sync_status"]["status"] == "error"
 
 
 def test_device_moved_into_tenant_group_uses_member_snmp_and_proxies(monkeypatch):
