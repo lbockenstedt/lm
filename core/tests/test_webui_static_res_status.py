@@ -379,3 +379,31 @@ def test_alert_names_and_vm_agents_show_uppercase_with_raw_values_kept():
                     [AGENT_A, "HOST-A · 0 VMs"],
                     [AGENT_B, "CLUSTER-B [NODE1, NODE2] · 3 VMs"]]
     assert kept == AGENT_B
+
+
+@pytest.mark.parametrize("names", ["missing", "uuid", "mixed"])
+def test_alert_and_vm_fallbacks_hide_uuid_names_but_keep_diagnostic_identities(names):
+    """Both actual browser consumers skip UUID-valued names and retain raw request identities."""
+    value = ALERT_ID if names != "missing" else ""
+    fallback = "Host-Fallback" if names == "mixed" else value
+    alerts = {"active_alerts": [{"spoke_id": ALERT_ID, "display_name": value,
+                                 "name": fallback, "tier": "error"}]}
+    sources = {"sources": [], "agents": [{"agent_id": ALERT_ID, "cluster": value,
+                                         "hostname": fallback, "vm_count": 0}]}
+    routes = {"/setup/spoke-alerts": (200, alerts), "/setup/vm-sync/sources": (200, sources)}
+    with sync_api.sync_playwright() as p:
+        browser, page, _ = _page(p, routes)
+        page.add_script_tag(content=ESCAPE_JS + API_JSON_JS)
+        page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+            '<div id="spoke-alerts-status"></div><select id="vm-sync-source"></select>'
+            + '<select id="vm-sync-agent"></select>')""")
+        page.evaluate("loadSpokeAlerts()")
+        label = page.inner_text("#spoke-alerts-status span.font-mono")
+        title = page.get_attribute("#spoke-alerts-status span.font-mono", "title")
+        page.evaluate("loadVmSyncSources()")
+        option = page.evaluate("document.getElementById('vm-sync-agent').options[1].textContent")
+        identifier = page.evaluate("document.getElementById('vm-sync-agent').options[1].value")
+        browser.close()
+    expected = "HOST-FALLBACK" if names == "mixed" else "UNKNOWN DEVICE"
+    assert label == expected and option == expected + " · 0 VMs"
+    assert title == identifier == ALERT_ID

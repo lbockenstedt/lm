@@ -20,6 +20,10 @@ _CHECK_INTERVAL = 300
 _LOCKS = weakref.WeakKeyDictionary()
 
 
+class ScanEvidenceUnavailable(cred_vault.CredVaultError):
+    """Signal unavailable vault evidence only after Unknown observations were persisted."""
+
+
 def _lock(hub, tenant):
     """Serialize version changes and observations for one tenant on this hub."""
     return _LOCKS.setdefault(hub, {}).setdefault(tenant, asyncio.Lock())
@@ -284,10 +288,12 @@ async def observe_scan(hub, tenant, spoke_id, results, credentials, context, add
                 "reason": ("Pinned password-only SSH authenticated with the selected password"
                            if status == "current" else "Pinned password-only SSH authenticated with another password"
                            if status == "non_compliant" else
+                           "Current vault password is unavailable; scan evidence is Unknown"
+                           if vault_error is not None else
                            "Scan did not provide trusted password-only SSH evidence for this inventory account and endpoint")}
         await _save(hub, tenant, state)
         if vault_error is not None:
-            raise cred_vault.CredVaultError(
+            raise ScanEvidenceUnavailable(
                 "Current vault password unavailable; scanned password evidence is Unknown") from vault_error
 
 
@@ -307,7 +313,8 @@ def scan_report(hub, tenant, now):
                   and isinstance(checked, int) and 0 <= now - checked <= _DAY)
         rows.append({"target": record.get("name") or "Unnamed device",
                      "status": observation.get("status", "unknown") if usable else "unknown",
-                     "last_checked_at": checked, "credential": observation.get("credential"),
+                     "last_checked_at": checked if usable else None,
+                     "credential": observation.get("credential") if usable else None,
                      "reason": observation.get("reason") if usable else
                      "Select a current tenant password and run a fresh trusted NW scan"})
     return rows
