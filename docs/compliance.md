@@ -194,6 +194,11 @@ connection, not necessarily every user's keys. Creation and update dates are
 metadata, not evidence of last use. There is no automatic age-based deletion.
 
 Failed background inventories retain warm rows and back off for 5, 10, 20 minutes and so on, capped at 24 hours; connection changes do not bypass an active backoff. **Inventory now** can retry earlier after the existing five-minute minimum interval. Successful inventory or deletion inventory clears the retry state. Reports distinguish never-run, stale, failed, changed-connection and wrong-workspace evidence, and retain pending history even when its credential is missing from the current list.
+Reports distinguish inventory failures from deletion failures; older or unrecognized
+failure origins are labeled as an unspecified credential operation failure.
+Every failure still blocks deletion until a fresh successful inventory.
+Invalid retry metadata is ignored safely: inventory/background validation
+diagnoses it, but repeated report reads neither repeat warnings nor change state.
 
 The connection needs GreenLake **Workspace View** permission for inventory and
 **Workspace Delete** for deletion. To permit deletion, every Accounts connection
@@ -218,7 +223,16 @@ A durable intent is saved before sending the single DELETE request. Confirmed
 absence from the same connection's credential inventory records deletion;
 token invalidation timing is not proven by that check.
 
-A failure before sending DELETE is `not_attempted`; a definite DELETE HTTP 404 is `already_absent`, never a claim that LM removed the credential. If an operation and its final history write both fail, the error retains the original cause and explicitly reports that the final outcome could not be saved.
+A failure before sending DELETE is `not_attempted`; a connection change after
+durable intent retains its specific connection-change explanation.
+A DELETE HTTP 404 remains `pending`: absence versus scope/visibility is not
+established by that response. LM retains the cached row and its inventory
+timestamp, makes no removal claim and never repeats DELETE. A later separate,
+complete inventory can reconcile absence under the same source client and workspace.
+If an operation and its final history write both fail, the explicitly captured
+operation error retains its original cause and reports the secondary save failure.
+A successful operation whose final save fails reports the storage failure,
+not an unrelated exception from its caller; cancellation remains cancellation.
 
 Inspect **Deletion history** after every attempt. A definite provider rejection
 is recorded as `rejected`; an uncertain request or failed verification remains
