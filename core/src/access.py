@@ -3194,6 +3194,11 @@ async def foreign_tenant_ips(hub, tenant_id, ips, own_vrf_only: bool = False) ->
     either VRF is unknown the prefix still counts."""
     # Tenant networks, this tenant, and its group members.
     nets_by_tid = await _tenant_networks(hub)
+    return foreign_ips_in_networks(hub, tenant_id, ips, nets_by_tid, own_vrf_only)
+
+
+def foreign_ips_in_networks(hub, tenant_id, ips, nets_by_tid, own_vrf_only=False):
+    """Apply the same ownership rules to a live or cache-only prefix snapshot."""
     mine = str(tenant_id or ADMIN_TENANT_ID)
     # A tenant group owns no prefixes itself; its member tenants' are its own.
     members = _GROUP_MEMBERS.get(_norm_tenant_id(mine), set())

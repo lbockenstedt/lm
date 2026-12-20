@@ -249,6 +249,17 @@ async def test_a_cycle_with_a_device_on_a_disconnected_spoke_is_not_a_full_sweep
 # ── full cycle: per-tenant (IP) + unscoped (MAC-only) pushes ─────────────────
 
 @pytest.mark.asyncio
+async def test_excluded_switch_sighting_cannot_replace_inventory():
+    """Removing the last address from a partial observation is not a delete."""
+    h = _hub_with_responses()
+    gc = h.state.system_state["global_config"]
+    gc["nw_tenant_cfg"] = {"acme": {"scan": {"exclusions": [{"cidr": "10.20.0.5/32"}]}}}
+    await h.sync_tenant_nw_devices("acme")
+    assert h.sync_payloads[0]["devices"] == []
+    assert h.sync_payloads[0]["replace"] is False
+
+
+@pytest.mark.asyncio
 async def test_run_all_pushes_ip_records_per_tenant_and_mac_only_unscoped():
     h = _hub_with_responses()
     agg = await h.run_nw_discovery_sync_all()

@@ -1206,7 +1206,8 @@ def test_scheduled_scan_checks_known_ips_and_pushes_every_responder(monkeypatch,
     assert seen["10.7.0.5"]["hostname"] == "pdu-a"
 
 
-def test_own_agent_scan_skips_same_vrf_foreign_hosts_but_keeps_relocatable(monkeypatch, tmp_path):
+def test_foreign_exclusion_precedes_relocation(monkeypatch, tmp_path):
+    """An agent move does not grant permission to probe a foreign subnet."""
     _client, hub = _build(monkeypatch, tmp_path)
 
     async def prefixes(_hub, _tid):
@@ -1234,7 +1235,35 @@ def test_own_agent_scan_skips_same_vrf_foreign_hosts_but_keeps_relocatable(monke
     asyncio.run(hub.run_nw_scheduled_scan("acme"))
     scan = next(d for _s, c, d in hub.calls if c == "NW_SCAN")
     assert calls[0] is True
-    assert "10.0.0.3" in scan["targets"] and "10.0.0.5" not in scan["targets"]
+    assert not {"10.0.0.3", "10.0.0.5"}.intersection(scan["targets"])
+
+
+def test_nw_exclusions_saved_atomically_and_enforced(monkeypatch, tmp_path):
+    """Invalid, stale and foreign edits do not undo saved address protections."""
+    client, hub = _build(monkeypatch, tmp_path)
+    _noop_push(hub)
+    cookies = {"lm_session": _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")}
+    url = "/api/nw/tenant-config"
+    rules = [{"cidr": "192.0.2.0/25", "reason": "Reserved"}, {"cidr": "192.0.2.200"}]
+    response = client.post(url, json={"scan": {"exclusions": rules}}, cookies=cookies)
+    assert response.status_code == 200
+    saved = response.json()["scan"]["exclusions"]
+    assert saved == [rules[0], {"cidr": "192.0.2.200/32", "reason": ""}]
+    # Reject malformed replacements instead of quietly broadening access.
+    for invalid in (None, "bad", [{"cidr": "192.0.2.9/24"}], [{"cidr": "::1"}]):
+        assert client.post(url, json={"scan": {"exclusions": invalid}}, cookies=cookies).status_code == 400
+    assert client.post(url, json={"tenant": "othercorp", "scan": {"exclusions": []}},
+                       cookies=cookies).status_code == 403
+    assert client.post(url, json={"scan": {"exclusions": [], "previous_exclusions": []}},
+                       cookies=cookies).status_code == 409
+    assert client.get(url, cookies=cookies).json()["scan"]["exclusions"] == saved
+    # No agent call, even for explicit targets.
+    for name in ("get_dns_spoke_for_tenant", "get_dhcp_spoke_for_tenant", "get_cppm_spoke_for_tenant"):
+        setattr(hub, name, lambda *_a, **_k: None)
+    hub.calls.clear()
+    result = asyncio.run(hub.run_nw_scheduled_scan("acme", targets=["192.0.2.1", "192.0.2.200"]))
+    assert result["sources"]["excluded"] == 2
+    assert not any(cmd in ("NW_SCAN", "NW_PING_SWEEP") for _, cmd, _ in hub.calls)
 
 
 def test_sweep_on_shared_agent_never_records_another_tenants_hosts(monkeypatch, tmp_path):
@@ -1270,6 +1299,7 @@ def test_sweep_on_shared_agent_never_records_another_tenants_hosts(monkeypatch, 
     gc = hub.state.system_state["global_config"]
     seen = gc["nw_seen_hosts"]["acme"]
     assert "10.9.3.7" in seen and "10.9.3.8" not in seen
+    assert all("10.9.3.8" not in data.get("targets", []) for _, _, data in hub.calls)
     found = {d["address"] for d in gc["nw_sweep"]["acme"]["discovered"]}
     assert "10.9.3.7" in found and "10.9.3.8" not in found
 
@@ -1366,6 +1396,19 @@ def _sweep_hub(monkeypatch, tmp_path, alive, gateway_done=True,
     if gateway_done:
         gc["nw_gw_sweep"] = {"acme": {"cursor": 0, "cycle_done_at": time.time()}}
     return hub, gc
+
+
+def test_excluded_subnet_never_reaches_gateway_or_host_sweep(monkeypatch, tmp_path):
+    """A saved exclusion applies before contact and to cached and unsolicited replies."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"], gateway_done=False)
+    gc["nw_tenant_cfg"] = {"ACME": {"scan": {"exclusions": [{"cidr": "10.9.1.0/24"}]}}}
+    gc["nw_sweep"] = {"acme": {"discovered": [{"address": "10.9.1.1"}]}}
+    assert asyncio.run(hub.run_nw_sweep_step("acme", force=True))["added"] == 0
+    assert asyncio.run(hub.run_nw_sweep_step("acme", force=True))["status"] == "ok"
+    assert not gc["nw_sweep"]["acme"]["discovered"]
+    assert not any(cmd == "NW_SCAN" for _, cmd, _ in hub.calls)
+    sent = [ip for _, cmd, data in hub.calls if cmd == "NW_PING_SWEEP" for ip in data["targets"]]
+    assert "10.9.2.1" in sent and not any(ip.startswith("10.9.1.") for ip in sent)
 
 
 def test_sweep_probes_at_most_1024_responders_and_resumes_after_the_last(monkeypatch, tmp_path):
