@@ -315,3 +315,23 @@ def test_repo_sync_hub_message_drops_only_the_legacy_version_numbers():
             got.append(page.evaluate("document.querySelector('#repo-sync-status p.mt-1').textContent"))
         browser.close()
     assert got == [want for _msg, want in MESSAGES]
+
+
+def test_monitoring_sync_error_reply_is_not_toasted_as_success():
+    """An ERROR inside the relayed reply must not produce the success toast."""
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.set_content('<button id="mon-sync-run-btn">Sync now</button>')
+        page.add_script_tag(path=str(WEBUI / "js/sync-sources.js"))
+        page.evaluate("""() => {
+            window.apiJson = async () => ({payload: {data: {
+                status: 'ERROR', errors: ['host refresh failed']
+            }}});
+            window.showToast = (message, tone) => { window.toast = [message, tone]; };
+            window.loadMonitoringSync = async () => {};
+        }""")
+        page.evaluate("runMonitoringSyncNow()")
+        toast = page.evaluate("window.toast")
+        browser.close()
+    assert toast == ["Sync failed: host refresh failed", "error"]

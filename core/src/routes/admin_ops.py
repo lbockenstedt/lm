@@ -40,7 +40,7 @@ import secrets
 # Hub HTTP error type, request object and shared logger.
 from api import HTTPException, Request, logger
 # Helper that unwraps a spoke's relayed reply envelope.
-from access import raw_tenant_id, same_tenant, tenant_is_shared, unwrap_spoke
+from access import raw_tenant_id, safe_external_url, same_tenant, tenant_is_shared, unwrap_spoke
 
 # Argument-shape guard for the diagnostic bundle's unit / repo / log / lines
 # parameters. Deliberately strict: letters, digits, and the handful of path /
@@ -445,7 +445,8 @@ def register(app, hub, ctx):
         """Drive the monitoring spoke from a hub shell (status / sync / rebuild).
         Body: {"command": "MON_STATUS"|"MON_HOSTS"|"MON_SYNC"|"MON_REBUILD", "dry_run": bool,
         "devices": [...]?}. Without ``devices`` the list is built from the hub's
-        nw_devices inventory ({tenant, name, type, ip, snmp})."""
+        nw_devices inventory ({tenant, name, type, ip, snmp}). UPDATE_CONFIG merges
+        provided keys into the stored config so a URL-only patch preserves settings."""
         # Check both gates, then read the JSON body (a bad/missing body becomes {}).
         _guard(request)
         try:
@@ -462,13 +463,21 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=503, detail="no connected monitoring spoke")
         # Payload sent to the spoke; empty for a plain status request.
         payload = {}
-        # UPDATE_CONFIG: store and push the supplied monitoring config instead of an RPC.
+        # UPDATE_CONFIG is a patch: operators can change the endpoint without
+        # replacing the token, TLS policy, or sync settings already stored.
         if cmd == "UPDATE_CONFIG":
-            payload = dict((body or {}).get("config") or {})
+            patch = (body or {}).get("config")
+            if not isinstance(patch, dict):
+                raise HTTPException(status_code=400, detail="'config' must be an object")
+            url = patch.get("url")
+            if "url" in patch and not safe_external_url(url, require_https=True):
+                raise HTTPException(status_code=400, detail="monitoring url must be a safe HTTPS URL")
+            current = hub.state.get_global_config().get("monitoring")
+            payload = {**(current if isinstance(current, dict) else {}), **patch}
             # Persist so the hub re-pushes it on every reconnect/restart.
             hub.state.update_global_config({"monitoring": payload})
             await hub.push_config_to_spoke(sid)
-            return {"status": "ok", "spoke": sid, "result": "config stored and pushed"}
+            return {"status": "ok", "spoke": sid, "result": "config stored; push requested, verify with MON_STATUS"}
         # Host/sync/rebuild need a device list: use the caller's or build it from inventory.
         elif cmd != "MON_STATUS":
             devices = (body or {}).get("devices")
