@@ -966,16 +966,17 @@ function _realSpokeName(name, sid) {
 }
 
 // Label and hover title for one spoke row. Order: display_name, hostname, then
-// the header spokeHealth name. With none of them, a non-UUID id is shown as is
-// and a UUID shows as 'Unknown device' (also in the title, so the UUID never shows).
+// the header spokeHealth name. With none of them, a non-UUID id is shown uppercase
+// and a UUID shows as 'UNKNOWN DEVICE' (also in the title, so the UUID never shows).
+// The display is uppercase; the identity checks above use the raw values.
 function _repoSyncSpokeLabel(sid, names) {
     const n = names.get(sid) || {};
     const h = (window.spokeHealth || {})[sid] || {};
     const name = _realSpokeName(n.display_name, sid) || _realSpokeName(n.hostname, sid)
         || _realSpokeName(h.name, sid);
-    if (name) return { label: name, title: name };
-    if (_isUuidLike(sid)) return { label: 'Unknown device', title: 'Unknown device' };
-    return { label: sid, title: sid };
+    if (name) return { label: name.toUpperCase(), title: name.toUpperCase() };
+    if (_isUuidLike(sid)) return { label: 'UNKNOWN DEVICE', title: 'UNKNOWN DEVICE' };
+    return { label: sid.toUpperCase(), title: sid.toUpperCase() };
 }
 
 // Legacy hub update messages (core/src/update_pipeline.py) carry version numbers.
@@ -1288,7 +1289,8 @@ async function loadSpokeAlerts() {
         // mirror the header-tray resolver: display_name/name on the entry, else
         // the spokeHealth map, else the raw id. Keep the UUID in a hover title.
         const _h = (window.spokeHealth || {})[a.spoke_id];
-        const _nm = a.display_name || a.name || (_h && _h.name) || a.spoke_id;
+        // Display only: the uppercase name is shown; the raw spoke_id stays in the title.
+        const _nm = String(a.display_name || a.name || (_h && _h.name) || a.spoke_id || '').toUpperCase();
         return `<div class="border border-slate-200 rounded-md p-3">
             <div class="flex items-center justify-between mb-1">
                 <span class="text-sm font-mono text-slate-700" title="${esc(a.spoke_id)}">${esc(_nm)}</span>
@@ -1324,8 +1326,10 @@ async function loadVmSyncSources() {
             const agents = data.agents || [];
             agSel.innerHTML = '<option value="">All connected servers</option>'
                 + agents.map(a => {
-                    const nodes = (a.nodes || []).join(', ');
-                    const label = `${a.cluster || a.hostname || a.agent_id}${nodes ? ' [' + nodes + ']' : ''} · ${a.vm_count || 0} VMs`;
+                    // Display only: name and nodes are uppercase; the option value stays a.agent_id.
+                    const nodes = (a.nodes || []).join(', ').toUpperCase();
+                    const name = String(a.cluster || a.hostname || a.agent_id).toUpperCase();
+                    const label = `${name}${nodes ? ' [' + nodes + ']' : ''} · ${a.vm_count || 0} VMs`;
                     return `<option value="${escapeHtml(a.agent_id)}">${escapeHtml(label)}</option>`;
                 }).join('');
             if (!agents.length) {

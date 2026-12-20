@@ -116,7 +116,8 @@ def test_secret_name_is_escaped_into_the_inline_handler():
     assert "encodeURIComponent(preset.name).replace(/'/g, '%27')" in src
 
 
-def test_greenlake_oauth_browser_fields_save_and_preserve_clearpass_shape():
+@pytest.mark.parametrize("workspace", ["01234567-89ab-cdef-0123-456789abcdef", "0123456789abcdef0123456789abcdef"])
+def test_greenlake_oauth_browser_fields_save_and_preserve_clearpass_shape(workspace):
     """The actual vault form saves all three OAuth fields and rejects partial or malformed input."""
     sync_api = pytest.importorskip("playwright.sync_api")
     source = _src()
@@ -125,7 +126,6 @@ def test_greenlake_oauth_browser_fields_save_and_preserve_clearpass_shape():
         "_cvAddSecretModal", "_cvRenderAddFields", "_cvRenderLoginFields",
         "_cvLoginToggleOauth", "_cvCollectAddValue", "_cvFillAddFields", "_cvDoAddSecret",
     ))
-    workspace = "00000000-0000-0000-0000-000000000001"
     with sync_api.sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page()

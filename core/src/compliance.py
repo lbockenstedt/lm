@@ -206,7 +206,7 @@ async def track_key(hub, tenant, body):
             raise
 
 
-async def audit(hub, tenant, device_id):
+async def audit(hub, tenant, device_id, user_id=None):
     """Request bounded collection; failures preserve but invalidate old evidence."""
     lock = _LOCKS.setdefault(hub, {}).setdefault(tenant, asyncio.Lock())
     async with lock:
@@ -251,4 +251,4 @@ async def audit(hub, tenant, device_id):
         observation.update(evidence=evidence, status="collected" if complete else "partial",
                            reason="Configured policy evidence; compliance criteria not configured")
         await _save(hub, tenant, state)
-    return report(hub, tenant)
+    return report(hub, tenant, user_id)
