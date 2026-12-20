@@ -1765,6 +1765,7 @@ class HubOsUpdatesMixin:
                 item["status"] = "rebooting"
                 item["auto_reboot"], stop, item["reboot_state"] = \
                     await self._osu_cluster_reboot(n, run, actor, apply_item=item)
+                # Status records the patch result; reboot_state independently drives the UI's attention badge.
                 item["status"] = "done" if item.get("apply_succeeded") else "failed"
                 if not item.get("apply_succeeded") and not item.get("message"):
                     item["message"] = item["cause"] = item["auto_reboot"]
