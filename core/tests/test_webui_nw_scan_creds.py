@@ -50,6 +50,7 @@ function isAdmin() { return false; }
 const _NW_SCHED_INTERVALS = [['0', 'Off']];
 const _NW_JITTER_OPTS = [['', 'Inherit global']];
 globalThis.window = {};
+const lmViews = { nwScanDistribution() {} };
 // The sweep card loads itself later; nothing here needs it.
 globalThis.setTimeout = () => 0;
 function _loadNwScanSchedules() {}
@@ -134,6 +135,17 @@ def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
         {"cidr": "192.0.2.0/24", "reason": "Reserved lab"}, {"cidr": "192.0.3.4", "reason": ""}]
     assert save["body"]["scan"]["previous_exclusions"] == []
     assert "exclusions" not in run["body"]
+
+
+def test_distribution_setting_is_saved_and_used_for_the_immediate_scan():
+    out = _run([], [], script="""
+        page.html += '<input id="nwt-distributed">';
+        document.getElementById('nwt-distributed').checked = true;
+    """)
+    save, scan = out["posts"]
+    assert save["body"]["scan"]["distributed"] is True
+    assert scan["body"]["distributed"] is True
+    assert "spoke_id" not in scan["body"]
 
 
 def test_a_vault_conflict_keeps_the_saved_vault_logins():

@@ -1552,6 +1552,7 @@ async function _renderNwScanTab() {
           <p class="${lblCls}">Scan Agent</p>
           ${spokeRows}
         </div>
+        <div id="nwt-distribution" class="mb-4"></div>
         <div class="mb-4">
           <p class="${lblCls}">Scan Credential Sets</p>
           <div id="nwt-creds" class="space-y-1.5">${credRows}</div>
@@ -1626,6 +1627,7 @@ async function _renderNwScanTab() {
         <div id="nwt-sched-list"><p class="text-xs text-slate-500 italic">Loading…</p></div>
       </div>
     </div>`;
+    lmViews.nwScanDistribution?.(document.getElementById('nwt-distribution'), !!scan.distributed);
     // Fill in the vault error as text, so the server's message is never parsed as markup.
     const vaultErrEl = document.getElementById('nwt-vault-error');
     if (vaultErrEl) vaultErrEl.textContent = vaultError;
@@ -1760,6 +1762,7 @@ function _nwtScanConfigBody() {
         ...(field ? { exclusions, previous_exclusions: window._nwScanCfg.scan.exclusions || [] } : {}),
         ...(!document.getElementById('nwt-crawl')?.disabled ? { crawl: !!document.getElementById('nwt-crawl')?.checked } : {}),
         try_snmp: !!document.getElementById('nwt-snmp')?.checked,
+        distributed: !!document.getElementById('nwt-distributed')?.checked,
         spoke_id: document.getElementById('nwt-spoke')?.value || '',
         auto_add: !!document.getElementById('nwt-autoadd')?.checked,
         credential_ids: _nwtSelectedCreds(),
@@ -1939,6 +1942,7 @@ async function runNwTenantScan(btn, dryRun) {
         dry_run: !!dryRun,
         auto_add: !dryRun,
         crawl: !!document.getElementById('nwt-crawl')?.checked,
+        distributed: !!document.getElementById('nwt-distributed')?.checked,
         credential_ids: _nwtSelectedCreds(),
         ip_sources: _nwtSources(),
         subnets: _nwtParseList(document.getElementById('nwt-subnets')?.value),
@@ -1946,7 +1950,7 @@ async function runNwTenantScan(btn, dryRun) {
         max_targets: parseInt(document.getElementById('nwt-maxtargets')?.value, 10) || 1024,
     };
     const _sp = document.getElementById('nwt-spoke')?.value;
-    if (_sp) body.spoke_id = _sp;
+    if (_sp && !body.distributed) body.spoke_id = _sp;
     if (currentTenant) body.tenant = currentTenant;
     try {
         const r = await setupFetch('/setup/nw-scan/run', {
@@ -1955,7 +1959,8 @@ async function runNwTenantScan(btn, dryRun) {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) { if (out) out.innerHTML = `<p class="text-red-500">Scan failed: ${escapeHtml(d.detail || String(r.status))}</p>`; return; }
         _renderNwScanResults2(out, d);
-        if (d.status === 'partial') showToast((d.warnings || []).join('; '), 'warning');
+        lmViews.nwScanDistributionResult?.(out, d);
+        if (d.status === 'partial') showToast([d.reason, ...(d.warnings || [])].filter(Boolean).join('; '), 'warning');
         else if (!dryRun && (d.added || []).length) showToast(`Added ${d.added.length} discovered device(s).`, 'success');
     } catch (e) {
         if (out) out.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(e.message)}</p>`;
