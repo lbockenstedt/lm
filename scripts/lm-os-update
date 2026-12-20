@@ -7,12 +7,13 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: lm-os-update update|dist-upgrade|upgrade-only PKG...|reboot" >&2
+  echo "usage: lm-os-update update|dist-upgrade|upgrade-only PKG...|configure|supports-configure|reboot" >&2
   exit 2
 }
 
 case "${1:-}" in
-  update|dist-upgrade|reboot) ;;
+  update|dist-upgrade|configure|supports-configure|reboot)
+    [ $# -eq 1 ] || { usage; exit 2; } ;;
   upgrade-only)
     [ $# -gt 1 ] || { echo "lm-os-update: no packages given" >&2; exit 2; }
     for p in "${@:2}"; do
@@ -21,6 +22,11 @@ case "${1:-}" in
     done ;;
   *) usage ;;
 esac
+
+if [ "$1" = supports-configure ]; then
+  echo dpkg-configure-v1
+  exit 0
+fi
 
 # lm.service's CapabilityBoundingSet also bounds this sudo'd child, so "root"
 # here lacks CAP_CHOWN/CAP_DAC_OVERRIDE/CAP_FOWNER: apt can't hand its _apt
@@ -44,6 +50,10 @@ case "$1" in
   upgrade-only)
     shift
     exec apt-get install --only-upgrade -y "${CONF[@]}" -o DPkg::Lock::Timeout=600 "$@" ;;
+  configure)
+    # Keep dpkg lock diagnostics predictable for bounded retries.
+    export LC_ALL=C
+    exec dpkg --force-confdef --force-confold --configure -a </dev/null ;;
   reboot)
     exec shutdown -r +1 "LM: operator-approved reboot" ;;
 esac
