@@ -389,6 +389,8 @@ def record_monitoring_sync(hub, res=None, error=None, trigger="scheduled"):
         data = data if isinstance(data, dict) else {}
     # The sync failed if it raised or reported per-host errors.
     errors = data.get("errors") or []
+    if not error and not errors and data.get("status") != "SUCCESS":
+        error = data.get("message") or "Monitoring sync did not confirm success"
     status = "error" if (error or errors) else "success"
     # Store a compact summary: when, outcome, trigger, counts and the first error (capped at 300
     # chars).
@@ -453,7 +455,7 @@ async def run_monitoring_sync_loop(hub):
                 res = await run_monitoring_sync_once(hub)
                 # Only log when a sync actually ran (spoke connected).
                 if res is not None:
-                    logger.info("monitoring: scheduled sync done: %s", str(res)[:300])
+                    logger.info("monitoring: scheduled sync status=%s", hub.state.system_state["global_config"]["monitoring_sync_status"]["status"])
         # Let task cancellation (hub shutdown) stop the loop.
         except asyncio.CancelledError:
             raise
