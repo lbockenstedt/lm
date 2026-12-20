@@ -18,6 +18,11 @@ tuning change landed in one copy and silently missed the rest.
 So: **do not write cache persistence or age comparisons by hand.** Use
 `core/src/cache_core.py`.
 
+Monitoring reads hosts and open problems from one persisted snapshot and admin
+status from another. The hub refreshes both in the background, filters hosts
+and problems for each caller, and keeps the last good data on failure. A missing
+sample is unavailable, not zero devices. Changing the backend URL selects a separate cache.
+
 ## The two pieces
 
 ### `JsonCacheFile` — how it reaches the disk

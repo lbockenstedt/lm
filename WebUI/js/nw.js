@@ -2411,29 +2411,34 @@ function _monTenantQuery() {
     return t ? '?tenant=' + encodeURIComponent(t) : '';
 }
 
-// Bounded fetch so a slow spoke shows an error instead of "Loading" forever.
-function _monFetch(url, ms = 45000) {
+// Only read hub snapshots; keep the timeout active through body decoding.
+async function _monFetch(url, ms = 5000) {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), ms);
-    return fetch(url, { signal: ac.signal }).catch(e => { console.warn('monitoring fetch failed', url, e); return null; }).finally(() => clearTimeout(t));
+    try {
+        const response = await fetch(url, { signal: ac.signal });
+        return response.ok ? _monData(await response.json()) : null;
+    } catch (e) {
+        console.warn('monitoring fetch failed', url, e);
+        return null;
+    } finally {
+        clearTimeout(t);
+    }
 }
 
+// Admin status is optional; only the host sample determines whether we can draw the table.
 async function _renderMonitoring(container) {
     const admin = isAdmin();
-    const [sr, hr] = await Promise.all([
-        admin ? _monFetch('/api/monitoring/status') : Promise.resolve(undefined),
-        _monFetch('/api/monitoring/hosts' + _monTenantQuery()),
-    ]);
-    const probe = admin ? sr : hr;
-    if (!probe || !probe.ok) {
-        container.innerHTML = `<div class="py-12 text-center text-amber-600 italic">Monitoring unavailable${probe ? ` (HTTP ${probe.status})` : ' (no response — monitoring spoke offline or timed out)'}.</div>`;
+    const query = _monTenantQuery();
+    const status = admin ? _monFetch('/api/monitoring/status') : null;
+    const sample = await _monFetch('/api/monitoring/hosts' + query);
+    if (!container.isConnected || query !== _monTenantQuery()) return;
+    if (!Array.isArray(sample?.hosts) || sample.status === 'ERROR') {
+        container.innerHTML = '<div class="py-12 text-center text-amber-600 italic">Monitoring unavailable: no device snapshot available.</div>';
         return;
     }
-    const res = (admin && sr && sr.ok) ? _monData(await sr.json()) : {};
-    let hosts = [];
-    if (hr && hr.ok) hosts = _monData(await hr.json()).hosts || [];
     const tenant = (typeof currentTenant !== 'undefined' && currentTenant) ? currentTenant : null;
-    const shown = tenant ? hosts.filter(h => h.tenant === tenant) : hosts;
+    const shown = sample.hosts;
     const sevName = ['Not classified', 'Information', 'Warning', 'Average', 'High', 'Disaster'];
     const availCls = {available: 'bg-emerald-100 text-emerald-700', unavailable: 'bg-red-100 text-red-700', unknown: 'bg-slate-100 text-slate-500'};
     const up = shown.filter(h => h.availability === 'available').length;
@@ -2453,7 +2458,7 @@ async function _renderMonitoring(container) {
     const table = shown.length
         ? `<table class="w-full text-left mt-4"><thead><tr class="text-xs text-slate-500"><th class="px-3 py-2 whitespace-nowrap min-w-[28rem]">Device / Problems</th><th class="px-3 py-2">Tenant</th><th class="px-3 py-2">Address</th><th class="px-3 py-2">Method</th><th class="px-3 py-2">Status</th></tr></thead><tbody>${hostRows}</tbody></table>`
         : `<div class="py-8 text-center text-slate-500 italic">No monitored devices${tenant ? ` for tenant "${escapeHtml(tenant)}"` : ''}.</div>`;
-    const info = admin ? `<div class="mt-4 text-xs text-slate-500">Zabbix ${escapeHtml(String(res.version || '?'))} · ${escapeHtml(String(res.managed_hosts ?? '?'))} managed hosts</div>` : '';
+    const info = admin ? '<div class="mt-4 text-xs text-slate-500" data-monitor-status></div>' : '';
     const sevCls = ['bg-slate-100 text-slate-600', 'bg-sky-100 text-sky-700', 'bg-yellow-100 text-yellow-800', 'bg-amber-100 text-amber-800', 'bg-orange-100 text-orange-800', 'bg-red-100 text-red-700'];
     const allProbs = shown.flatMap(h => (h.problems || []).map(p => ({...p, host: h.name, tenant: h.tenant})))
         .sort((a, b) => (b.severity - a.severity) || (b.clock - a.clock));
@@ -2469,6 +2474,19 @@ async function _renderMonitoring(container) {
         : `<div class="py-4 text-slate-500 italic text-sm">No open problems.</div>`);
     const buttons = admin ? `<p class="text-xs text-slate-500 mt-4">Monitoring syncs with the inventory automatically (schedule and Sync now: System → Sync).</p>` : '';
     container.innerHTML = `<div class="grid grid-cols-4 gap-3">${tile('Devices', shown.length)}${tile('Available', up, 'text-emerald-600')}${tile('Unavailable', down, down ? 'text-red-600' : '')}${tile('Open problems', probs, probs ? 'text-amber-600' : '')}</div>${table}${problemsTable}${info}${buttons}`;
+    if (sample.cached_at && Date.now() / 1000 - sample.cached_at > 300) {
+        const badge = document.createElement('small');
+        badge.textContent = 'Cached devices · ' + new Date(sample.cached_at * 1000).toLocaleString();
+        container.prepend(badge);
+    }
+    const footer = container.querySelector('[data-monitor-status]');
+    if (!footer) return;
+    const res = await status;
+    if (!footer.isConnected || query !== _monTenantQuery()) return;
+    footer.textContent = res?.version && res.managed_hosts != null
+        ? `Zabbix ${res.version} · ${res.managed_hosts} managed hosts` +
+          (res.cached_at && Date.now() / 1000 - res.cached_at > 300 ? ' · Cached status' : '')
+        : 'Monitoring status unavailable';
 }
 
 async function saveMonitoringServer() {

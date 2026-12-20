@@ -5,11 +5,51 @@ only relay MON_STATUS / MON_SYNC / MON_REBUILD to it. Tenants never see the
 backend — the LM WebUI is the only front end.
 """
 # Regular expressions, used to validate the monitoring server address.
+import hashlib
 import re
 
 # Request/exception types and the shared logger from the main API module.
 import monitor_templates
 from api import HTTPException, Request, logger
+from warm_cache import CacheJob
+
+
+def _monitor_key(hub, command):
+    """Separate snapshots by backend without exposing URLs in cache diagnostics."""
+    config = hub.state.get_global_config().get("monitoring") or {}
+    url = str(config.get("url") or "").rstrip("/")
+    return f"{command}:{hashlib.sha256(url.encode()).hexdigest()}"
+
+
+def monitoring_cache_feed(hub):
+    """Refresh inventory and admin status independently of page requests."""
+    import access
+
+    sid = hub.get_spoke_by_type("monitoring")
+    if not sid:
+        return
+    for command in ("MON_HOSTS", "MON_STATUS"):
+        key = _monitor_key(hub, command)
+
+        async def fetch(cmd=command, source=key):
+            """Never replace a good sample with a failed or incomplete response."""
+            reply = await hub.request_response(sid, cmd, {}, timeout=100.0)
+            data = access.unwrap_spoke(reply)
+            if source != _monitor_key(hub, cmd) or hub.get_spoke_by_type("monitoring") != sid:
+                raise RuntimeError("Monitoring source changed during refresh")
+            if not isinstance(data, dict) or data.get("status") != "SUCCESS" or data.get("errors"):
+                raise RuntimeError("Monitoring refresh failed")
+            # Do not persist the last sync report or transport envelope.
+            if cmd == "MON_STATUS":
+                if not data.get("version") or not isinstance(data.get("managed_hosts"), int):
+                    raise RuntimeError("Incomplete monitoring status")
+                return {field: data[field] for field in ("version", "managed_hosts")}
+            hosts = data.get("hosts")
+            if not isinstance(hosts, list) or not all(isinstance(h, dict) and h.get("tenant") for h in hosts):
+                raise RuntimeError("Incomplete monitoring inventory")
+            return hosts
+
+        yield CacheJob("monitoring", key, fetch, lane=sid, refresh_s=300, min_interval_s=120)
 
 
 async def inventory_devices(hub):
@@ -475,6 +515,16 @@ def register(app, hub, ctx):
     # Pull the session/role helpers out of ctx once for the route closures below.
     _session_user = ctx._session_user
     _is_admin = ctx._is_admin
+    if hasattr(hub, "cache_register_feed"):
+        hub.cache_register_feed("monitoring", monitoring_cache_feed)
+
+    def _snapshot(command):
+        """A disconnected spoke must not hide the stored sample."""
+        key = _monitor_key(hub, command)
+        sample = hub.warm_get("monitoring", key)
+        if sample is None:
+            raise HTTPException(status_code=503, detail="No monitoring sample available yet")
+        return key, sample
 
     def _admin_spoke(request):
         """Require an admin caller and a connected monitoring spoke; returns the spoke id."""
@@ -506,34 +556,27 @@ def register(app, hub, ctx):
 
     @app.get("/api/monitoring/status")
     async def monitoring_status(request: Request):
-        """Relay MON_STATUS (backend health) from the monitoring spoke (admin only)."""
-        return await _relay(_admin_spoke(request), "MON_STATUS")
+        """Return the most recent backend health sample to administrators only."""
+        sess = _session_user(request)
+        if not sess or not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="Admin access required")
+        key, status = _snapshot("MON_STATUS")
+        return hub.cache_annotate({"status": "SUCCESS", **status}, "monitoring", key)
 
     @app.get("/api/monitoring/hosts")
     async def monitoring_hosts(request: Request, tenant: str = None):
         """Monitored hosts + open problems, tenant-scoped like the other pages:
         a Global Admin sees every tenant (optionally narrowed with ``?tenant=``);
         anyone else only the tenants on their own session (deny by default)."""
-        import access
         # Any logged-in user may call this; results are scoped to their tenants below.
         sess = _session_user(request)
         if not sess:
             raise HTTPException(status_code=401, detail="Authentication required")
-        # The monitoring spoke must be connected.
-        sid = hub.get_spoke_by_type("monitoring")
-        if not sid:
-            raise HTTPException(status_code=503, detail="Monitoring spoke not connected")
-        # Fetch all hosts and problems from the spoke.
-        res = await _relay(sid, "MON_HOSTS")
-        # A Global Admin without a tenant filter gets everything as-is.
-        if _is_admin(sess) and not tenant:
-            return res
-        # Everyone else: unwrap the reply and keep only hosts in their allowed tenants.
-        data = access.unwrap_spoke(res)
-        hosts = (data or {}).get("hosts") if isinstance(data, dict) else None
-        out = scope_monitoring_hosts(hosts or [], tenant, sess, _is_admin(sess))
-        # Return the scoped hosts and their open problems ordered by severity.
-        return {"status": "ok", "hosts": out, "problems": monitoring_problem_list(out)}
+        # Never store a caller's filtered view or expose unfiltered problems.
+        key, hosts = _snapshot("MON_HOSTS")
+        out = scope_monitoring_hosts(hosts, tenant, sess, _is_admin(sess))
+        result = {"status": "ok", "hosts": out, "problems": monitoring_problem_list(out)}
+        return hub.cache_annotate(result, "monitoring", key)
 
     @app.get("/api/monitoring/config")
     async def monitoring_config_get(request: Request):
