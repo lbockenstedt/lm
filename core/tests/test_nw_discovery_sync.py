@@ -349,6 +349,63 @@ async def test_sync_tenant_nw_devices_is_tenant_scoped_no_unscoped_push():
     assert h.sync_payloads[0]["replace"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single_tenant", [True, False])
+@pytest.mark.parametrize("reply", [
+    {"status": "ERROR", "message": "offline"},
+    {"status": "ERROR", "prefixes": [{"prefix": "10.20.0.0/24"}]},
+    {"status": "SUCCESS", "prefixes": [{"prefix": "not-a-prefix"}]},
+    {"status": "SUCCESS", "prefixes": [{"prefix": "10.20.0.0/24"}, {}]},
+    {"status": "SUCCESS", "prefixes": [{}]},
+])
+async def test_sync_holds_sightings_when_prefix_ownership_is_unavailable(single_tenant, reply):
+    h = _hub_with_responses()
+    h._responses[("netbox-1", "NETBOX_GET_PREFIXES")] = {"payload": {"data": reply}}
+    if single_tenant:
+        result = await h.sync_tenant_nw_devices("acme")
+        assert h.simulations_store.recorded["acme"]["status"] == "error"
+    else:
+        result = await h.run_nw_discovery_sync_all()
+        assert h.simulations_store.recorded["acme"]["status"] == "error"
+    assert result["status"] == "error"
+    assert "ownership" in result["message"]
+    assert h.sync_payloads == []
+
+
+def test_sync_all_route_reports_unavailable_ownership():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routes import setup
+
+    h = _hub_with_responses()
+    h._responses[("netbox-1", "NETBOX_GET_PREFIXES")] = {
+        "payload": {"data": {"status": "ERROR", "message": "offline"}}}
+    ctx = type("Ctx", (), {"_session_user": lambda self, request: {"user": "admin"},
+                           "_is_admin": lambda self, session: True})()
+    app = FastAPI()
+    app.state.hub = h
+    setup.register(app, h, ctx)
+    response = TestClient(app).post("/setup/nw-discovery-sync/run", json={})
+    assert response.status_code == 503
+    assert "ownership" in response.json()["detail"]
+    assert h.sync_payloads == []
+
+
+@pytest.mark.asyncio
+async def test_sync_holds_sightings_if_prefix_fetch_raises_despite_a_cached_snapshot(monkeypatch):
+    import access
+    h = _hub_with_responses()
+    await access.fetch_tenant_prefixes(h, "acme")
+
+    async def broken_fetch(hub, tid):
+        raise RuntimeError("fetch failed")
+
+    monkeypatch.setattr(access, "fetch_tenant_prefixes", broken_fetch)
+    result = await h.run_nw_discovery_sync_all()
+    assert result["status"] == "error"
+    assert h.sync_payloads == []
+
+
 # ── unscoped push when NetBox spoke offline ───────────────────────────────────
 
 @pytest.mark.asyncio

@@ -3934,6 +3934,7 @@ def register(app, hub, ctx):
         leaves, supers = await _nw_netbox_prefix_split(hub, tid)
         blocks, cursor, total = gateway_take(supers, st.get("cursor") or 0, _NW_GW_SWEEP_BLOCKS,
                                              skip=covered_blocks(leaves, supers))
+        original_count = len(blocks)
         if not total:
             st.update(total=0, cursor=0, last_status="no-supernets", last_run_at=now)
             hub.state._mark_dirty()
@@ -3943,7 +3944,18 @@ def register(app, hub, ctx):
         for b in blocks:
             gateways[str(b[1])] = b
             gateways[str(b[254])] = b
-        blocked = await nw_exclusions.excluded(hub, tid, list(gateways), spoke_id)
+        try:
+            networks = await access._tenant_networks(hub, require_complete=True)
+        except access.PrefixSnapshotUnavailable:
+            err = "tenant prefix ownership unavailable; gateway sweep deferred"
+            st.update(last_status="error", last_error=err, last_run_at=now)
+            hub.state._mark_dirty()
+            return {"status": "error", "reason": err}
+        owner = access.spoke_owner_tenant(hub, spoke_id)
+        own_agent = bool(owner) and access.tenant_in(owner, tid)
+        blocked = await asyncio.to_thread(
+            access.foreign_ips_in_networks, hub, tid, list(gateways), networks, own_agent)
+        blocked |= nw_exclusions.denied(hub, tid, gateways)
         gateways = {ip: block for ip, block in gateways.items() if ip not in blocked}
         blocks = set(gateways.values())
         # Ping them; failure or a spoke without ping support is recorded as an error.
@@ -3961,15 +3973,43 @@ def register(app, hub, ctx):
         found = {}
         denied = nw_exclusions.denied(hub, tid, alive)
         for ip in alive:
-            if ip not in denied:
+            if ip in gateways and ip not in denied:
                 found.setdefault(gateways[ip], ip)
-        if len(blocks) >= 32 and len(found) == len(blocks):
+        if original_count >= 32 and found and len(found) == len(blocks):
             # Every gateway answering is a device replying for any address,
             # not real subnets — don't flood NetBox.
             st["last_error"] = f"all {len(blocks)} /24s answered — ignored as not real"
             found = {}
         else:
             st["last_error"] = ""
+        # A permitted gateway cannot authorize a /24 containing a denied host.
+        # Ownership is constant between prefix boundaries; test both sides.
+        if found:
+            try:
+                networks = await access._tenant_networks(hub, require_complete=True)
+            except access.PrefixSnapshotUnavailable:
+                err = "tenant prefix ownership unavailable; gateway allocation deferred"
+                st.update(last_status="error", last_error=err, last_run_at=now)
+                hub.state._mark_dirty()
+                return {"status": "error", "reason": err}
+            owner = access.spoke_owner_tenant(hub, spoke_id)
+            own_agent = bool(owner) and access.tenant_in(owner, tid)
+            boundaries = set()
+            for block in found:
+                boundaries.add(str(block.network_address))
+                for nets in networks.values():
+                    for net in nets:
+                        if net.version != 4 or not block.overlaps(net):
+                            continue
+                        for point in (net.network_address, int(net.broadcast_address) + 1):
+                            if int(block.network_address) <= int(point) <= int(block.broadcast_address):
+                                boundaries.add(str(ipaddress.IPv4Address(point)))
+            foreign = await asyncio.to_thread(
+                access.foreign_ips_in_networks, hub, tid, boundaries, networks, own_agent)
+            excluded = [ipaddress.ip_network(row["cidr"]) for row in nw_exclusions.rules(hub, tid)]
+            found = {block: ip for block, ip in found.items()
+                     if not any(block.overlaps(net) for net in excluded)
+                     and not any(ipaddress.ip_address(addr) in block for addr in foreign)}
         # Add each answering block to NetBox and record the outcome (newest first, at most 2000).
         added = 0
         for block, ip in found.items():

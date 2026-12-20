@@ -61,7 +61,8 @@ except Exception:  # pragma: no cover - access always importable in-app
 # Tenant id helpers (the Admin id, normalising, the id a push goes under);
 # unwrap_spoke strips the spoke response envelope down to its payload.
 from access import (ADMIN_TENANT_ID, _norm_tenant_id, push_tenant_key,
-                    raw_tenant_id, unwrap_spoke)  # sibling leaf (no main/api back-import)
+                    raw_tenant_id, unwrap_spoke, _scope_tenant_ids,
+                    tenant_prefix_snapshot_available, PrefixSnapshotUnavailable)  # sibling leaf (no main/api back-import)
 # Device spec lookup (e.g. object type defaults) from the device_specs leaf.
 from device_specs import get_spec as get_device_spec  # sibling leaf
 import hw_serial_links  # sibling leaf: serial matcher for controller<->host stitching
@@ -70,6 +71,11 @@ from sync_loop import next_schedule_delay, run_sync_loop  # sibling leaf
 
 # Logs under the shared "Hub" logger so discovery messages appear with other hub output.
 logger = logging.getLogger("Hub")
+
+
+class NwOwnershipUnavailable(Exception):
+    """A complete tenant-prefix snapshot is unavailable for passive discovery."""
+
 
 # Tenants whose background sweep batch runs at the same time (each holds about
 # one nw spoke command slot, so this keeps the shared spoke from filling up).
@@ -1104,7 +1110,13 @@ class NwDiscoverySyncMixin:
         if attribute_by_prefix is None:  # pragma: no cover - access importable in-app
             return {}, len(records)
         # Shared prefix-containment attribution returns ({tenant: records}, dropped_count).
-        buckets, dropped = await attribute_by_prefix(self, records)
+        try:
+            buckets, dropped = await attribute_by_prefix(self, records, require_complete=bool(records))
+        except PrefixSnapshotUnavailable as exc:
+            raise NwOwnershipUnavailable("tenant prefix ownership is unavailable") from exc
+        if records and any(not tenant_prefix_snapshot_available(self, tid)
+                           for tid in _scope_tenant_ids(self)):
+            raise NwOwnershipUnavailable("tenant prefix ownership is unavailable")
         # A dedicated switch may see another tenant on a shared lab network.
         for tid, rows in list(buckets.items()):
             ips = {row["ip"] for row in rows}
@@ -1728,7 +1740,17 @@ class NwDiscoverySyncMixin:
         # are global (no tenant) and are pushed by the full cycle, not here.
         ip_records = [r for r in records if r.get("ip")]
         # Attribute by prefix, then push only the requested tenant's bucket.
-        buckets, dropped = await self._nw_attribute(ip_records)
+        try:
+            buckets, dropped = await self._nw_attribute(ip_records)
+        except NwOwnershipUnavailable as exc:
+            logger.warning("[sync-error] nw-discovery tenant=%s: %s", tenant_id, exc)
+            status = {"tenant_id": tenant_id, "status": "error", "pushed": 0,
+                      "errors": 1, "skipped": 0, "deleted": 0,
+                      "discovered_total": 0, "message": str(exc),
+                      "discovered_total_global": len(records), "dropped_unattributed": 0,
+                      "pull_errors": pull.get("errors", [])}
+            await self.simulations_store.set_nw_discovery_sync_status(tenant_id, status)
+            return status
         status = await self._nw_push_tenant(tenant_id, buckets.get(tenant_id, []))
         # Add global context so the UI can explain counts.
         status["discovered_total_global"] = len(records)
@@ -1776,7 +1798,25 @@ class NwDiscoverySyncMixin:
         ip_records = [r for r in records if r.get("ip")]
         mac_only = [r for r in records if not r.get("ip") and r.get("mac")]
         # Attribute IP-bearing records to tenants.
-        buckets, dropped = await self._nw_attribute(ip_records)
+        try:
+            buckets, dropped = await self._nw_attribute(ip_records)
+        except NwOwnershipUnavailable as exc:
+            logger.warning("[sync-error] nw-discovery cycle: %s", exc)
+            for tid in _scope_tenant_ids(self):
+                tenant = self.state.get_tenant(tid)
+                if tenant:
+                    await self.simulations_store.set_nw_discovery_sync_status(
+                        tid, {"tenant_id": tid, "tenant_name": tenant.get("name") or tid,
+                              "last_sync_ts": _dt.datetime.now(_dt.timezone.utc).strftime(
+                                  "%Y-%m-%dT%H:%M:%SZ"),
+                              "status": "error", "pushed": 0, "errors": 1,
+                              "skipped": 0, "deleted": 0, "discovered_total": 0,
+                              "message": str(exc)})
+            return {"status": "error", "message": str(exc), "results": [],
+                    "dropped_unattributed": 0, "discovered_total": len(records),
+                    "mac_only_total": len(mac_only), "pull_errors": pull.get("errors", []),
+                    "mac_only_status": {"status": "error", "message": str(exc),
+                                        "pushed": 0, "errors": 1}}
         self._nw_remember_live_arp(buckets)
         # Every MAC any device showed: the static reservations' device
         # replacement waits until an old MAC has gone unseen for a day.
