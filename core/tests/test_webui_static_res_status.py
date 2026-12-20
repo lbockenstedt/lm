@@ -218,7 +218,7 @@ UUID_NAME = "44444444-4444-4444-8444-444444444444"  # its only name is a UUID
 HEALTHY = "66666666-6666-4666-8666-666666666666"    # not in the roster; header knows it
 ESC_NAME = '<img src=x onerror="window.x()">&'
 PENDING = {"spokes": [
-    {"spoke_id": NAMED, "display_name": NAMED, "hostname": "PXMX-01"},
+    {"spoke_id": NAMED, "display_name": NAMED, "hostname": "pXmX-01"},
     {"spoke_id": ESCAPED, "display_name": ESC_NAME, "hostname": "physical-host"},
     {"spoke_id": UNNAMED, "display_name": UNNAMED, "hostname": ""},
     {"spoke_id": UUID_NAME, "display_name": "55555555-5555-4555-8555-555555555555", "hostname": ""},
@@ -227,10 +227,11 @@ PENDING = {"spokes": [
 SPOKES = [f"{NAMED}: triggered (pxmx)", f"{ESCAPED}: failed (pxmx)", f"{UNNAMED}: up-to-date",
           f"{UUID_NAME}: cooldown", f"{HEALTHY}: offline", "ab: deferred"]
 # (status dot, label, hover title) for each row in SPOKES, in order.
-EXPECT_ROWS = [("bg-green-500", "PXMX-01", "PXMX-01"), ("bg-red-500", ESC_NAME, ESC_NAME),
-               ("bg-slate-400", "Unknown device", "Unknown device"),
-               ("bg-amber-400", "Unknown device", "Unknown device"),
-               ("bg-amber-400", "Health Name", "Health Name"), ("bg-amber-400", "ab", "ab")]
+EXPECT_ROWS = [("bg-green-500", "pXmX-01".upper(), "pXmX-01".upper()),
+               ("bg-red-500", ESC_NAME.upper(), ESC_NAME.upper()),
+               ("bg-slate-400", "UNKNOWN DEVICE", "UNKNOWN DEVICE"),
+               ("bg-amber-400", "UNKNOWN DEVICE", "UNKNOWN DEVICE"),
+               ("bg-amber-400", "HEALTH NAME", "HEALTH NAME"), ("bg-amber-400", "AB", "AB")]
 ROWS_JS = ("Array.from(document.querySelectorAll('#repo-sync-status .space-y-1')[0].children)"
            ".map(d => [d.children[0].className, d.children[1].textContent, d.children[1].title])")
 # The page has no escapeHtml or fmtDate (they live in other WebUI files): a copy of the escaper.
@@ -299,7 +300,7 @@ def test_repo_sync_names_fall_back_when_the_roster_fails():
         page.evaluate("loadRepoSyncStatus()")
         rows = page.evaluate(ROWS_JS)
         browser.close()
-    assert [label for _cls, label, _title in rows] == ["Unknown device"] * 4 + ["Health Name", "ab"]
+    assert [label for _cls, label, _title in rows] == ["UNKNOWN DEVICE"] * 4 + ["HEALTH NAME", "AB"]
     assert any(t == "error" and "spoke names unavailable" in txt for t, txt in logs)
 
 
@@ -315,3 +316,46 @@ def test_repo_sync_hub_message_drops_only_the_legacy_version_numbers():
             got.append(page.evaluate("document.querySelector('#repo-sync-status p.mt-1').textContent"))
         browser.close()
     assert got == [want for _msg, want in MESSAGES]
+
+
+# ── System → Sync: out-of-contact alerts and the VM sync agent dropdown ─────
+
+ALERT_ID = "77777777-7777-4777-8777-777777777777"
+AGENT_A, AGENT_B = "Agent-A", "agent-B"
+ALERTS = {"active_alerts": [{"spoke_id": ALERT_ID, "display_name": "pXmX-02", "tier": "error",
+                             "duration_s": 600, "since_ts": 1700000000, "detail": "no heartbeat"}]}
+VM_SOURCES = {"sources": [{"name": "pxmx", "label": "Proxmox", "connected": True}],
+              "agents": [{"agent_id": AGENT_A, "hostname": "hOsT-a", "nodes": [], "vm_count": 0},
+                         {"agent_id": AGENT_B, "cluster": "cLusTer-b", "nodes": ["nOde1", "nOde2"],
+                          "vm_count": 3}]}
+# loadSpokeAlerts and loadVmSyncSources call apiJson, which lives in another WebUI file.
+API_JSON_JS = "window.apiJson = async (u) => { const r = await fetch(u); return r.json(); };"
+
+
+def test_alert_names_and_vm_agents_show_uppercase_with_raw_values_kept():
+    """Alert and VM dropdown names show uppercase; the alert title, option value and saved pick stay raw."""
+    routes = {"/setup/spoke-alerts": (200, ALERTS), "/setup/vm-sync/sources": (200, VM_SOURCES)}
+    with sync_api.sync_playwright() as p:
+        browser, page, _ = _page(p, routes)
+        page.add_script_tag(content=ESCAPE_JS + API_JSON_JS)
+        page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+            '<div id="spoke-alerts-status"></div><select id="vm-sync-source"></select>'
+            + '<select id="vm-sync-agent"></select>')""")
+        page.evaluate("loadSpokeAlerts()")
+        name = page.inner_text("#spoke-alerts-status span.font-mono")
+        title = page.get_attribute("#spoke-alerts-status span.font-mono", "title")
+        prose = page.inner_text("#spoke-alerts-status p.text-xs")
+        tier = page.inner_text("#spoke-alerts-status span.rounded-full")
+        page.evaluate("loadVmSyncSources()")
+        opts = page.evaluate("Array.from(document.getElementById('vm-sync-agent').options)"
+                             ".map(o => [o.value, o.textContent])")
+        page.select_option("#vm-sync-agent", AGENT_B)
+        page.evaluate("loadVmSyncSources()")  # re-run: the pinned pick must survive
+        kept = page.eval_on_selector("#vm-sync-agent", "s => s.value")
+        browser.close()
+    assert (name, title, tier) == ("PXMX-02", ALERT_ID, "error")
+    assert prose.startswith("out of contact 10m") and "since" in prose
+    assert opts == [["", "All connected servers"],
+                    [AGENT_A, "HOST-A · 0 VMs"],
+                    [AGENT_B, "CLUSTER-B [NODE1, NODE2] · 3 VMs"]]
+    assert kept == AGENT_B
