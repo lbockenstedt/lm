@@ -44,6 +44,7 @@ import json
 import logging
 import re
 import time
+import nw_exclusions
 # Type hints only; they document the shapes of values passed around.
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1103,7 +1104,16 @@ class NwDiscoverySyncMixin:
         if attribute_by_prefix is None:  # pragma: no cover - access importable in-app
             return {}, len(records)
         # Shared prefix-containment attribution returns ({tenant: records}, dropped_count).
-        return await attribute_by_prefix(self, records)
+        buckets, dropped = await attribute_by_prefix(self, records)
+        # A dedicated switch may see another tenant on a shared lab network.
+        for tid, rows in list(buckets.items()):
+            ips = {row["ip"] for row in rows}
+            excluded = nw_exclusions.hidden(self, tid, ips)
+            if excluded:
+                kept = [row for row in rows if row["ip"] not in excluded]
+                dropped += len(rows) - len(kept)
+                buckets[tid] = kept
+        return buckets, dropped
 
     async def _nw_push_unscoped_mac_sightings(self, devices: List[Dict[str, str]]
                                               ) -> Dict[str, Any]:
@@ -1204,7 +1214,8 @@ class NwDiscoverySyncMixin:
         payload = {"tenant_id": tenant_id, "tenant_slug": netbox_slug,
                    "tenant_name": tenant_name,
                    "source": self._nw_discovery_source().get("label", "Network Devices"),
-                   "replace": True, "devices": devices, "defaults": defaults}
+                   "replace": bool(devices) and not nw_exclusions.rules(self, tenant_id),
+                   "devices": devices, "defaults": defaults}
         # Send to NetBox and read back its counters; any exception is reported as an error.
         try:
             rr = await self.request_response(netbox, self._NW_DISCOVERY_PUSH_COMMAND,
