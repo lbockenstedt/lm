@@ -5,7 +5,6 @@ import hashlib
 import json
 import logging
 import os
-import sys
 import time
 import uuid
 import weakref
@@ -259,9 +258,8 @@ class AccountCompliance:
             logger.error("Account-compliance security state could not be persisted")
             raise HTTPException(503, "Account-compliance state could not be saved") from None
 
-    async def save_outcome(self):
-        """Persist final history without replacing an already active operation failure."""
-        operation_error = sys.exception()
+    async def save_outcome(self, operation_error=None):
+        """Persist final history, preserving only the explicitly supplied operation failure."""
         try:
             await self.save()
         except HTTPException:
@@ -271,7 +269,8 @@ class AccountCompliance:
             if isinstance(operation_error, HTTPException):
                 raise HTTPException(
                     operation_error.status_code,
-                    f"{operation_error.detail}; additionally, the final outcome could not be saved") from None
+                    f"{operation_error.detail}; additionally, the final outcome could not be saved",
+                    headers=operation_error.headers) from None
             raise operation_error
 
     async def credential(self, tenant, instance):
@@ -517,6 +516,7 @@ class AccountCompliance:
                 except HTTPException:
                     instance["history"] = old_history
                     raise
+            operation_error = None
             try:
                 async with self.client_factory(timeout=15, follow_redirects=False) as client:
                     provider = GreenLakeUsers(credential, client, self.throttle)
@@ -549,14 +549,19 @@ class AccountCompliance:
                         # A batch uses at most about 200 requests/minute per instance.
                         await asyncio.sleep(1)
             except HTTPException as exc:
+                operation_error = exc
                 logger.warning("Account-compliance removal stopped: %s", exc.detail)
                 raise
             except Exception:  # noqa: BLE001 -- never log credential-bearing failures
                 logger.error("Account-compliance removal outcome is uncertain")
-                raise HTTPException(502, "Removal outcome unknown; review the action history") from None
+                operation_error = HTTPException(502, "Removal outcome unknown; review the action history")
+                raise operation_error from None
+            except BaseException as exc:
+                operation_error = exc
+                raise
             finally:
                 # Only requests that may have reached DELETE remain pending; unstarted rows are distinct.
-                await self.save_outcome()
+                await self.save_outcome(operation_error)
         return actions
 
     async def cycle(self):
