@@ -5,6 +5,11 @@ keywords: [backends, behaviors, commands, install_opnsense, nat_1to1, netbox, on
 
 # opnsense — Firewall
 
+## Local agent monitoring: pfSense and Juniper SRX
+In Setup → Managed Devices, a global admin can add a Firewall with either SNMPv3 model. Select the owning tenant and an approved **Local LM Agent** in that tenant. Enter the management IPv4 address, UDP port (default 161) and read-only username, then select the tenant’s vault API pair. Re-save older entries to enable polling.
+Only the selected LM Agent queries the firewall. It must reach an SNMPv3 **authPriv** service with SHA-256 and AES-128 and read access to SNMPv2-MIB system and IF-MIB. On pfSense use a compatible Net-SNMP service, not the built-in community-only service. No hub, proxy, NW or OPNsense fallback is used. Update older LM Agents first.
+Overview and Interfaces share a five-minute background sample (identity, SNMP agent uptime, first 256 interfaces, status and MTU where available). Refresh retries immediately. A failed poll retains the last sample. No rules, NAT, gateway health, history or device changes are available over SNMP.
+
 OPNsense spoke. Repo: `opnsense`. `module_type = "firewall"`. See [architecture-topology.md](architecture-topology.md).
 
 ## Role & module_type

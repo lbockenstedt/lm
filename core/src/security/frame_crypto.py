@@ -87,8 +87,9 @@ _INFO = b"lm-app-layer-enc-v1"
 _KEY_LEN = 32  # AES-256
 _NONCE_LEN = 12  # AES-GCM standard
 
-#: Royal broker frames must never use the legacy plaintext fallback.
+#: Credential-bearing commands that must never use the legacy plaintext fallback.
 REQUIRED_ENCRYPTION_TYPES: FrozenSet[str] = frozenset({
+    "AGENT_FIREWALL_SNMP",
     "ROYAL_SSH_REQUEST",
     "ROYAL_SSH_CREDENTIAL",
 })
