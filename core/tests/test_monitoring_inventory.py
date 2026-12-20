@@ -124,6 +124,9 @@ def test_only_snmp_verified_devices_and_seen_hosts_are_monitored(monkeypatch):
     rows = asyncio.run(monitoring.inventory_devices(hub))
     assert [(r["name"], r["ip"], r["snmp"], r["snmp_community"]) for r in rows] == [
         ("sw1", "10.0.0.1", True, "v"), ("tor1", "10.0.0.9", True, "v")]
+    gc = hub.state.system_state["global_config"]
+    gc["nw_tenant_cfg"] = {"t1": {"scan": {"exclusions": [{"cidr": "10.0.0.9/32"}]}}}
+    assert [r["name"] for r in asyncio.run(monitoring.inventory_devices(hub))] == ["sw1"]
 
 
 def test_vault_snmp_secret_applies_to_tenant_devices(monkeypatch):
@@ -188,6 +191,10 @@ def test_verify_credentials_reports_ssh_and_snmp_and_gates_failed_snmp(monkeypat
     assert a["ssh"] == "ssh" and a["snmp_ok"] is True and b["snmp_ok"] is False
     devs = hub.state.system_state["global_config"]["nw_devices"]
     assert devs[0]["snmp_ok"] is True and devs[1]["snmp_ok"] is False
+    hub.state.system_state["global_config"]["nw_tenant_cfg"] = {
+        "default": {"scan": {"exclusions": [{"cidr": "10.0.0.1/32"}]}}}
+    asyncio.run(monitoring.verify_credentials(hub, "default"))
+    assert sent["targets"] == ["10.0.0.2"]
 
 
 def test_zbxproxy_load_config_uses_monitoring_server_setting():

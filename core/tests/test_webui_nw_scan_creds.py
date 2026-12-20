@@ -122,6 +122,20 @@ def _sent(out):
     return save["body"]["scan"]["credential_ids"], scan["body"]["credential_ids"]
 
 
+def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
+    """The existing Save action sends the editor's rows and the original snapshot."""
+    out = _run([], [], script=r"""
+        page.html += '<textarea id="nwt-exclusions"></textarea>';
+        const field = document.getElementById('nwt-exclusions');
+        field.value = field.defaultValue = '192.0.2.0/24 Reserved lab\n192.0.3.4';
+    """)
+    save, run = out["posts"]
+    assert save["body"]["scan"]["exclusions"] == [
+        {"cidr": "192.0.2.0/24", "reason": "Reserved lab"}, {"cidr": "192.0.3.4", "reason": ""}]
+    assert save["body"]["scan"]["previous_exclusions"] == []
+    assert "exclusions" not in run["body"]
+
+
 def test_a_vault_conflict_keeps_the_saved_vault_logins():
     """With a vault conflict no vault login is listed, yet Save config and
     Scan & add send the saved one back. They used to send only the ticked
