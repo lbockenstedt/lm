@@ -150,6 +150,311 @@ async def test_check_returns_completion_time_not_attempt_start(hub, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_current_password_selection_snapshots_without_device_changes(hub):
+    """Selection is tenant-local, immutable and report-only; clearing retains recovery."""
+    await seed(hub)
+    devices = copy.deepcopy(hub.state.system_state["global_config"]["nw_devices"])
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    context = rotation.scan_context(hub, "t1")
+    assert context["current"]["version_name"] != "network"
+    assert await cv.automation_get(hub, "t1", context["current"]["version_name"]) == {
+        "password": "old-test-password"}
+    assert hub.state.system_state["global_config"]["nw_devices"] == devices
+    assert rotation.managed_ref(hub, "t1", "network")
+    assert rotation.report(hub, "t1")["current_password"] == "network"
+    assert "test-password" not in str(rotation.report(hub, "t1"))
+    assert rotation.report(hub, "t2")["current_password"] is None
+    await rotation.set_current_password(hub, "t1", "", "", "admin")
+    assert rotation.report(hub, "t1")["current_password"] is None
+    assert rotation.managed_ref(hub, "t1", context["current"]["version_name"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["psk", "api_only", "snapshot", "save"])
+async def test_current_password_selection_rejects_invalid_or_unpersisted_designations(hub, monkeypatch, invalid):
+    """Invalid selections and failed saves preserve the existing designation and recovery."""
+    await seed(hub)
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    before = copy.deepcopy(rotation._state(hub, "t1"))
+    name, psk = "network", "test-passphrase"
+    if invalid == "psk":
+        psk = "wrong"
+    elif invalid == "snapshot":
+        name = rotation.scan_context(hub, "t1")["current"]["version_name"]
+    else:
+        name = "another"
+        await cv.put_secret(hub, "t1", name,
+                            {"api_key": "test-api"} if invalid == "api_only" else {"password": "test-other"},
+                            mode="hub", psk=psk)
+    if invalid == "save":
+        async def failed_save():
+            """Simulate a failed durable metadata write after the immutable snapshot."""
+            raise OSError("test disk failure")
+        monkeypatch.setattr(hub.state, "save_state_now", failed_save)
+    with pytest.raises((cv.CredVaultError, OSError)):
+        await rotation.set_current_password(hub, "t1", name, psk, "admin")
+    assert rotation._state(hub, "t1") == before
+    assert await cv.automation_get(hub, "t1", "network") == {"password": "old-test-password"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", ["address", "credential_id", "vault"])
+async def test_scan_ambiguity_or_unavailable_vault_cannot_keep_previous_success(hub, monkeypatch, ambiguous):
+    """Duplicate identities and failed desired-secret resolution cannot certify a fresh scan."""
+    await seed(hub)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    context = rotation.scan_context(hub, "t1")
+    hits = [{"address": target["address"], "credential_id": "scan1", "method": "ssh",
+             "password_verified": True}]
+    credentials = [{"id": "scan1", "username": "operator", "password": "old-test-password"}]
+    await rotation.observe_scan(hub, "t1", "nw1", hits, credentials, context)
+    assert rotation.report(hub, "t1")["scan_credentials"][0]["status"] == "current"
+    if ambiguous == "address":
+        duplicate = {**target, "id": "duplicate"}
+        hub.state.system_state["global_config"]["nw_devices"].append(duplicate)
+        context = rotation.scan_context(hub, "t1")
+    elif ambiguous == "credential_id":
+        credentials.append({**credentials[0], "password": "test-different"})
+    else:
+        async def unavailable(*args):
+            """Simulate unavailable automation access to the selected immutable password."""
+            raise cv.CredVaultError("unavailable")
+        monkeypatch.setattr(cv, "automation_get", unavailable)
+    if ambiguous == "vault":
+        with pytest.raises(cv.CredVaultError, match="Unknown"):
+            await rotation.observe_scan(hub, "t1", "nw1", hits, credentials, context)
+    else:
+        await rotation.observe_scan(hub, "t1", "nw1", hits, credentials, context)
+    assert all(row["status"] == "unknown" for row in rotation.report(hub, "t1")["scan_credentials"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result_kind,expected", [
+    ("trusted", "current"), ("legacy", "unknown"), ("different", "non_compliant"),
+    ("added", "current"), ("added_legacy", "unknown"), ("added_no_id", "unknown"),
+    ("failed", "unknown"),
+])
+async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidence(
+        hub, monkeypatch, result_kind, expected):
+    """The actual normal-scan executor carries trusted evidence from its RPC to the report."""
+    from routes import nw
+    await seed(hub)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    await cv.put_secret(hub, "t1", "network",
+                        {"username": "operator", "password": "old-test-password"},
+                        mode="hub", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    if result_kind == "different":
+        await cv.put_secret(hub, "t1", "other",
+                            {"username": "operator", "password": "test-other"},
+                            mode="hub", psk="test-passphrase")
+    credential = {"id": "scan1", "name": "Selected login", "tenant_id": "t1",
+                  "vault_credential": {"bucket": "t1", "name": "other" if result_kind == "different" else "network"}}
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [credential]
+    adding = result_kind.startswith("added")
+    if adding:
+        hub.state.system_state["global_config"]["nw_devices"].remove(target)
+    calls = []
+
+    async def relay(spoke, command, payload, **kwargs):
+        """Stand in only for the remote producer; use real hub overlay and consumer."""
+        assert spoke == "nw1" and command == "NW_SCAN" and payload["tenant"] == "t1"
+        calls.append(payload)
+        assert payload["credentials"][0]["username"] == "operator"
+        assert payload["credentials"][0]["password_evidence"] is True
+        assert payload["credentials"][0]["password"] == (
+            "test-other" if result_kind == "different" else "old-test-password")
+        if result_kind == "failed":
+            raise OSError("test scan unavailable")
+        hit = {"address": target["address"], "hostname": "SWITCH", "object_type": "switch",
+               "method": "ssh", "credential_id": "scan1"}
+        if result_kind not in ("legacy", "added_legacy"):
+            hit["password_verified"] = True
+        if result_kind == "added_no_id":
+            hit.pop("credential_id")
+        return {"payload": {"data": {"status": "SUCCESS", "scanned": 1,
+                                    "identified": [hit], "reachable": []}}}
+
+    async def no_foreign(*args, **kwargs):
+        """Keep external inventory unrelated to this producer/consumer regression."""
+        return set()
+
+    async def ping(*args):
+        """Use the same address as the actual scan's reachable target."""
+        return {target["address"]}
+
+    async def no_side_effect(*args):
+        """Exclude responder bookkeeping and configuration push from this evidence test."""
+        return
+
+    async def aggregate(hub, tenant, sources, subnets, explicit, cap):
+        """Use the real target-pool builder without external inventory providers."""
+        return nw.build_scan_target_pool(explicit, subnets, cap)
+
+    hub.request_response = relay
+    monkeypatch.setattr(access, "foreign_tenant_ips", no_foreign)
+    tree = ast.parse((Path(__file__).parents[1] / "src/routes/nw.py").read_text())
+    executor = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_execute_nw_scan")
+    namespace = {**vars(nw), "hub": hub, "_is_admin": lambda session: False,
+                 "_scan_set_visible": lambda *args: True,
+                 "resolve_nw_scan_spoke": lambda *args: "nw1",
+                 "_nw_ping_all": ping, "_nw_note_responders": no_side_effect,
+                 "_nw_push_fleet": no_side_effect, "_nw_spawn_refresh": lambda *args: None,
+                 "_aggregate_scan_targets": aggregate,
+                 "_SCAN_OBJECT_TYPES": {"switch", "router", "firewall"}}
+    selection = next(node for node in ast.walk(tree)
+                     if isinstance(node, ast.FunctionDef) and node.name == "_scan_uses_vault_sets")
+    exec(compile(ast.Module(body=[selection, executor], type_ignores=[]), "<normal-scan>", "exec"), namespace)  # noqa: S102
+    request = {"credential_ids": ["scan1"], "targets": [target["address"]],
+               "ip_sources": [], "auto_add": adding, "dry_run": not adding}
+    if result_kind == "failed":
+        with pytest.raises(nw.HTTPException) as error:
+            await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
+        assert error.value.status_code == 500
+    else:
+        response = await namespace["_execute_nw_scan"]("t1", {"try_snmp": False}, sess={}, data=request)
+        assert response["status"] == "ok"
+        if adding:
+            stored = next(d for d in hub.state.system_state["global_config"]["nw_devices"]
+                          if d.get("address") == target["address"])
+            assert stored.get("vault_credential") == credential["vault_credential"]
+            assert stored["username"] == "operator" and "password" not in stored
+    assert calls and "password" not in credential and "username" not in credential
+    assert rotation.report(hub, "t1")["scan_credentials"][0]["status"] == expected
+    assert "old-test-password" not in str(hub.state.system_state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,expected", [
+    ("match", "current"), ("different_password", "non_compliant"),
+    ("snmp", "unknown"), ("legacy", "unknown"), ("untrusted", "unknown"),
+    ("unknown_id", "unknown"), ("malformed_id", "unknown"), ("duplicate", "unknown"),
+    ("wrong_account", "unknown"), ("wrong_port", "unknown"),
+])
+async def test_scan_evidence_requires_actual_password_account_and_endpoint(hub, change, expected):
+    """Only pinned password-only SSH for this inventory account can certify a password."""
+    await seed(hub)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    if change == "wrong_port":
+        target["port"] = 2222
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    context = rotation.scan_context(hub, "t1")
+    candidate = {"id": "scan1", "name": "Inventory login", "username": "operator",
+                 "password": "other-test-password" if change == "different_password" else "old-test-password"}
+    hit = {"address": target["address"], "credential_id": "scan1", "method": "ssh",
+           "password_verified": True}
+    if change == "snmp":
+        hit["method"] = "snmp"
+    elif change == "legacy":
+        hit.pop("password_verified")
+    elif change == "untrusted":
+        hit["password_verified"] = False
+    elif change == "unknown_id":
+        hit["credential_id"] = "unselected"
+    elif change == "malformed_id":
+        hit["credential_id"] = {}
+    elif change == "wrong_account":
+        candidate["username"] = "other-account"
+    hits = [hit, hit] if change == "duplicate" else [hit]
+    await rotation.observe_scan(hub, "t1", "nw1", hits, [candidate], context)
+    report = rotation.report(hub, "t1")
+    assert report["scan_credentials"][0]["status"] == expected
+    assert report["targets"][0]["last_verified_rotation_at"] is None
+    assert report["targets"][0]["status"] == "unknown"
+    assert len(report["scan_credentials"]) == 1
+    assert "test-password" not in str(report) and "test-password" not in str(hub.state.system_state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["tenant", "spoke", "address", "account", "desired_version"])
+async def test_scan_cannot_publish_after_identity_or_desired_password_changes(hub, change):
+    """Delayed results are bound to the same tenant, device, endpoint, account and version."""
+    await seed(hub)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    context = rotation.scan_context(hub, "t1")
+    hit = {"address": "192.0.2.1", "credential_id": "scan1", "method": "ssh",
+           "password_verified": True}
+    if change == "desired_version":
+        await rotation.stage(hub, "t1", "network", {"password": "new-test-password"},
+                             "test-passphrase", "admin")
+    else:
+        target[{"tenant": "tenant_id", "spoke": "spoke_id", "address": "address",
+                "account": "username"}[change]] = "changed"
+    await rotation.observe_scan(hub, "t1", "nw1", [hit], [
+        {"id": "scan1", "name": "Login", "username": "operator", "password": "old-test-password"}], context)
+    assert not rotation._state(hub, "t1").get("scan_observations")
+
+
+@pytest.mark.asyncio
+async def test_scan_report_expires_and_invalidates_saved_identity(hub, monkeypatch):
+    """Historical success never certifies a stale or reassigned device."""
+    await seed(hub)
+    monkeypatch.setattr(rotation.time, "time", lambda: 100000)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    await rotation.observe_scan(hub, "t1", "nw1", [
+        {"address": "192.0.2.1", "credential_id": "scan1", "method": "ssh", "password_verified": True}],
+        [{"id": "scan1", "name": "Login", "username": "operator", "password": "old-test-password"}],
+        rotation.scan_context(hub, "t1"))
+    assert rotation.report(hub, "t1", now=100000)["scan_credentials"][0]["status"] == "current"
+    assert rotation.report(hub, "t1", now=100000 + 86401)["scan_credentials"][0]["status"] == "unknown"
+    assert rotation.report(hub, "t1", now=99999)["scan_credentials"][0]["status"] == "unknown"
+    target["username"] = "changed"
+    assert rotation.report(hub, "t1", now=100000)["scan_credentials"][0]["status"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_failed_scanned_target_invalidates_previous_password_evidence(hub):
+    """A later failed scan is Unknown while an unscanned device keeps its evidence."""
+    await seed(hub)
+    target = hub.state.system_state["global_config"]["nw_devices"][0]
+    target.update(address="192.0.2.1", username="operator")
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    context = rotation.scan_context(hub, "t1")
+    await rotation.observe_scan(hub, "t1", "nw1", [
+        {"address": "192.0.2.1", "credential_id": "scan1", "method": "ssh", "password_verified": True}],
+        [{"id": "scan1", "name": "Login", "username": "operator", "password": "old-test-password"}], context)
+    await rotation.observe_scan(hub, "t1", "nw1", [], [], context, scanned_addresses={"192.0.2.2"})
+    assert rotation.report(hub, "t1")["scan_credentials"][0]["status"] == "current"
+    await rotation.observe_scan(hub, "t1", "nw1", [], [], context, scanned_addresses={"192.0.2.1"})
+    assert rotation.report(hub, "t1")["scan_credentials"][0]["status"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permissions,tenants,bucket,expected", [
+    ({"role": "tenant_admin"}, ["t1"], "t1", 200),
+    ({"role": "tenant_admin"}, ["t2"], "t1", 404),
+    ({"admin": True}, [], "t1", 404),
+    ({"role": "tenant_admin", "admin": True}, ["t1"], "t1", 404),
+    ({"role": "tenant_admin", "read_only": True}, ["t1"], "t1", 404),
+])
+async def test_current_password_route_requires_owning_writable_tenant_admin(
+        hub, permissions, tenants, bucket, expected):
+    """The actual selector API does not inherit global-admin vault reach."""
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import FastAPI
+    from routes.cred_vault import register
+    await seed(hub)
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user": {"permissions": permissions, "tenants": tenants}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": bucket, "name": "network", "psk": "test-passphrase"})
+    assert response.status_code == expected
+    assert bool(rotation._state(hub, "t1").get("current_password")) == (expected == 200)
+
+
+@pytest.mark.asyncio
 async def test_unknown_reply_preserves_history_but_is_not_current(hub):
     """An old spoke, timeout or empty reply never certifies compliance."""
     await seed(hub)
