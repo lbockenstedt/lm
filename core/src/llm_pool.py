@@ -1281,13 +1281,16 @@ class LlmPool:
         own worker frees up: overflow is a fallback for a tenant whose own workers are
         unavailable, undersized, or do not hold the model, not a way to preempt the
         queue while the own pool is merely busy. A tenant with no own pool uses Shared
-        right away.
+        right away. Chat requests never overflow into Shared: they stay on the tenant's
+        own pool even when it cannot serve them (a pool-less tenant's chat still uses
+        Shared, its only option), so chat routing stays pool-isolated.
         """
         own, shared = self._tenant_worker_pools(tenant)
         own_first = sorted(own, key=lambda key: (self.last_dispatch.get(key, 0), key))
-        if not own or not any(self._eligible(key, tenant, model, digest, minimums,
-                                             sampling, busy_ok=True, chat=chat)
-                              for key in own):
+        if not own or (not chat and not any(self._eligible(key, tenant, model, digest,
+                                                            minimums, sampling,
+                                                            busy_ok=True, chat=chat)
+                                             for key in own)):
             own_first = own_first + sorted(
                 shared, key=lambda key: (self.last_dispatch.get(key, 0), key))
         return own_first
