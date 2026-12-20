@@ -190,6 +190,7 @@ class CredentialCompliance:
         for record in self.accounts.instances(tenant):
             audit = self.cache.get(tenant, {}).get(record["id"], {})
             age = self.accounts.staleness.age(audit.get("fetched_at"))
+            # Any connection revision change invalidates deletion eligibility across this tenant.
             usable = (age is not None and age <= 300 and not audit.get("error")
                       and audit.get("bindings") == bindings
                       and all(value["revision"] is not None for value in bindings.values()))
@@ -215,6 +216,7 @@ class CredentialCompliance:
             record = self.accounts.instance(tenant, instance_id)
             known = {row["id"]: row for row in self.cache.get(tenant, {}).get(
                 instance_id, {}).get("credentials", [])}
+            # Missing protected keys remain selectable after vendor disappearance.
             known.update({row["id"]: row for row in record.get("protected_credentials", [])
                           if row["id"] not in known})
             if any(i not in known for i in selected):
@@ -222,6 +224,7 @@ class CredentialCompliance:
             old = copy.deepcopy(record)
             record["protected_credentials"] = [
                 {key: known[i][key] for key in ("id", "client_id", "name")} for i in selected]
+            # Keep the existing record intact if its durable policy write fails.
             try:
                 await self.accounts.save()
             except HTTPException:
