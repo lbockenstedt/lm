@@ -44,6 +44,64 @@ class _Hub:
         return {"payload": {"data": dict(data, spoke_connected=True)}}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("stale_first", [False, True])
+@pytest.mark.parametrize("same_timestamp", [False, True])
+async def test_cached_duplicate_does_not_mark_live_inventory_stale(kind, stale_first, same_timestamp):
+    """A cached duplicate must not label a selected live copy as offline."""
+    row = {"node": "host", "unique_id": "cluster/host/100", "telemetry_ts": 100}
+    live = {kind: [{**row, "telemetry_ts": 100 if same_timestamp else 200}]}
+    cached = {kind: [row], "stale": True}
+    hub = _Hub({"live": live, "cached": cached})
+    spokes = ["cached", "live"] if stale_first else ["live", "cached"]
+
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, spokes)
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, spokes, {})
+
+    assert len(out[kind]) == 1
+    assert out[kind][0]["spoke_id"] == "live"
+    assert out.get("stale") is not True
+    assert out["spoke_connected"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("include_live", [False, True])
+async def test_retained_cached_inventory_remains_stale(kind, include_live):
+    """Keep the warning when a cached-only host or VM is actually displayed."""
+    cached = {"node": "cached-host", "unique_id": "cluster/cached-host/100", "telemetry_ts": 100}
+    live = {"node": "live-host", "unique_id": "cluster/live-host/101", "telemetry_ts": 200}
+    hub = _Hub({"cached": {kind: [cached], "stale": True}, "live": {kind: [live]}})
+    spokes = ["cached", "live"] if include_live else ["cached"]
+
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, spokes)
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, spokes, {})
+
+    assert any(row["spoke_id"] == "cached" for row in out[kind])
+    assert out["stale"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_empty_cached_spoke_does_not_mark_other_inventory_stale(kind):
+    """A stale spoke contributing no rows must not badge another spoke's data."""
+    row = {"node": "host", "unique_id": "cluster/host/100", "telemetry_ts": 200}
+    hub = _Hub({"cached": {kind: [], "stale": True}, "live": {kind: [row]}})
+
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["cached", "live"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["cached", "live"], {})
+
+    assert len(out[kind]) == 1
+    assert out.get("stale") is not True
+
+
 # ── _aggregate_pxmx_vms ──────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
