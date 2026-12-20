@@ -4502,10 +4502,10 @@ function _rebuildMainNav(allSpokes, connections) {
     // Budget — hub-side purchase tracking (routes/budget.py, /api/budget/*).
     // Global Admin only, and only once enabled in System → General
     // (window.__lmBudgetEnabled, from /api/budget/settings) — same gating as
-    // the Cert Monitor above. Banknotes icon.
+    // the Cert Monitor above. Dollar icon from the System → Icons catalog.
     const _budgetNavHtml = () => `
         <div onclick="setView('budget')" id="nav-budget" class="nav-item p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium">
-            <div><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v2.25C3 9.662 4.09 10.5 5.25 10.5h13.5c1.16 0 2.25-.838 2.25-2.25V6.75m-2.25-2.25v.75a.75.75 0 00.75.75h.75m-.75-.75V4.5m0 0V3.75c0-.754-.726-1.295-1.453-1.096A60.07 60.07 0 013.75 4.5h16.5"></path></svg></div>
+            <div>${LM_BUDGET_ICON}</div>
             <span>Budget</span>
         </div>`;
     // Credential Vault — hub-side per-tenant secret locker (routes/cred_vault.py,
