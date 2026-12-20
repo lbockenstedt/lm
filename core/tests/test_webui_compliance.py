@@ -1,5 +1,6 @@
 """Exercise the Compliance view's real actions and stale-tenant guards."""
 import json
+import pytest
 
 from test_webui_safe_html import _run
 from webui_src import WEBUI
@@ -19,7 +20,8 @@ def test_compliance_navigation_and_inventory_are_wired():
     assert "case 'pfsense':" in (WEBUI / "js/nw.js").read_text()
 
 
-def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_vendor_actions():
+@pytest.mark.parametrize("uuid", ["ABCDEFAB-1234-4123-8123-123456789ABC", "ABCDEFAB123441238123123456789ABC"])
+def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_vendor_actions(uuid):
     """The actual credential table, choices and history hide UUID names and read only the hub cache."""
     module = (WEBUI / "js/views/compliance-credentials.js").as_uri()
     result = _run(f"""
@@ -32,7 +34,7 @@ def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_ve
         globalThis.isAdmin = () => false;
         globalThis.showToast = () => {{}};
         const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
-        const uuid = 'ABCDEFAB-1234-4123-8123-123456789ABC';
+        const uuid = {json.dumps(uuid)};
         const report = {{instances: [{{id: 'connection-1', name: '<connection>', vault_name: '<vault>',
             protected: [], credentials: [
                 {{id: 'key-1', name: uuid, status: 'available', can_delete: true}},

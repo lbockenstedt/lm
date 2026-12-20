@@ -11,7 +11,7 @@ function date(value) {
 // Vendor UUID-like names remain hidden; identifiers belong only in request metadata.
 // A UUID's 27-character suffix includes its three remaining hyphens.
 function name(key) {
-    return /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(key.name) ? 'Unnamed API credential' : key.name;
+    return /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f-]{27})$/i.test(key.name) ? 'Unnamed API credential' : key.name;
 }
 
 // Render only public metadata and explicit saved safeguards, never key values or vendor URLs.
