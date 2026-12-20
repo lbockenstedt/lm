@@ -854,6 +854,337 @@ def _scan_stubs(monkeypatch, hub):
         setattr(hub, name, lambda *_a, **_k: None)
 
 
+def _add_second_acme_scanner(hub):
+    """Make a second approved scanner available to the same tenant."""
+    hub.spoke_module_types["nw-acme-2"] = "nw"
+    hub.active_connections.add("nw-acme-2")
+    hub.approved_modules["nw-acme-2"] = True
+    hub.state.system_state["module_metadata"]["nw-acme-2"] = {"tenant_id": "acme"}
+
+
+def test_distributed_scan_uses_only_tenant_agents_and_honors_explicit_pin(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    body = {"tenant": "acme", "dry_run": True, "distributed": True,
+            "targets": ["10.0.0.10", "10.0.0.11", "10.0.0.12", "10.0.0.13"],
+            "ip_sources": ["explicit"]}
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json=body)
+    assert r.status_code == 200, r.text
+    scans = [(sid, d["targets"]) for sid, cmd, d in hub.calls
+             if cmd == "NW_SCAN" and not d.get("options", {}).get("pinged")]
+    assert {sid for sid, _ in scans} == {"nw-acme", "nw-acme-2"}
+    assert sorted(ip for _, ips in scans for ip in ips) == sorted(body["targets"])
+    assert r.json()["distributed"] is True
+    hub.calls.clear()
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok},
+               json={**body, "spoke_id": "nw-acme"})
+    assert r.status_code == 200, r.text
+    assert {sid for sid, cmd, _ in hub.calls if cmd == "NW_SCAN"} == {"nw-acme"}
+    assert r.json()["distributed"] is False
+
+
+def test_distributed_scan_does_not_retry_ambiguous_credential_attempt(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_scan_credentials": [
+        {"id": "c1", "name": "login", "tenant_id": "acme", "username": "u"}]})
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            result = {"status": "SUCCESS", "alive": []}
+        elif "10.0.0.12" in data["targets"]:
+            assert data["credentials"]
+            raise TimeoutError("scan response lost")
+        else:
+            result = {"status": "SUCCESS", "scanned": len(data["targets"]), "reachable": []}
+        return {"payload": {"data": result}}
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True, "credential_ids": ["c1"],
+        "targets": ["10.0.0.10", "10.0.0.11", "10.0.0.12", "10.0.0.13"],
+        "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "partial"
+    assert r.json()["reason"] == "1 scan batch(es) failed"
+    assert r.json()["sources"]["failed_batches"] == 1
+    failed_attempts = [sid for sid, cmd, data in hub.calls
+                       if cmd == "NW_SCAN" and "10.0.0.12" in data["targets"]]
+    assert len(failed_attempts) == 1
+
+
+def test_distributed_scan_retries_when_agent_leaves_tenant(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            if sid == "nw-acme-2":
+                hub.state.system_state["module_metadata"][sid]["tenant_id"] = "othercorp"
+            result = {"status": "SUCCESS", "alive": []}
+        else:
+            result = {"status": "SUCCESS", "scanned": len(data["targets"]), "reachable": []}
+        return {"payload": {"data": result}}
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "ok"
+    assert {sid for sid, cmd, _ in hub.calls if cmd == "NW_SCAN"} == {"nw-acme"}
+    assert sum(a["batches"] for a in r.json()["scan_agents"]) == 2
+
+
+def test_distributed_scan_does_not_retry_incomplete_agent_result(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            result = {"status": "SUCCESS", "alive": []}
+        else:
+            result = {"status": "PARTIAL" if sid == "nw-acme-2" else "SUCCESS",
+                      "scanned": len(data["targets"]), "reachable": []}
+        return {"payload": {"data": result}}
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "partial"
+    scans = [(sid, data["targets"]) for sid, cmd, data in hub.calls if cmd == "NW_SCAN"]
+    failed_targets = next(targets for sid, targets in scans if sid == "nw-acme-2")
+    assert sum(targets == failed_targets for _, targets in scans) == 1
+
+
+def test_distributed_scan_attributes_password_evidence_to_the_scanner(monkeypatch, tmp_path):
+    """A scanner's result cannot prove password evidence for another scanner."""
+    from routes import nw as nw_routes
+
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    observed = []
+
+    async def observe(_hub, _tenant, sid, results, _creds, _context, **kwargs):
+        observed.append((sid, {r["address"] for r in results}, set(kwargs["scanned_addresses"])))
+
+    monkeypatch.setattr(nw_routes, "_observe_scan_password", observe)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            result = {"status": "SUCCESS", "alive": []}
+        else:
+            result = {"status": "SUCCESS", "scanned": len(data["targets"]),
+                      "reachable": [{"address": ip} for ip in data["targets"]]}
+        return {"payload": {"data": result}}
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    scans = {sid: set(data["targets"]) for sid, cmd, data in hub.calls if cmd == "NW_SCAN"}
+    assert {sid: addresses for sid, addresses, _ in observed} == scans
+    assert all(addresses == {"10.0.0.10", "10.0.0.11"} for _, _, addresses in observed)
+
+
+def test_failed_distributed_scan_invalidates_each_owners_password_evidence(monkeypatch, tmp_path):
+    """A failed scan must not leave the second agent's old evidence current."""
+    from routes import nw as nw_routes
+
+    devices = [
+        {**_ACME_SW, "address": "10.0.0.10"},
+        {**_ACME_SW, "id": "second", "address": "10.0.0.11", "spoke_id": "nw-acme-2"},
+    ]
+    c, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_devices": devices})
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    observed = []
+
+    async def observe(_hub, _tenant, sid, results, _creds, _context, **kwargs):
+        observed.append((sid, results, set(kwargs["scanned_addresses"])))
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        if cmd == "NW_PING_SWEEP":
+            return {"payload": {"data": {"status": "SUCCESS", "alive": []}}}
+        raise TimeoutError("scan response lost")
+
+    monkeypatch.setattr(nw_routes, "_observe_scan_password", observe)
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 500, r.text
+    assert {sid for sid, _, _ in observed} == {"nw-acme", "nw-acme-2"}
+    assert all(not results and addresses == {"10.0.0.10", "10.0.0.11"}
+               for _, results, addresses in observed)
+
+
+def test_distributed_scan_stops_before_credentials_if_exclusions_change(monkeypatch, tmp_path):
+    """A new exclusion during ping must stop credential-bearing dispatch."""
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            hub.state.system_state["global_config"]["nw_tenant_cfg"] = {
+                "acme": {"scan": {"exclusions": [{"cidr": "10.0.0.0/24", "reason": ""}]}}}
+            return {"payload": {"data": {"status": "SUCCESS", "alive": []}}}
+        raise AssertionError("NW_SCAN must not be sent after exclusions change")
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 500, r.text
+    assert not any(cmd == "NW_SCAN" for _, cmd, _ in hub.calls)
+
+
+def test_ping_only_probe_rechecks_exclusions_after_loading_credentials(monkeypatch, tmp_path):
+    """Credential loading must not race a new exclusion into a follow-up probe."""
+    from routes import monitoring
+
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    calls = 0
+
+    def snmp_sets(_hub, _tenant):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            hub.state.system_state["global_config"]["nw_tenant_cfg"] = {
+                "acme": {"scan": {"exclusions": [{"cidr": "10.0.0.0/24", "reason": ""}]}}}
+        return []
+
+    monkeypatch.setattr(monitoring, "vault_snmp_scan_sets", snmp_sets)
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": True, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 503, r.text
+    assert calls >= 2
+    assert not any(cmd == "NW_SCAN" and data.get("options", {}).get("pinged")
+                   for _, cmd, data in hub.calls)
+
+
+def test_distributed_scan_aborts_if_agent_changes_tenant_before_commit(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    original = access_mod.foreign_tenant_ips
+    checks = 0
+
+    async def foreign(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        result = await original(*args, **kwargs)
+        if checks == 2:
+            hub.state.system_state["module_metadata"]["nw-acme-2"]["tenant_id"] = "othercorp"
+        return result
+
+    monkeypatch.setattr(access_mod, "foreign_tenant_ips", foreign)
+    before = list(hub.state.system_state["global_config"].get("nw_devices") or [])
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": False, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 503, r.text
+    assert hub.state.system_state["global_config"].get("nw_devices") == before
+
+
+def test_distributed_scan_aborts_if_exclusions_change_before_commit(monkeypatch, tmp_path):
+    """Do not persist results after an exclusion changes during ownership lookup."""
+    c, hub = _build(monkeypatch, tmp_path)
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    original = access_mod.foreign_tenant_ips
+    checks = 0
+
+    async def foreign(*args, **kwargs):
+        nonlocal checks
+        checks += 1
+        result = await original(*args, **kwargs)
+        if checks == 2:
+            hub.state.system_state["global_config"]["nw_tenant_cfg"] = {
+                "acme": {"scan": {"exclusions": [{"cidr": "10.0.0.0/24", "reason": ""}]}}}
+        return result
+
+    monkeypatch.setattr(access_mod, "foreign_tenant_ips", foreign)
+    before = list(hub.state.system_state["global_config"].get("nw_devices") or [])
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": False, "distributed": True,
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 503, r.text
+    assert hub.state.system_state["global_config"].get("nw_devices") == before
+
+
+def test_distributed_scan_adds_each_device_to_its_scanning_agent(monkeypatch, tmp_path):
+    from routes import nw as nw_routes
+
+    c, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_scan_credentials": [
+        {"id": "c1", "name": "login", "tenant_id": "acme", "username": "u"}]})
+    _add_second_acme_scanner(hub)
+    _scan_stubs(monkeypatch, hub)
+    _noop_push(hub)
+    monkeypatch.setattr(nw_routes, "_nw_spawn_refresh", lambda *_args, **_kwargs: None)
+
+    async def rr(sid, cmd, data, timeout=30.0):
+        hub.calls.append((sid, cmd, data))
+        if cmd == "NW_PING_SWEEP":
+            result = {"status": "SUCCESS", "alive": []}
+        else:
+            result = {"status": "SUCCESS", "scanned": len(data["targets"]),
+                      "reachable": [], "identified": [
+                          {"address": ip, "hostname": "switch-" + ip,
+                           "object_type": "cx_switch", "method": "ssh", "credential_id": "c1"}
+                          for ip in data["targets"]]}
+        return {"payload": {"data": result}}
+
+    hub.request_response = rr
+    tok = _mint(hub, "admin", tenants=[], admin=True)
+    r = c.post("/setup/nw-scan/run", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "dry_run": False, "distributed": True, "credential_ids": ["c1"],
+        "targets": ["10.0.0.10", "10.0.0.11"], "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    assigned = {ip: sid for sid, cmd, data in hub.calls if cmd == "NW_SCAN"
+                for ip in data["targets"]}
+    assert {d["address"]: d["spoke_id"] for d in r.json()["added"]} == assigned
+    assert set(assigned.values()) == {"nw-acme", "nw-acme-2"}
+
+
+def test_distributed_setting_is_tenant_scoped_and_off_by_default(monkeypatch, tmp_path):
+    c, hub = _build(monkeypatch, tmp_path)
+    _noop_push(hub)
+    tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
+    assert c.get("/api/nw/tenant-config", cookies={"lm_session": tok}).json()["scan"]["distributed"] is False
+    r = c.post("/api/nw/tenant-config", cookies={"lm_session": tok},
+               json={"scan": {"distributed": True}})
+    assert r.status_code == 200, r.text
+    assert c.get("/api/nw/tenant-config", cookies={"lm_session": tok}).json()["scan"]["distributed"] is True
+    assert "othercorp" not in hub.state.system_state["global_config"].get("nw_tenant_cfg", {})
+
+
 def test_scan_needing_vault_logins_is_refused_while_two_buckets_name_the_tenant(monkeypatch, tmp_path):
     """With no set picked, or a vault login picked, the scan needs acme's vault
     logins: it is refused with the remedy instead of silently running as a

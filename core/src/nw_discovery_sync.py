@@ -2275,10 +2275,11 @@ class NwDiscoverySyncMixin:
                             rt["last_identified"] = len((res or {}).get("identified", []) or [])
                             # A run that returned an error (refused, or every
                             # batch failed) shows its reason; a skip is no error.
-                            rt["last_error"] = (str((res or {}).get("reason") or "")
-                                                if rt["last_status"] == "error" else
-                                                "; ".join((res or {}).get("warnings", []))
-                                                if rt["last_status"] == "partial" else "")
+                            rt["last_error"] = "; ".join(filter(None, [
+                                str((res or {}).get("reason") or "")
+                                if rt["last_status"] in ("error", "partial") else "",
+                                "; ".join((res or {}).get("warnings", []))
+                                if rt["last_status"] == "partial" else ""]))
                             logger.info("nw scheduled scan tenant=%s status=%s added=%d",
                                         tid, (res or {}).get("status"),
                                         len((res or {}).get("added", []) or []))
