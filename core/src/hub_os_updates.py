@@ -2030,6 +2030,7 @@ class HubOsUpdatesMixin:
         # as not started.
         if apply_item is not None:
             reached["maintenance"] = True
+        # PXMX rechecks cluster-wide locks and tasks when enabling preflight maintenance.
         r = await self._osu_maintenance(n, "enable")
         if r.get("status") != "SUCCESS":
             if r.get("updating") and r.get("draining"):
