@@ -2818,6 +2818,9 @@ def register(app, hub, ctx):
             discovered = int(results[0].get("discovered_total_global", 0) or 0)
         else:
             agg = await hub.run_nw_discovery_sync_all()
+            if agg.get("status") == "error":
+                raise HTTPException(status_code=503, detail=agg.get("message") or
+                                    "NW discovery sync failed")
             results = agg.get("results", [])
             dropped = int(agg.get("dropped_unattributed", 0) or 0)
             discovered = int(agg.get("discovered_total", 0) or 0)
