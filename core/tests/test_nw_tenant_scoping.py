@@ -1119,6 +1119,7 @@ def test_sweep_adds_answering_gateway_24s_then_pings_before_probing(monkeypatch,
     async def prefixes(_hub, _tid):
         return list(netbox)
     monkeypatch.setattr(access_mod, "fetch_tenant_prefixes", prefixes)
+    monkeypatch.setattr(access_mod, "tenant_prefix_snapshot_available", lambda *_args: True)
     alive = {"10.9.1.254", "10.9.3.7"}
 
     async def rr(spoke_id, cmd, data, timeout=30.0):
@@ -1383,6 +1384,7 @@ def _sweep_hub(monkeypatch, tmp_path, alive, gateway_done=True,
     async def prefixes(_hub, _tid):
         return list(prefix_list)
     monkeypatch.setattr(access_mod, "fetch_tenant_prefixes", prefixes)
+    monkeypatch.setattr(access_mod, "tenant_prefix_snapshot_available", lambda *_args: True)
 
     async def rr(spoke_id, cmd, data, timeout=30.0):
         hub.calls.append((spoke_id, cmd, data))
@@ -1426,12 +1428,24 @@ def test_gateway_rejects_foreign_nested_prefix(monkeypatch, tmp_path):
     """The host ownership decision also applies to the whole allocated prefix."""
     hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
                          gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
-    async def networks(_hub):
+    async def networks(_hub, require_complete=False):
         return {"acme": [ipaddress.ip_network("10.9.0.0/22")],
                 "other": [ipaddress.ip_network("10.9.1.128/25")]}
     monkeypatch.setattr(access_mod, "_tenant_networks", networks)
     result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
     assert result["added"] == 0
+    assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
+
+
+def test_gateway_defers_allocation_when_prefix_ownership_is_unknown(monkeypatch, tmp_path):
+    """A missing foreign ownership snapshot must not authorize a /24."""
+    hub, gc = _sweep_hub(monkeypatch, tmp_path, lambda targets: ["10.9.1.1"],
+                         gateway_done=False, prefix_list=("10.9.0.0/22", "10.9.0.0/24"))
+    monkeypatch.setattr(access_mod, "tenant_prefix_snapshot_available", lambda *_args: False)
+    result = asyncio.run(hub.run_nw_sweep_step("acme", force=True))
+    assert result["status"] == "error"
+    assert "ownership unavailable" in result["reason"]
+    assert gc["nw_gw_sweep"]["acme"]["cursor"] == 0
     assert not any(cmd == "NETBOX_ALLOCATE_PREFIX" for _, cmd, _ in hub.calls)
 
 

@@ -3974,7 +3974,13 @@ def register(app, hub, ctx):
         # A permitted gateway cannot authorize a /24 containing a denied host.
         # Ownership is constant between prefix boundaries; test both sides.
         if found:
-            networks = await access._tenant_networks(hub)
+            try:
+                networks = await access._tenant_networks(hub, require_complete=True)
+            except access.PrefixSnapshotUnavailable:
+                err = "tenant prefix ownership unavailable; gateway allocation deferred"
+                st.update(last_status="error", last_error=err, last_run_at=now)
+                hub.state._mark_dirty()
+                return {"status": "error", "reason": err}
             boundaries = set()
             for block in found:
                 boundaries.add(str(block.network_address))
