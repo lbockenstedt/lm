@@ -1269,18 +1269,25 @@ def _spoke_data_or_raise(sid, cmd, res):
     """Unwrap one spoke's reply. A spoke timeout / self-update /
     ERROR reply arrives as a RETURNED ``{"status": "ERROR", ...}`` envelope,
     not an exception — raise it so the fan-out counts that spoke as FAILED.
-    A FAILED / FAILURE ``status`` or ``result`` is also treated as an error.
+    A FAILED / FAILURE ``status`` or ``result`` is also treated as an error,
+    as is ``result: ERROR``. A nonempty top-level ``error`` is an error too:
+    the Agent's ``{vms: [], cluster, error}`` query-failure shape carries no
+    status, so it would otherwise pass as an empty good answer. An absent or
+    empty ``error`` does not itself indicate failure.
     Otherwise an error envelope could be treated as a good answer and the hub
     cache would replace the last-known VM / node lists with nothing."""
     # Unwrap the spoke envelope to its data.
     data = res.get("payload", {}).get("data", res) if isinstance(res, dict) else res
-    # Raise if either the envelope or the data reports a failed status or result.
+    # Raise if either the envelope or the data reports a failure.
     for env in (res, data):
         if not isinstance(env, dict):
             continue
         status = str(env.get("status", "")).upper()
         result = str(env.get("result", "")).upper()
-        if status in ("ERROR", "FAILED", "FAILURE") or result in ("FAILED", "FAILURE"):
+        failed = (status in ("ERROR", "FAILED", "FAILURE")
+                  or result in ("ERROR", "FAILED", "FAILURE")
+                  or bool(env.get("error")))
+        if failed:
             raise RuntimeError(f"{cmd} on {sid}: {env.get('message') or env.get('error') or 'error'}")
     # Otherwise the data is a good answer.
     return data

@@ -316,6 +316,46 @@ def test_spoke_data_or_raise_treats_failed_indicators_as_errors(envelope, field,
         pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS", reply({"status": "ERROR"}))
 
 
+_QUERY_ERROR_INVENTORY = {
+    "vms": [{"unique_id": "lab/host-a/100", "name": "vm-100", "node": "host-a"}],
+    "cluster": "lab",
+}
+
+
+def _reply_at(level, fields):
+    """Place ``fields`` on the outer envelope or inside the unwrapped data."""
+    if level == "outer":
+        return dict(fields, payload={"data": dict(_QUERY_ERROR_INVENTORY)})
+    return {"payload": {"data": dict(_QUERY_ERROR_INVENTORY, **fields)}}
+
+
+@pytest.mark.parametrize("level", ["outer", "data"])
+@pytest.mark.parametrize("value", ["ERROR", "error", "Error"])
+def test_result_error_is_an_error_at_either_envelope_level(level, value):
+    """``result: ERROR`` raises (case-insensitive) even with plausible rows."""
+    with pytest.raises(RuntimeError, match="boom"):
+        pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS",
+                                  _reply_at(level, {"result": value, "message": "boom"}))
+
+
+@pytest.mark.parametrize("level", ["outer", "data"])
+def test_nonempty_error_is_an_error_at_either_envelope_level(level):
+    """The Agent's ``{vms: [], cluster, error}`` failure shape raises, with no status."""
+    with pytest.raises(RuntimeError, match="boom"):
+        pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS",
+                                  _reply_at(level, {"error": "boom"}))
+
+
+@pytest.mark.parametrize("level", ["outer", "data"])
+@pytest.mark.parametrize("extra", [
+    {}, {"error": ""}, {"error": None}, {"status": "SUCCESS", "error": ""},
+])
+def test_absent_or_empty_error_is_a_good_answer(level, extra):
+    """An absent or empty ``error`` is still a successful inventory reply."""
+    out = pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS", _reply_at(level, extra))
+    assert out["vms"] == _QUERY_ERROR_INVENTORY["vms"]
+
+
 _FAILED_ROWS = {
     "nodes": [{"node": "failed-host", "status": "online"}],
     "vms": [{"unique_id": "lab/failed-host/100", "name": "failed-vm", "node": "failed-host"}],
@@ -363,6 +403,21 @@ async def test_all_failed_spokes_raise_for_warm_cache_fallback(kind, field, valu
             await pxmx._aggregate_pxmx_nodes(hub, ["failed-a", "failed-b"])
         else:
             await pxmx._aggregate_pxmx_vms(hub, ["failed-a", "failed-b"], {})
+
+
+@pytest.mark.asyncio
+async def test_query_error_spoke_rows_are_not_merged_into_mixed_vm_sync():
+    """A spoke that returns rows with a nonempty ``error`` contributes none of
+    them, is recorded as failed, and a healthy spoke's VMs still come through."""
+    hub = _Hub({
+        "failing": {"vms": [dict(r) for r in _FAILED_ROWS["vms"]],
+                    "cluster": "lab", "error": "query failed"},
+        "healthy": {"vms": [dict(r) for r in _HEALTHY_ROWS["vms"]]},
+    })
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["failing", "healthy"], {}, failed=failed)
+    assert [v["name"] for v in out["vms"]] == ["healthy-vm"]
+    assert failed == ["failing"]
 
 
 @pytest.mark.asyncio
