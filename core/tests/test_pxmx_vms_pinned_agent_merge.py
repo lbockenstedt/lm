@@ -146,3 +146,77 @@ def test_pinned_agent_merge_reachable_on_non_admin_session_cache_path():
     names = sorted(v["name"] for v in r.json()["vms"])
     assert "pinned-vm" in names
     assert hub.live_fanouts == 0  # served from the cache, not a live fetch
+
+
+def test_fresh_pinned_reply_replaces_stale_aggregate_vm():
+    """Fresh pinned data must not inherit its spoke's aggregate stale flag."""
+    hub = _Hub(pin="lrb", other_agent=None)
+    tid = "lrb"
+    hub.warm_cache.setdefault("pxmx_vms", {})[f"{tid}|agent="] = {
+        "data": {
+            "vms": [{**hub._pinned_vms[0], "agent_id": hub._pinned_agent,
+                     "spoke_id": hub._shared_spoke}],
+            "stale": True,
+            "_pxmx_stale_spokes": [hub._shared_spoke],
+        },
+        "fetched_at": time.time(),
+        "tenants": [tid],
+    }
+    body = _build(hub, tenant=tid).get("/api/pxmx/vms").json()
+    assert [vm["name"] for vm in body["vms"]] == ["pinned-vm"]
+    assert body.get("stale") is not True
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_stale_pinned_reply_marks_otherwise_fresh_vm_list():
+    """A pinned source reporting stale must still mark its returned VM stale."""
+    hub = _Hub(pin="lrb", other_agent=None)
+    tid = "lrb"
+    hub.warm_cache.setdefault("pxmx_vms", {})[f"{tid}|agent="] = {
+        "data": {"vms": []}, "fetched_at": time.time(), "tenants": [tid],
+    }
+
+    async def stale_reply(sid, cmd, payload, timeout=30.0, signing_secret=None):
+        """Return cached pinned inventory."""
+        return {"payload": {"data": {"vms": hub._pinned_vms, "stale": True}}}
+
+    hub.request_response = stale_reply
+    body = _build(hub, tenant=tid).get("/api/pxmx/vms").json()
+    assert [vm["name"] for vm in body["vms"]] == ["pinned-vm"]
+    assert body["stale"] is True
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_fresh_pinned_reply_does_not_clear_other_cached_vms():
+    """A fresh replacement must not hide another retained stale VM."""
+    hub = _Hub(pin="lrb", other_agent=None)
+    tid = "lrb"
+    cached_other = {"name": "other", "node": "other-host", "vmid": 2,
+                    "unique_id": "other-host/2", "spoke_id": hub._shared_spoke}
+    hub.warm_cache.setdefault("pxmx_vms", {})[f"{tid}|agent="] = {
+        "data": {
+            "vms": [{**hub._pinned_vms[0], "agent_id": hub._pinned_agent,
+                     "spoke_id": hub._shared_spoke}, cached_other],
+            "stale": True,
+            "_pxmx_stale_spokes": [hub._shared_spoke],
+        },
+        "fetched_at": time.time(),
+        "tenants": [tid],
+    }
+    body = _build(hub, tenant=tid).get("/api/pxmx/vms").json()
+    assert {vm["name"] for vm in body["vms"]} == {"pinned-vm", "other"}
+    assert body["stale"] is True
+
+
+def test_fresh_pinned_reply_preserves_legacy_cache_warning():
+    """A legacy stale envelope has no provenance to safely clear."""
+    hub = _Hub(pin="lrb", other_agent=None)
+    tid = "lrb"
+    hub.warm_cache.setdefault("pxmx_vms", {})[f"{tid}|agent="] = {
+        "data": {"vms": [], "stale": True},
+        "fetched_at": time.time(),
+        "tenants": [tid],
+    }
+    body = _build(hub, tenant=tid).get("/api/pxmx/vms").json()
+    assert [vm["name"] for vm in body["vms"]] == ["pinned-vm"]
+    assert body["stale"] is True
