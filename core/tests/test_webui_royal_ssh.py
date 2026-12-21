@@ -66,6 +66,36 @@ def test_changed_tenant_ignores_pending_lookup():
     assert result["hidden"]
 
 
+def test_admin_saves_inventory_opt_in_independently():
+    """The inventory toggle never enables or saves the SSH proxy."""
+    module = (WEBUI / "js/views/royal-ssh.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'nw';
+        globalThis.currentTenant = 'acme';
+        globalThis.lmViews = {{}};
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const calls = [];
+        globalThis.fetch = async (url, opts) => {{
+            calls.push([url, opts.body && JSON.parse(opts.body)]);
+            const data = opts.method === 'GET' ? {{config: {{enabled: false}}, inventory_enabled: false}}
+                : {{inventory_enabled: true}};
+            return {{ok: true, json: async () => data}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.royalSSH(root, 'acme', true);
+        await new Promise(setImmediate);
+        root._lmActions.saveInventory({{elements: {{inventory_enabled: {{checked: true}}}}}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{calls, checked: root.innerHTML.includes('checked')}}));
+    """)
+    assert result["calls"][1] == [
+        "/api/royal/inventory-settings?tenant=acme", {"enabled": True},
+    ]
+    assert result["checked"]
+
+
 def test_admin_settings_save_reports_failed_delivery():
     """A settings save carries the selected tenant and reports failed fan-out."""
     module = (WEBUI / "js/views/royal-ssh.js").as_uri()
