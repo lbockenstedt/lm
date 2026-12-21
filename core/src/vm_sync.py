@@ -310,7 +310,7 @@ class VmSyncMixin:
         else:
             spokes = self.get_all_spokes_by_type(
                 se.get("module_type", "hypervisor")) or [hyp]
-        # Spokes that did not answer.
+        # Spokes that failed or returned incomplete inventory.
         failed: List[str] = []
         # Aggregate the VM lists; total failure returns an error.
         try:
@@ -326,14 +326,12 @@ class VmSyncMixin:
                     "results": [], "message": f"{label}: {e}"}
         # One row per cluster VM.
         raw_vms = _dedupe_by_cluster_vmid(raw_vms)
-        # Replace-delete is only safe on a COMPLETE inventory: if any spoke
-        # failed to answer, its VMs are missing from this batch and would be
-        # deleted. Upsert only this round; the next full run cleans up.
-        replace = not failed
-        if failed:
-            logger.warning("vm sync ALL: %d of %d %s spoke(s) did not answer (%s) "
-                           "— upserting only, no deletes this run",
-                           len(failed), len(spokes), label, ", ".join(failed))
+        # A partial or empty poll cannot authorize cluster-wide deletion.
+        replace = bool(raw_vms) and not failed and not agent_id
+        if not replace:
+            logger.warning("vm sync ALL: %s inventory is empty, incomplete or agent-scoped "
+                           "(%d of %d spokes incomplete: %s) — upserting only",
+                           label, len(failed), len(spokes), ", ".join(failed))
 
         # Attribute + normalize each VM. tagged → that tenant's netbox slug;
         # untagged/no-match → tenant_slug None (NetBox creates it unassigned).

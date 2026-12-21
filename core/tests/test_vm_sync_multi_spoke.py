@@ -6,6 +6,8 @@ VMs from NetBox (seen live: 213 <-> 25 VMs flapping every run).
 """
 import asyncio
 
+import pytest
+
 from vm_sync import VmSyncMixin, _dedupe_by_cluster_vmid
 
 
@@ -20,11 +22,16 @@ class _State:
 
 
 class _Hub(VmSyncMixin):
-    def __init__(self, lists):
+    def __init__(self, lists, agent_id=""):
         self.state = _State()
         self.simulations_store = _Store()
         self._lists = lists  # spoke id -> list of VMs, or Exception
+        self._agent_id = agent_id
         self.pushed = None
+
+    def _vm_sync_cfg(self):
+        """Return the requested test scope."""
+        return {"agent_id": self._agent_id}
 
     def get_spoke_by_type(self, t):
         if t == "hypervisor":
@@ -37,12 +44,17 @@ class _Hub(VmSyncMixin):
     def get_all_spokes_by_type(self, t):
         return list(self._lists)
 
+    def get_spoke_for_agent(self, agent_id):
+        """Route the configured agent to its test spoke."""
+        return next(iter(self._lists))
+
     async def request_response(self, sid, cmd, payload, timeout=30.0):
         if cmd == "PXMX_LIST_VMS":
             r = self._lists[sid]
             if isinstance(r, Exception):
                 raise r
-            return {"payload": {"data": {"status": "SUCCESS", "vms": r}}}
+            data = r if isinstance(r, dict) else {"status": "SUCCESS", "vms": r}
+            return {"payload": {"data": data}}
         self.pushed = payload
         return {"payload": {"data": {"status": "SUCCESS",
                                      "pushed": len(payload["vms"])}}}
@@ -70,6 +82,58 @@ def test_failed_spoke_disables_replace_delete():
                 "pxmx-b": RuntimeError("timed out")})
     _run(hub)
     assert [v["name"] for v in hub.pushed["vms"]] == ["a1"]
+    assert hub.pushed["replace"] is False
+
+
+@pytest.mark.parametrize("reply", [
+    [],
+    {"status": "SUCCESS", "vms": [_vm("B", "n", 200, "cached")], "stale": True},
+    {"status": "SUCCESS", "vms": []},
+    {"status": "SUCCESS"},
+    {"status": "FAILED", "vms": [_vm("B", "n", 200, "failed")]},
+    {"result": "failed", "vms": [_vm("B", "n", 200, "failed")]},
+    {"status": "SUCCESS", "vms": [{"name": "missing-id"}]},
+    {"status": "SUCCESS", "vms": ["invalid"]},
+])
+def test_incomplete_spoke_disables_replace_delete(reply):
+    """An empty, stale or malformed answer must not delete other inventory."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n", 100, "live")], "pxmx-b": reply})
+    _run(hub)
+    assert any(vm["name"] == "live" for vm in hub.pushed["vms"])
+    assert all(vm["name"] != "failed" for vm in hub.pushed["vms"])
+    assert all(vm["name"] != "cached" for vm in hub.pushed["vms"])
+    assert hub.pushed["replace"] is False
+
+
+def test_empty_inventory_disables_replace_delete():
+    """An empty poll must not delete NetBox VM records."""
+    hub = _Hub({"pxmx-a": []})
+    _run(hub)
+    assert hub.pushed["vms"] == []
+    assert hub.pushed["replace"] is False
+
+
+def test_stale_duplicate_disables_replace_even_when_live_row_wins():
+    """Discarding a stale duplicate must not make its spoke complete."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n", 100, "live", ts=2)],
+                "pxmx-b": {"vms": [_vm("A", "n", 100, "cached", ts=1)],
+                           "stale": True}})
+    _run(hub)
+    assert [vm["name"] for vm in hub.pushed["vms"]] == ["live"]
+    assert hub.pushed["replace"] is False
+
+
+def test_only_stale_inventory_is_not_pushed():
+    """Cached inventory must not overwrite live NetBox records."""
+    hub = _Hub({"pxmx-a": {"vms": [_vm("A", "n", 100, "cached")], "stale": True}})
+    assert _run(hub)["status"] == "error"
+    assert hub.pushed is None
+
+
+def test_single_agent_scope_disables_cluster_wide_replace():
+    """A single agent's inventory cannot authorize cluster-wide deletion."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n", 100, "live")]}, agent_id="agent-a")
+    _run(hub)
     assert hub.pushed["replace"] is False
 
 
