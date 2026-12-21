@@ -8,6 +8,8 @@ keywords: [aos_switch, backends, behaviors, cx_switch, ex_switch, lm, netbox, nw
 **Network → Scan → Exclude subnets.** Enter one IPv4 network or address per line, optionally followed by a reason (`192.0.2.0/24 Reserved equipment`), then **Save config**. Up to 256 entries apply to the tenant across all agents, manual and recurring discovery, and background gateway and host sweeps. Clear the field and save to remove manual exclusions. Already dispatched work cannot be recalled.
 Known foreign NetBox prefixes are automatically excluded by most-specific ownership, respecting tenant groups and isolated VRFs. Use explicit exclusions for routed exceptions or when ownership data is incomplete. Neighbor crawling is unavailable with exclusions or multiple tenants. Results show the excluded count, not foreign device details.
 `POST /api/nw/tenant-config` accepts `scan.exclusions` as a list of `{cidr, reason}` objects; omission preserves existing rules. Filtered switch sightings are not reassigned. Exclusions do not delete existing inventory, historical evidence or stop configured device polling.
+When tenant prefix ownership cannot be confirmed, including when a tenant has no NetBox scope configured, the passive NW-to-NetBox sync holds IP-bearing sightings and reports an error instead of attributing or replacing them; the full cycle also postpones its MAC-only and LLDP pushes until ownership is available.
+The gateway sweep also waits for a usable ownership snapshot before contacting gateways or allocating subnets.
 
 Network-devices fleet spoke. Repo: `nw`. `module_type = "nw"`. See [architecture-topology.md](architecture-topology.md).
 
