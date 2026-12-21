@@ -95,6 +95,7 @@ def test_default_tenant_gets_its_own_bucket():
     assert "default" in buckets
     assert buckets["default"]["name"] == "DEFAULT"
     assert buckets["default"]["is_orphan"] is False
+    assert buckets["default"]["can_select_current"] is False
 
 
 def test_orphan_bucket_is_flagged_not_mistaken_for_the_admin_slot():

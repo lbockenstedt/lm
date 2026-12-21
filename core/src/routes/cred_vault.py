@@ -135,7 +135,7 @@ def register(app, hub, ctx):
             return _rotation_tenant(request, bucket)
         if (access.is_read_only(sess) or bucket == _cv.ADMIN_BUCKET
                 or bucket not in _all_tenants(hub)
-                or bucket != hub.state.system_state.get("active_tenant")):
+                or bucket != getattr(hub.state, "system_state", {}).get("active_tenant")):
             raise HTTPException(status_code=404, detail="tenant not found")
         return sess
 
@@ -220,7 +220,7 @@ def register(app, hub, ctx):
                                       and b in _acting_tenants(sess) and b in _all_tenants(hub),
                         "can_select_current": _is_global_admin(sess) and not access.is_read_only(sess)
                                               and b != _cv.ADMIN_BUCKET and b in labels
-                                              and b == hub.state.system_state.get("active_tenant"),
+                                              and b == getattr(hub.state, "system_state", {}).get("active_tenant"),
                         # Secrets encrypted under the bucket pass-phrase — these
                         # are what a pass-phrase reset would have to discard.
                         "psk_secret_count": _cv.count_psk_secrets(hub, b)})
