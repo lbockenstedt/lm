@@ -218,8 +218,10 @@ def _maint_state_ok(r: Dict[str, Any], *, require_safety_v2: bool = False) -> bo
     ``ha_guests`` and ``local_guests`` as lists and ``draining`` as a bool. A missing or malformed
     field is not "zero guests": the node may still be holding guests, so it must not be rebooted.
     ``require_safety_v2`` (keyword only, set for a clustered node) also needs ``maintenance`` and
-    ``busy`` as bools and the safety-v2 marker True, so a gap is never read as a clear state. A
-    valid False ``maintenance`` or True ``busy`` is only a pending state: the caller keeps waiting."""
+    ``busy`` as bools, the safety-v2 marker True, and ``maintenance_intent_pending`` strictly True:
+    the SDK saves its intent before every enable and keeps it True until a verified disable, so
+    anything else means this reply does not prove the node is held by us. A valid False
+    ``maintenance`` or True ``busy`` is only a pending state: the caller keeps waiting."""
     trusted = (r.get("status") == "SUCCESS" and isinstance(r.get("ha_guests"), list)
                and isinstance(r.get("local_guests"), list) and isinstance(r.get("draining"), bool)
                and all(isinstance(guest, str) and guest
@@ -227,7 +229,8 @@ def _maint_state_ok(r: Dict[str, Any], *, require_safety_v2: bool = False) -> bo
     if not require_safety_v2:
         return trusted
     return (trusted and type(r.get("maintenance")) is bool and type(r.get("busy")) is bool
-            and r.get("maintenance_safety_v2") is True)
+            and r.get("maintenance_safety_v2") is True
+            and r.get("maintenance_intent_pending") is True)
 
 
 def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False,
@@ -1966,7 +1969,10 @@ class HubOsUpdatesMixin:
                     # The transport refused before sending, so nothing reached the agent. The
                     # message is normalized so no word in a target's identifier (say "timeout")
                     # reads as a possible delivery.
-                    d = {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
+                    # The explicit False is the proof the enable never went out; only this exact type
+                    # and text earns it, never a value inferred from the message.
+                    d = {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent",
+                         "maintenance_maybe_enabled": False}
                 else:
                     # A request that raised is not proof that the enable was never sent or never ran
                     # on the agent, so the enable is marked uncertain like a timeout.
@@ -1983,7 +1989,7 @@ class HubOsUpdatesMixin:
                  if p.get("kind") == "agent" and p.get("spoke_id") == n.get("spoke_id")
                  and (p.get("pve_cluster") or {}).get("name") == cluster]
         names = [(p.get("pve_cluster") or {}).get("node") for p in peers]
-        if (not cluster or not node or type(count) is not int or count < 2
+        if (not cluster or not node or type(count) is not int or count < 1
                 or len(peers) != count or len(set(names)) != count or node not in names
                 or any(not isinstance(name, str) or not name for name in names)
                 or any(_MAINT_PREFLIGHT_FEATURE not in (p.get("features") or []) for p in peers)
@@ -2166,20 +2172,22 @@ class HubOsUpdatesMixin:
         # PXMX rechecks cluster-wide locks and tasks when enabling preflight maintenance.
         r = await self._osu_maintenance(n, "enable")
         if r.get("status") != "SUCCESS":
-            if r.get("updating") and r.get("draining"):
-                # The hub skipped the send because the spoke is updating: nothing went out.
-                msg = _NOT_SENT_UPDATING
-                logger.error("OS-UPDATE: %s could not enter maintenance mode, not rebooted: %s",
-                             label, msg)
-                return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
             msg = r.get("message", "")
-            if (r.get("maintenance_maybe_enabled") is not False
-                    and ("maintenance_maybe_enabled" in r or _maybe_delivered(msg))):
+            # Only an explicit False proves the enable never went out. Any other flag value, or none,
+            # leaves the outcome unknown, even when the text carries no timeout wording.
+            if r.get("maintenance_maybe_enabled") is not False:
                 logger.error("OS-UPDATE: %s maintenance enable outcome unknown (%s), not rebooted, "
                              "not handed back; operator reconciliation required", label, msg)
                 return (f"failed: maintenance mode: {msg} — enable outcome unknown, the node may "
                         "be in maintenance mode, not rebooted and not handed back; operator "
                         "reconciliation required, rest of the run stopped"), True, _REBOOT_DRAINED
+            if r.get("updating") and r.get("draining"):
+                # The hub skipped the send because the spoke is updating: nothing went out. Only
+                # the proven (exact False) refusal is read as a skip; see main.py.
+                msg = _NOT_SENT_UPDATING
+                logger.error("OS-UPDATE: %s could not enter maintenance mode, not rebooted: %s",
+                             label, msg)
+                return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
             logger.error("OS-UPDATE: %s could not enter maintenance mode, not rebooted: %s",
                          label, msg)
             return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED

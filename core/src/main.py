@@ -2300,9 +2300,14 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         if signing_secret is None and self.is_draining(spoke_id):
             logger.debug("%s draining (updating) — skipped live %s query",
                          spoke_id, command_type)
-            return {"status": "ERROR",
-                    "message": "Timed out waiting for spoke response",
-                    "updating": True, "draining": True}
+            skipped = {"status": "ERROR",
+                       "message": "Timed out waiting for spoke response",
+                       "updating": True, "draining": True}
+            if command_type == "AGENT_OS_MAINTENANCE":
+                # Nothing was sent, so the enable is proven not to have reached the spoke. The
+                # explicit False is the only proof; the returned updating/draining flags alone are not.
+                skipped["maintenance_maybe_enabled"] = False
+            return skipped
         # New message id; log the request with secrets redacted.
         msg_id = str(uuid.uuid4())
         # Avoid copying and formatting payloads when DEBUG is disabled.

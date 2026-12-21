@@ -1017,7 +1017,7 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
         guests = polls.pop(0) if action != "disable" and polls else []
         return {"status": "SUCCESS", "maintenance": action != "disable",
                 "ha_guests": guests, "local_guests": [], "draining": False, "busy": False,
-                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+                "maintenance_safety_v2": True, "maintenance_intent_pending": action != "disable"}
     hub._osu_maintenance = _maint
     checks = {"n": 0}
 
@@ -1068,14 +1068,19 @@ _MALFORMED_FIELDS = [
     ("busy", _MISSING), ("busy", None), ("busy", 0), ("busy", "false"),
     ("maintenance_safety_v2", _MISSING), ("maintenance_safety_v2", False),
     ("maintenance_safety_v2", "true"),
+    # Ownership: a clustered enable/status must prove the SDK intent is held (strictly True).
+    ("maintenance_intent_pending", False), ("maintenance_intent_pending", _MISSING),
+    ("maintenance_intent_pending", None), ("maintenance_intent_pending", 0),
+    ("maintenance_intent_pending", "true"),
 ]
 
 
 def _maint_reply(*, maintenance=True, draining=False, guests=(), busy=False):
-    """A well-typed SUCCESS maintenance reply from a safety-v2 clustered agent."""
+    """A well-typed SUCCESS maintenance reply from a safety-v2 clustered agent that holds its own
+    intent (``maintenance_intent_pending`` True, as the SDK keeps it until a verified disable)."""
     return {"status": "SUCCESS", "maintenance": maintenance, "draining": draining,
             "ha_guests": list(guests), "local_guests": [], "busy": busy,
-            "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+            "maintenance_safety_v2": True, "maintenance_intent_pending": True}
 
 
 def _with_field(reply, field, value):
@@ -1102,7 +1107,7 @@ def _script_maint(hub, events, enable, statuses, *, gate=None):
         if action == "enable":
             return dict(enable)
         if action == "disable":
-            return _maint_reply(maintenance=False)
+            return {**_maint_reply(maintenance=False), "maintenance_intent_pending": False}
         calls["status"] += 1
         if gate and calls["status"] == 2:
             gate[0].set()
@@ -1320,6 +1325,56 @@ async def test_cluster_preflight_refuses_other_tenant_or_shared_nodes(monkeypatc
     item = hub._osu_state()["run"]["items"][0]
     assert item["status"] == "failed"
     assert "same-tenant" in item["message"]
+
+
+@pytest.mark.asyncio
+async def test_single_member_native_cluster_completes_preflight_with_its_nonce(monkeypatch):
+    """A verified configured one-member cluster (pve_cluster.nodes == 1, native reply nodes == [local])
+    is a valid preflight target. The one same-tenant safety-v2 agent completes preflight, and the
+    nonce it returns is the one the caller prepares with. Only preflight requests are sent: no enable,
+    status-to-disable or reboot."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    feats = ("reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v2")
+    node = {**_node("agent", "pve1", features=feats), "spoke_id": "sp", "agent_id": "pve1",
+            "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 1}}
+    hub.osu_snapshot = lambda: {"nodes": [node]}
+    sent = []
+
+    async def _maint(n, action):
+        """Return the sole native member's ready proof for its prepared nonce."""
+        sent.append(action)
+        return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab", "node": "pve1",
+                "nodes": ["pve1"], "maintenance_safety_v2": True}
+    hub._osu_maintenance = _maint
+    run = {"current": ""}
+    request_id = await hub._osu_preflight_cluster(node, run)
+    assert len(request_id) == 32
+    assert sent == [f"preflight-start:{request_id}"]
+    assert not any(a.startswith(("enable", "disable", "reboot")) for a in sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, False])
+async def test_invalid_cluster_member_count_is_refused_before_any_request(monkeypatch, count):
+    """Zero and a bool are not a real member count (only an int of at least 1 is accepted), so the
+    preflight refuses before any maintenance request is sent."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    feats = ("reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v2")
+    node = {**_node("agent", "pve1", features=feats), "spoke_id": "sp", "agent_id": "pve1",
+            "pve_cluster": {"name": "lab", "node": "pve1", "nodes": count}}
+    hub.osu_snapshot = lambda: {"nodes": [node]}
+    sent = []
+
+    async def _maint(n, action):
+        """Record any request incorrectly sent for an invalid member count."""
+        sent.append(action)
+        return {"status": "SUCCESS"}
+    hub._osu_maintenance = _maint
+    with pytest.raises(RuntimeError, match="every cluster node needs"):
+        await hub._osu_preflight_cluster(node, {"current": ""})
+    assert sent == []
 
 
 @pytest.mark.asyncio
@@ -1633,7 +1688,7 @@ async def test_cluster_reboot_failure_does_not_claim_maintenance_cleared_when_it
         return {"status": "SUCCESS", "maintenance": True,
                 "ha_guests": ["vm:100"] if failure == "drain" else [],
                 "local_guests": [], "draining": False, "busy": False,
-                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+                "maintenance_safety_v2": True, "maintenance_intent_pending": action != "disable"}
 
     async def _bad_reboot(n, actor):
         return {"status": "ERROR", "message": "ssh refused"}
@@ -1709,7 +1764,7 @@ async def test_bad_status_during_the_drain_wait_stops_waiting_and_never_reboots(
         if action == "enable":
             return {"status": "SUCCESS", "maintenance": True, "ha_guests": ["vm:100"],
                     "local_guests": [], "draining": False, "busy": False,
-                    "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+                    "maintenance_safety_v2": True, "maintenance_intent_pending": True}
         if action == "status":
             return dict(status_reply)
         return {"status": "SUCCESS", "ha_guests": [], "local_guests": [], "draining": False}
@@ -1739,7 +1794,7 @@ async def test_reboot_failure_cleanup_stops_the_run_only_when_the_hand_back_fail
             return {"status": "ERROR", "message": "pmxcfs busy"}
         return {"status": "SUCCESS", "ha_guests": [], "local_guests": [], "draining": False,
                 "maintenance": action != "disable", "busy": False,
-                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+                "maintenance_safety_v2": True, "maintenance_intent_pending": action != "disable"}
 
     async def _bad_reboot(n, actor):
         return {"status": "ERROR", "message": "ssh refused"}
@@ -1972,7 +2027,7 @@ async def test_cluster_reboot_that_raises_fails_the_item_and_never_strands_the_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario, expected", [
     ("ok", "ok"),
-    ("enable_fails", "not_started"),
+    ("enable_fails", "drained"),  # a bare agent ERROR with no flag is unknown, not a proven refusal
     ("enable_times_out", "drained"),
     ("enable_mid_send", "drained"),
     ("enable_maybe", "drained"),
@@ -2102,14 +2157,16 @@ async def test_uncertain_enable_fails_closed_and_stops_the_run(monkeypatch, enab
 @pytest.mark.asyncio
 async def test_true_updating_skip_on_enable_is_not_started_and_sends_no_disable(monkeypatch):
     """The hub skipped the enable because the spoke is updating (updating AND draining): nothing
-    was sent, so the node is not started, nothing is undone, and no disable goes out."""
+    was sent, so the node is not started, nothing is undone, and no disable goes out. The real hub
+    skip carries the proven ``maintenance_maybe_enabled: False`` (see main.py); without it the
+    outcome is unknown (see the absent-flag tests below)."""
     hub, events = _cluster_hub(monkeypatch, [[]])
 
     async def _maint(n, action):
         events.append(("maint", n["id"], action))
         if action == "enable":
             return {"status": "ERROR", "message": "Timed out waiting for spoke response",
-                    "updating": True, "draining": True}
+                    "updating": True, "draining": True, "maintenance_maybe_enabled": False}
         return {"status": "SUCCESS", "ha_guests": [], "local_guests": [], "draining": False}
     hub._osu_maintenance = _maint
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
@@ -2120,6 +2177,117 @@ async def test_true_updating_skip_on_enable_is_not_started_and_sends_no_disable(
     item = hub._osu_state()["run"]["items"][0]
     assert item["reboot_state"] == "not_started"
     assert "nothing was sent" in item["auto_reboot"] and "Timed out" not in item["auto_reboot"]
+
+
+async def _direct_enable_reply(monkeypatch, reply, apply_item):
+    """Run ``_osu_cluster_reboot_steps`` directly with the enable answered by ``reply``. Returns the
+    run text, the stop flag, the reboot state, every recorded (kind, id, action) event and ``reached``."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Return the scripted enable outcome and record any unsafe follow-up."""
+        events.append(("maint", n["id"], action))
+        return dict(reply)
+
+    async def _reboot(n, actor):
+        """Record a reboot if the outcome guard wrongly permits it."""
+        events.append(("reboot", n["id"], actor))
+        return {"status": "SUCCESS"}
+    hub._osu_maintenance = _maint
+    hub._osu_reboot = _reboot
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    reached = {"reboot": False}
+    text, stop, state = await hub._osu_cluster_reboot_steps(
+        n, {"current": ""}, "auto-reboot", reached, apply_item=apply_item)
+    return text, stop, state, events, reached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply_item", [None, {}])
+@pytest.mark.parametrize("flag_fields", [
+    {},                                        # absent flag
+    {"maintenance_maybe_enabled": None},
+    {"maintenance_maybe_enabled": True},
+    {"maintenance_maybe_enabled": 0},
+    {"maintenance_maybe_enabled": "false"},
+])
+async def test_enable_error_without_exact_false_flag_is_unknown_even_without_timeout_words(
+        monkeypatch, apply_item, flag_fields):
+    """An enable ERROR whose flag is not exactly False is an unknown outcome, even when its text
+    has no timeout wording: the enable may have reached the agent. Stops the run, reads drained,
+    and sends no disable or reboot. Both the manual Reboot (apply_item None) and the patch path
+    (apply_item a dict) are covered."""
+    reply = {"status": "ERROR", "message": "HA status unreadable", **flag_fields}
+    text, stop, state, events, reached = await _direct_enable_reply(monkeypatch, reply, apply_item)
+    assert events == [("maint", "pve1", "enable")]
+    assert reached["reboot"] is False
+    assert "enable outcome unknown" in text
+    assert stop is True
+    assert state == "drained"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply_item", [None, {}])
+async def test_enable_error_with_exact_false_flag_is_a_definitive_refusal(monkeypatch, apply_item):
+    """Only an explicit ``maintenance_maybe_enabled: False`` proves the enable never went out: the
+    step is a definitive refusal (not started), not drained, and it sends nothing more."""
+    reply = {"status": "ERROR", "message": "HA status unreadable", "maintenance_maybe_enabled": False}
+    text, stop, state, events, reached = await _direct_enable_reply(monkeypatch, reply, apply_item)
+    assert events == [("maint", "pve1", "enable")]
+    assert reached["reboot"] is False
+    assert "outcome unknown" not in text
+    assert text.startswith("failed: maintenance mode: HA status unreadable")
+    assert stop is False
+    assert state == "not_started"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("apply_item", [None, {}])
+@pytest.mark.parametrize("flag_fields, expected_state, expected_stop", [
+    ({}, "drained", True),                                  # returned skip, flag absent: unknown
+    ({"maintenance_maybe_enabled": None}, "drained", True),  # returned skip, flag not False: unknown
+    ({"maintenance_maybe_enabled": False}, "not_started", False),  # proven hub skip
+])
+async def test_returned_updating_draining_reply_is_a_hub_skip_only_with_exact_false(
+        monkeypatch, apply_item, flag_fields, expected_state, expected_stop):
+    """A returned updating/draining reply is read as the hub's own skip (nothing sent) only with the
+    exact False flag. Without it the enable may have been sent by the agent, so it stays unknown."""
+    reply = {"status": "ERROR", "message": "Timed out waiting for spoke response",
+             "updating": True, "draining": True, **flag_fields}
+    text, stop, state, events, _reached = await _direct_enable_reply(monkeypatch, reply, apply_item)
+    assert events == [("maint", "pve1", "enable")]
+    assert state == expected_state
+    assert stop is expected_stop
+    if expected_state == "not_started":
+        assert "nothing was sent" in text and "Timed out" not in text
+    else:
+        assert "enable outcome unknown" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [None, True, "false", 0])
+async def test_returned_updating_draining_non_false_flag_never_sends_disable_or_reboot(monkeypatch, flag):
+    """With a non-False flag the updating/draining skip is unknown, so no disable goes out after it
+    and no reboot runs. The rest of the run stops and the node reads as drained."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Return an unproven updater reply without sending a maintenance command."""
+        events.append(("maint", n["id"], action))
+        return {"status": "ERROR", "message": "Timed out waiting for spoke response",
+                "updating": True, "draining": True, "maintenance_maybe_enabled": flag}
+    hub._osu_maintenance = _maint
+    await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"],
+                              reboot_after=["agent:pve1", "agent:pve2"])
+    for _ in range(8):
+        await _drain()
+    assert ("maint", "pve1", "disable") not in events
+    assert not any(e[0] == "reboot" for e in events)
+    assert not any(e[1] == "pve2" for e in events)
+    first, second = hub._osu_state()["run"]["items"]
+    assert first["reboot_state"] == "drained"
+    assert "enable outcome unknown" in first["auto_reboot"]
+    assert second["status"] == "skipped"
 
 
 @pytest.mark.asyncio
@@ -2496,7 +2664,7 @@ def _real_requests_hub(monkeypatch, reboot=None, enable_error=None):
                                      "draining": False, "busy": False,
                                      "maintenance": data.get("action", "") != "disable",
                                      "maintenance_safety_v2": True,
-                                     "maintenance_intent_pending": False}}}
+                                     "maintenance_intent_pending": data.get("action", "") != "disable"}}}
     hub.request_response = _request
     return hub, sent
 
@@ -2646,7 +2814,9 @@ async def test_enable_refused_before_send_is_normalized_for_each_enable_wire_act
         n["_preflight_id"] = preflight_id
     r = await hub._osu_maintenance(n, action)
     assert sent == [wire_action]
-    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
+    # The pre-send refusal is proven, so it carries the explicit False the reboot path reads.
+    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent",
+                 "maintenance_maybe_enabled": False}
 
 
 @pytest.mark.asyncio
@@ -2784,8 +2954,9 @@ async def test_enable_refused_for_an_identifier_containing_timeout_is_still_unse
     hub.request_response = _request
     n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "timeout-sp", "agent_id": "pve1"}
     r = await hub._osu_maintenance(n, "enable")
-    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
-    assert "maintenance_maybe_enabled" not in r
+    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent",
+                 "maintenance_maybe_enabled": False}
+    assert r["maintenance_maybe_enabled"] is False
     assert not _maybe_delivered(r["message"])
 
 
@@ -2837,13 +3008,17 @@ async def test_a_request_skipped_for_an_updating_spoke_reads_as_not_sent(monkeyp
         sent.append((cmd, action))
         skip = action.startswith("enable") if skipped == "enable" else (cmd == "AGENT_OS_REBOOT")
         if skip:
-            return {"status": "ERROR", "message": "Timed out waiting for spoke response",
-                    "updating": True, "draining": True}
+            reply = {"status": "ERROR", "message": "Timed out waiting for spoke response",
+                     "updating": True, "draining": True}
+            if skipped == "enable":
+                # The real hub skip for an enable carries the proven False (see main.py).
+                reply["maintenance_maybe_enabled"] = False
+            return reply
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
                                      "draining": False, "busy": False,
                                      "maintenance": action != "disable",
                                      "maintenance_safety_v2": True,
-                                     "maintenance_intent_pending": False}}}
+                                     "maintenance_intent_pending": action != "disable"}}}
     hub.request_response = _request
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
     for _ in range(8):
