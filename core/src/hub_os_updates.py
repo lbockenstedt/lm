@@ -1819,29 +1819,6 @@ class HubOsUpdatesMixin:
             # healthy node never feeds the repeated-warning backstop.
             logger.log(logging.INFO if ok else logging.ERROR, "OS-UPDATE: %s → %s (%s)",
                        n["label"], "ok" if ok else "FAILED", (d or {}).get("message", "") or "")
-            # Cluster node: reboot via maintenance mode only if it needs one.
-            if ok and item and key in (run.get("reboot_after") or []) and _is_clustered_pve(n):
-                if not item["reboot_required"]:
-                    item["auto_reboot"] = "not needed"
-                else:
-                    actor = (_AUTOREBOOT_ACTOR if run.get("actor") == _AUTOPATCH_ACTOR
-                             else run.get("actor") or _AUTOREBOOT_ACTOR)
-                    # The node is rebooting (maintenance mode, then restart) until this returns; the
-                    # patch itself succeeded either way, so the item goes back to done with auto_reboot
-                    # saying how the reboot went.
-                    item["status"] = "rebooting"
-                    self._osu_save()
-                    try:
-                        item["auto_reboot"], stop, item["reboot_state"] = \
-                            await self._osu_cluster_reboot(n, run, actor)
-                    finally:
-                        item["status"] = "done"
-                    # A node that did reboot no longer needs one, so the page must not keep listing it.
-                    if item["auto_reboot"].startswith("rebooted"):
-                        item["reboot_required"] = False
-                    if stop:
-                        run["cancel_requested"] = True
-                self._osu_save()
         # Finish the run and do the final reboots.
         run["status"] = "cancelled" if run.get("cancel_requested") else "finished"
         run["current"] = ""
