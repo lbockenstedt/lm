@@ -5,6 +5,7 @@ them before a replace-delete, otherwise each run deletes the other clusters'
 VMs from NetBox (seen live: 213 <-> 25 VMs flapping every run).
 """
 import asyncio
+import logging
 
 import pytest
 
@@ -69,6 +70,12 @@ def _run(hub):
     return asyncio.new_event_loop().run_until_complete(hub.sync_all_vms())
 
 
+def _completeness_records(caplog):
+    """Return the Hub log records about inventory completeness."""
+    return [r for r in caplog.records
+            if r.name == "Hub" and "completeness" in r.getMessage()]
+
+
 def test_lists_every_hypervisor_spoke_without_unverified_deletion():
     hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")],
                 "pxmx-b": [_vm("B", "n1", 200, "b1"), _vm("B", "n2", 201, "b2")]})
@@ -83,6 +90,28 @@ def test_nonempty_reply_cannot_prove_disconnected_agents_are_included():
                             "vms": [_vm("A", "n1", 100, "live")]}})
     _run(hub)
     assert [vm["name"] for vm in hub.pushed["vms"]] == ["live"]
+    assert hub.pushed["replace"] is False
+
+
+def test_complete_inventory_logs_completeness_at_info(caplog):
+    """A poll without reported failures logs the upsert-only state at INFO."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")],
+                "pxmx-b": [_vm("B", "n1", 200, "b1")]})
+    with caplog.at_level(logging.INFO, logger="Hub"):
+        _run(hub)
+    assert [r.levelno for r in _completeness_records(caplog)] == [logging.INFO]
+
+
+@pytest.mark.parametrize("bad", [
+    RuntimeError("timed out"),
+    {"status": "SUCCESS", "vms": []},
+])
+def test_partial_inventory_logs_completeness_at_warning(caplog, bad):
+    """One good spoke plus one failed or incomplete spoke still warns and never replaces."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")], "pxmx-b": bad})
+    with caplog.at_level(logging.INFO, logger="Hub"):
+        _run(hub)
+    assert [r.levelno for r in _completeness_records(caplog)] == [logging.WARNING]
     assert hub.pushed["replace"] is False
 
 
