@@ -18,12 +18,16 @@ import asyncio
 import logging
 import os
 import sys
+import time
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from hub_os_updates import HubOsUpdatesMixin, _maybe_delivered  # noqa: E402
+from hub_os_updates import (  # noqa: E402
+    HubOsUpdatesMixin, _CATCHUP_DELAY_S, _CATCHUP_PER_PASS, _CATCHUP_RETRY_S,
+    _CATCHUP_STAGGER_S, _MAINT_SAFETY_FEATURE, _REBOOT_DRAINED, _REBOOT_NOT_STARTED,
+    _maybe_delivered)
 import os_update  # noqa: E402
 
 
@@ -309,13 +313,8 @@ async def test_autocheck_loop_runs_check_when_enabled(monkeypatch):
     hub.osu_set_autocheck_config(True, 1)  # 1h -> loop would sleep 3600s normally
     calls = []
 
-    async def _fake_sleep(_secs):
-        calls.append(_secs)
-        if len(calls) >= 2:  # stagger sleep + one post-body sleep -> stop the loop
-            raise asyncio.CancelledError()
-
     import hub_os_updates as hou
-    monkeypatch.setattr(hou.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(hou.asyncio, "sleep", _check_loop_sleep(calls, 2))
     with pytest.raises(asyncio.CancelledError):
         await hub.run_os_updates_check_loop()
     # The body ran once before the loop was cancelled on its 2nd sleep.
@@ -330,13 +329,8 @@ async def test_autocheck_loop_skips_body_when_disabled(monkeypatch):
     hub.osu_set_autocheck_config(False, 6)
     calls = []
 
-    async def _fake_sleep(_secs):
-        calls.append(_secs)
-        if len(calls) >= 2:
-            raise asyncio.CancelledError()
-
     import hub_os_updates as hou
-    monkeypatch.setattr(hou.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(hou.asyncio, "sleep", _check_loop_sleep(calls, 2))
     with pytest.raises(asyncio.CancelledError):
         await hub.run_os_updates_check_loop()
     # Disabled -> body never ran -> checked_at stays at its initial 0.0.
@@ -846,13 +840,8 @@ async def test_scheduled_check_only_checks(monkeypatch):
     hub.osu_autopatch = _autopatch
     calls = []
 
-    async def _fake_sleep(_secs):
-        calls.append(_secs)
-        if len(calls) >= 2:
-            raise asyncio.CancelledError()
-
     import hub_os_updates as hou
-    monkeypatch.setattr(hou.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(hou.asyncio, "sleep", _check_loop_sleep(calls, 2))
     with pytest.raises(asyncio.CancelledError):
         await hub.run_os_updates_check_loop()
     assert ran == ["check"]
@@ -2555,6 +2544,8 @@ def _raw_check_hub(monkeypatch, raws, features=_BOOT_CAP):
     target = {"kind": "agent", "id": "pve1", "label": "pve1", "module_type": "pxmx",
               "spoke_id": "sp", "agent_id": "pve1"}
     hub._osu_targets = lambda: [target]
+    # The owner of the probed agent is connected: a reply is accepted only from a live owner.
+    hub.active_connections = {"sp": object()}
     seen, queue = [], list(raws)
 
     async def _request(t, cmd, data, timeout=None):
@@ -3716,3 +3707,540 @@ def test_snapshot_names_each_nodes_tenant_never_an_id():
     assert got == {"s1": ("Acme", "t1"), "s2": ("ADMIN", "default"), "s3": ("", ""),
                    "s4": ("Acme", "t1"), "a1": ("Unknown tenant", "t2"), "hub": ("", "")}
     assert "t2" not in {n["tenant"] for n in hub.osu_snapshot()["nodes"]}
+
+
+# -- agent catch-up (LM issue 2815) -------------------------------------------
+# A full scan runs once at startup, so an agent that connects later kept its cached row until the
+# next full scan. These tests drive the bounded catch-up with a fake clock and held probes, never
+# with real sleeps. They fail without the catch-up, the shared lock, and the route check.
+
+_CLEAR = {"status": "SUCCESS", "maintenance": False, "draining": False, "busy": False,
+          "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+# Loop sleeps the check loop does not count: the warm cache (120s) and the catch-up child.
+_BACKGROUND_SLEEPS = {120, _CATCHUP_STAGGER_S, _CATCHUP_DELAY_S}
+
+
+def _ok(eligible=True, **extra):
+    """A SUCCESS OS-check reply: strict when eligible (bool reboot flag), with an installed list."""
+    base = {"status": "SUCCESS", "eligible": eligible, "reboot_required": False,
+            "count": 0, "installed": [], "packages": []}
+    return {**base, **extra}
+
+
+def _clear_reply(reboot_required):
+    """A strict reply whose live maintenance state proves maintenance mode is off."""
+    return _ok(reboot_required=reboot_required, features=[_MAINT_SAFETY_FEATURE],
+               maintenance_status=dict(_CLEAR))
+
+
+def _check_loop_sleep(calls, stop_at):
+    """Fake ``asyncio.sleep`` for the check-loop tests. Background sleeps park forever, so only the
+    loop's own sleeps are counted, and the loop is stopped with CancelledError on sleep ``stop_at``."""
+    async def _fake(secs):
+        """Stand-in for asyncio.sleep: park the background sleeps, count the rest, stop on the N-th."""
+        # Park the background sleeps; they never count toward the loop's own sleeps.
+        if secs in _BACKGROUND_SLEEPS:
+            await asyncio.Event().wait()
+        calls.append(secs)
+        if len(calls) >= stop_at:
+            raise asyncio.CancelledError()
+    return _fake
+
+
+async def _spin_until(pred, limit=1000):
+    """Yield to the event loop until ``pred()`` holds. Event-driven: no wall-clock wait."""
+    for _ in range(limit):
+        if pred():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition was never reached")
+
+
+class _CatchupHub(_RecordingHub):
+    """A hub with a fake monotonic clock, held agent probes, and an in-flight counter."""
+
+    def __init__(self, *a, **k):
+        """Initialise deterministic probe and retry controls."""
+        super().__init__(*a, **k)
+        self.clock = [1000.0]
+
+        # An instance attribute shadows the method, so the bookkeeping reads the fake clock.
+        self._osu_monotonic = lambda: self.clock[0]
+        self.holds = {}  # agent_id (or spoke id) -> asyncio.Event that the probe waits on
+        self.waiting = set()  # keys whose probe is currently parked on a hold
+        self.inflight = 0
+        self.max_inflight = 0
+
+    def checks(self):
+        """(target, data) of every OS check sent, in order."""
+        return [(t, d) for t, c, d in self.sent if c.endswith("CHECK")]
+
+    async def request_response(self, target, cmd, data, timeout=None):
+        """Record the call; a held probe waits, and in-flight checks are counted."""
+        self.sent.append((target, cmd, dict(data or {})))
+        if not cmd.endswith("CHECK"):
+            return {"payload": {"data": {"status": "SUCCESS", "message": ""}}}
+        key = (data or {}).get("agent_id") or target
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            if key in self.holds:
+                self.waiting.add(key)
+                await self.holds[key].wait()
+                self.waiting.discard(key)
+            return await _FakeHub.request_response(self, target, cmd, data, timeout)
+        finally:
+            self.inflight -= 1
+
+
+def _catchup_hub(agents):
+    """A hub with spoke-1 connected, plus one agent per (guid, agent_id) pair, auto-check on."""
+    hub = _CatchupHub(
+        connections={"spoke-1": object()},
+        agent_info={g: {"spoke_id": "spoke-1", "agent_id": a, "hostname": "h-" + a}
+                    for g, a in agents},
+        module_metadata={"spoke-1": {"display_name": "Spoke One"}})
+    hub.osu_set_autocheck_config(True, 6)
+    return hub
+
+
+@pytest.mark.asyncio
+async def test_catchup_probes_only_the_late_agent_and_merges_it():
+    """A full scan covers agent 1. Agent 2 connects later with an old cached row, and the catch-up
+    probes only agent 2, read-only, and merges its fresh row without touching the rest."""
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub._responses = {"spoke-1": _ok(), "pve-1": _ok()}
+    await hub.osu_check_fleet(refresh=False)
+    hub.agent_info["guid-2"] = {"spoke_id": "spoke-1", "agent_id": "pve-2", "hostname": "h-pve2"}
+    hub._responses["pve-2"] = _ok(count=3)
+    st = hub._osu_state()
+    st["nodes"]["agent:guid-2"] = {"kind": "agent", "id": "guid-2", "checked_at": 5.0,
+                                   "eligible": False, "marker": "old"}
+    st["nodes"]["spoke:other"] = {"kind": "spoke", "id": "other", "checked_at": 1.0, "marker": "keep"}
+    checked_at = st["checked_at"]
+    inventory_1 = st["inventory"]["agent:guid-1"]
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    # Only agent 2 is probed, with refresh=False. No hub, spoke, or agent 1 check, no apply or reboot.
+    assert hub.checks() == [("spoke-1", {"agent_id": "pve-2", "refresh": False})]
+    assert [c for _, c, _ in hub.sent if not c.endswith("CHECK")] == []
+    nodes = st["nodes"]
+    assert nodes["agent:guid-2"]["eligible"] is True and nodes["agent:guid-2"]["count"] == 3
+    assert "marker" not in nodes["agent:guid-2"]
+    assert nodes["spoke:other"]["marker"] == "keep" and "agent:guid-1" in nodes
+    assert st["inventory"]["agent:guid-1"] is inventory_1
+    assert "agent:guid-2" in st["inventory"]
+    # A partial pass never advances the global checked_at, which means the last FULL scan.
+    assert st["checked_at"] == checked_at
+
+
+@pytest.mark.asyncio
+async def test_catchup_reconciles_a_drained_warning_without_faking_a_reboot():
+    """A verified-clear live reading settles a drained warning, but a reboot still required stays
+    not_started, and no reboot command is sent."""
+    hub = _catchup_hub([("guid-13", "pve-13")])
+    hub._responses = {"spoke-1": _ok(), "pve-13": _clear_reply(reboot_required=True)}
+    st = hub._osu_state()
+    st["run"] = {"status": "failed", "items": [
+        {"key": "agent:guid-13", "reboot_state": _REBOOT_DRAINED, "auto_reboot": "left in maintenance"}]}
+    await hub._osu_catchup_agents()
+    item = st["run"]["items"][0]
+    assert item["reboot_state"] == _REBOOT_NOT_STARTED
+    assert item["auto_reboot"] == "maintenance verified clear; reboot still required"
+    assert [c for _, c, _ in hub.sent if not c.endswith("CHECK")] == []
+    assert st["run"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_full_scan_covered_agents_and_repeat_passes_are_not_reprobed():
+    """An agent the full scan covered with a complete reply is never probed again by the catch-up,
+    however many passes run and however much time passes."""
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub._responses = {"spoke-1": _ok(), "pve-1": _ok()}
+    await hub.osu_check_fleet(refresh=False)
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    hub.clock[0] += 10000
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []
+
+
+@pytest.mark.asyncio
+async def test_failed_agent_retries_only_after_the_floor_and_stops_on_success():
+    """An unreachable agent is retried only once the 300s floor has passed, and a later success
+    ends the retries."""
+    hub = _catchup_hub([("guid-3", "pve-3")])
+    hub._responses = {"spoke-1": _ok()}  # no canned reply for pve-3: the probe raises
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1
+    hub.clock[0] += _CATCHUP_RETRY_S - 1
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1
+    hub.clock[0] += 1  # the floor has passed
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 2
+    assert hub._osu_state()["nodes"]["agent:guid-3"]["unreachable"] is True
+    hub._responses["pve-3"] = _ok()
+    hub.clock[0] += _CATCHUP_RETRY_S
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 3
+    assert hub._osu_state()["nodes"]["agent:guid-3"]["eligible"] is True
+    hub.clock[0] += 100000
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 3  # covered now: no more retries
+
+
+@pytest.mark.asyncio
+async def test_only_a_valid_success_completes_an_agent():
+    """A valid SUCCESS that is ineligible completes once. A raw ERROR reply, even with eligible
+    True, has no strict reading, so it stays retryable on the floor."""
+    hub = _catchup_hub([("guid-4", "pve-4"), ("guid-5", "pve-5")])
+    hub._responses = {"spoke-1": _ok(),
+                      "pve-4": _ok(eligible=False, reason="no packages"),
+                      "pve-5": {"status": "ERROR", "eligible": True, "message": "boom"}}
+    await hub._osu_catchup_agents()
+    assert sorted(d["agent_id"] for _, d in hub.checks()) == ["pve-4", "pve-5"]
+    hub.clock[0] += _CATCHUP_RETRY_S
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    assert [d["agent_id"] for _, d in hub.checks()] == ["pve-5"]  # the ERROR agent is retried
+    hub.clock[0] += 100000
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    assert [d["agent_id"] for _, d in hub.checks()] == ["pve-5"]  # and still is, on the floor
+
+
+@pytest.mark.asyncio
+async def test_reply_for_a_reassigned_route_is_discarded_and_the_new_route_is_probed():
+    """An agent moved to another spoke while its probe was in flight: the old owner's reply is
+    discarded, and the new route is eligible at once on the next pass."""
+    hub = _catchup_hub([("guid-6", "pve-6")])
+    hub.active_connections["spoke-2"] = object()
+    hub._responses = {"spoke-1": _ok(), "spoke-2": _ok(), "pve-6": _ok(count=7)}
+    hub.holds["pve-6"] = asyncio.Event()
+    task = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: hub.inflight == 1)
+    hub.agent_info["guid-6"]["spoke_id"] = "spoke-2"  # reassigned during the I/O
+    hub.holds["pve-6"].set()
+    await task
+    assert "agent:guid-6" not in hub._osu_state()["nodes"]
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    assert hub.checks() == [("spoke-2", {"agent_id": "pve-6", "refresh": False})]
+    assert hub._osu_state()["nodes"]["agent:guid-6"]["spoke_id"] == "spoke-2"
+
+
+@pytest.mark.asyncio
+async def test_reply_for_a_removed_agent_is_discarded():
+    """An agent removed while its probe was in flight: its reply is never stored."""
+    hub = _catchup_hub([("guid-7", "pve-7")])
+    hub._responses = {"spoke-1": _ok(), "pve-7": _ok()}
+    hub.holds["pve-7"] = asyncio.Event()
+    task = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: hub.inflight == 1)
+    del hub.agent_info["guid-7"]  # removed during the I/O
+    hub.holds["pve-7"].set()
+    await task
+    assert "agent:guid-7" not in hub._osu_state().get("nodes", {})
+
+
+@pytest.mark.asyncio
+async def test_catchup_skips_agents_on_disconnected_or_synthetic_spokes():
+    """An agent whose owning spoke is not connected, or is a synthetic feed, is never probed."""
+    hub = _catchup_hub([("guid-8", "pve-8"), ("guid-9", "pve-9")])
+    hub.agent_info["guid-8"]["spoke_id"] = "gone"  # the spoke is not connected
+    hub.agent_info["guid-9"]["spoke_id"] = "feed-1"  # a synthetic spoke
+    hub.active_connections["feed-1"] = object()
+    hub.synthetic_spokes = {"feed-1"}
+    hub._responses = {"spoke-1": _ok(), "pve-8": _ok(), "pve-9": _ok()}
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []
+
+
+@pytest.mark.asyncio
+async def test_catchup_skips_when_disabled_or_an_apply_run_is_going():
+    """With auto-check off, or an apply/reboot run in progress, the catch-up probes nothing."""
+    hub = _catchup_hub([("guid-10", "pve-10")])
+    hub._responses = {"spoke-1": _ok(), "pve-10": _ok()}
+    hub.osu_set_autocheck_config(False, 6)
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []
+    hub.osu_set_autocheck_config(True, 6)
+    hub._osu_state()["run"] = {"status": "running", "items": []}
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["disable", "run"])
+async def test_disabling_or_starting_a_run_during_a_probe_discards_the_replies(change):
+    """A config change or a run that starts during the probe discards the reply, leaves the run
+    untouched, and keeps the attempt on its retry floor."""
+    hub = _catchup_hub([("guid-11", "pve-11")])
+    hub._responses = {"spoke-1": _ok(), "pve-11": _clear_reply(reboot_required=True)}
+    run = {"status": "done", "items": [{"key": "agent:guid-11", "reboot_state": _REBOOT_DRAINED,
+                                        "auto_reboot": "left in maintenance"}]}
+    hub._osu_state()["run"] = run
+    hub.holds["pve-11"] = asyncio.Event()
+    task = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: hub.inflight == 1)
+    if change == "disable":
+        hub.osu_set_autocheck_config(False, 6)
+    else:
+        run["status"] = "running"
+    hub.holds["pve-11"].set()
+    await task
+    assert "agent:guid-11" not in hub._osu_state().get("nodes", {})
+    assert run["items"][0]["reboot_state"] == _REBOOT_DRAINED
+    assert "maintenance_verified_at" not in run["items"][0]
+    assert hub._osu_attempts()[("agent", "guid-11", "spoke-1", "pve-11")][1] is False
+
+
+@pytest.mark.asyncio
+async def test_full_scan_and_catchup_never_overlap_and_catchup_reselects_after_the_lock():
+    """A catch-up waits behind a running full scan. An agent that appears while the full scan holds
+    the lock (so the full scan never enumerated it) is probed only after the full scan is done, and
+    the agent the full scan covered is not probed again."""
+    hub = _catchup_hub([("guid-12", "pve-12")])
+    hub._responses = {"spoke-1": _ok(), "pve-12": _ok(), "pve-15": _ok()}
+    hub.holds["spoke-1"] = asyncio.Event()  # hold the full scan's spoke probe
+    full = asyncio.ensure_future(hub.osu_check_fleet(refresh=False))
+    await _spin_until(lambda: len(hub.checks()) == 2)  # the full scan's spoke and agent probes
+    hub.agent_info["guid-15"] = {"spoke_id": "spoke-1", "agent_id": "pve-15", "hostname": "h-pve15"}
+    cat = asyncio.ensure_future(hub._osu_catchup_agents())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(hub.checks()) == 2  # the catch-up has not started while the full scan holds the lock
+    hub.holds["spoke-1"].set()
+    await full
+    await cat
+    # Re-selected after the lock: pve-12 was covered by the full scan, pve-15 was not.
+    assert [d["agent_id"] for _, d in hub.checks()[2:]] == ["pve-15"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_catchup_releases_the_lock_for_the_next_check():
+    """Cancelling a pass mid-probe releases the lock and keeps the attempt on its retry floor, so
+    the next full scan runs at once and is not blocked."""
+    hub = _catchup_hub([("guid-14", "pve-14")])
+    hub._responses = {"spoke-1": _ok(), "pve-14": _ok()}
+    hub.holds["pve-14"] = asyncio.Event()  # never set: the probe hangs
+    cat = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: hub.inflight == 1)
+    cat.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cat
+    assert not hub._osu_check_lock().locked()
+    assert hub._osu_attempts()[("agent", "guid-14", "spoke-1", "pve-14")][1] is False
+    hub.holds.clear()
+    # The wait_for is only a deadlock guard for a lock that was never released, not a timing check.
+    await asyncio.wait_for(hub.osu_check_fleet(refresh=False), 5)
+    assert "agent:guid-14" in hub._osu_state()["nodes"]
+
+
+@pytest.mark.asyncio
+async def test_catchup_probes_at_most_eight_per_pass_four_at_a_time():
+    """A pass probes at most _CATCHUP_PER_PASS agents, with at most four in flight. The leftover
+    agents are handled by the next pass."""
+    agents = [(f"guid-{i}", f"pve-{i}") for i in range(10)]
+    hub = _catchup_hub(agents)
+    hub._responses = {"spoke-1": _ok(), **{a: _ok() for _, a in agents}}
+    gate = asyncio.Event()
+    for _, a in agents:
+        hub.holds[a] = gate
+    cat = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: hub.inflight == 4)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert hub.inflight == 4 and hub.max_inflight == 4
+    gate.set()
+    await cat
+    assert len(hub.checks()) == _CATCHUP_PER_PASS == 8
+    assert hub.max_inflight == 4
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    assert sorted(d["agent_id"] for _, d in hub.checks()) == ["pve-8", "pve-9"]
+
+
+@pytest.mark.asyncio
+async def test_check_loop_cancel_takes_the_catchup_child_with_it(monkeypatch):
+    """Cancelling the check loop cancels and awaits its catch-up child, so no task outlives it."""
+    hub = _FakeHub()
+    hub.osu_set_autocheck_config(True, 6)
+    seen = []    # every sleep, background ones included
+    outer = []   # the check loop's own sleeps
+
+    async def _fake(secs):
+        """Stand-in for asyncio.sleep: record every sleep, park the background ones, stop on the 2nd loop sleep."""
+        seen.append(secs)
+        if secs in _BACKGROUND_SLEEPS:
+            await asyncio.Event().wait()  # the catch-up child and warm cache park here
+        outer.append(secs)
+        if len(outer) >= 2:
+            raise asyncio.CancelledError()
+
+    import hub_os_updates as hou
+    monkeypatch.setattr(hou.asyncio, "sleep", _fake)
+    with pytest.raises(asyncio.CancelledError):
+        await hub.run_os_updates_check_loop()
+    # The child really started (it entered its stagger sleep) and is gone now.
+    assert _CATCHUP_STAGGER_S in seen
+    leftover = [t for t in asyncio.all_tasks()
+                if getattr(t.get_coro(), "__name__", "") == "run_sync_loop" and not t.done()]
+    assert leftover == []
+
+
+# Replies that are not a complete reading are retried on the floor, and only an exact
+# SUCCESS with eligible False completes. Observed through _osu_catchup_agents' probe count.
+_NOT_COMPLETE = [
+    pytest.param({"status": "SUCCESS"}, id="eligible-missing"),
+    pytest.param({"status": "SUCCESS", "eligible": None}, id="eligible-none"),
+    pytest.param({"status": "SUCCESS", "eligible": 0}, id="eligible-zero"),
+    pytest.param({"status": "SUCCESS", "eligible": ""}, id="eligible-empty-string"),
+    pytest.param({"status": "ERROR", "eligible": False, "message": "boom"}, id="error-eligible-false"),
+    pytest.param({"status": "SUCCESS", "eligible": True, "count": 0}, id="eligible-reboot-missing"),
+    pytest.param({"status": "SUCCESS", "eligible": True, "reboot_required": 0}, id="eligible-reboot-zero"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", _NOT_COMPLETE)
+async def test_incomplete_agent_reply_is_retried_after_the_floor_each_time(reply):
+    """A reply that is not an exact SUCCESS with eligible False, or an eligible reply without a bool
+    reboot flag, is not complete: the catch-up probes it again once each floor has passed."""
+    hub = _catchup_hub([("guid-20", "pve-20")])
+    hub._responses = {"spoke-1": _ok(), "pve-20": reply}
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1
+    hub.clock[0] += _CATCHUP_RETRY_S - 1
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1  # the floor has not passed yet
+    hub.clock[0] += 1
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 2
+    hub.clock[0] += _CATCHUP_RETRY_S
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 3
+
+
+@pytest.mark.asyncio
+async def test_exact_success_with_eligible_false_completes_and_is_not_probed_again():
+    """An exact SUCCESS with eligible False is a complete reading: no retry, however late."""
+    hub = _catchup_hub([("guid-21", "pve-21")])
+    hub._responses = {"spoke-1": _ok(), "pve-21": {"status": "SUCCESS", "eligible": False,
+                                                   "reason": "no packages"}}
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1
+    hub.clock[0] += 100000
+    await hub._osu_catchup_agents()
+    assert len(hub.checks()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["partial", "full"])
+@pytest.mark.parametrize("how", ["disconnect", "synthetic"])
+async def test_owner_lost_during_an_agent_probe_discards_the_reply_on_both_paths(path, how):
+    """The owning spoke disconnects, or is marked synthetic, while the agent probe is in flight. The
+    reply is not a current route on either merge path, so no row, inventory or drained-run
+    reconciliation is accepted. The old row stays as the fallback."""
+    hub = _catchup_hub([("guid-22", "pve-22")])
+    hub.agent_info["guid-22"]["spoke_id"] = "spoke-2"
+    hub.active_connections["spoke-2"] = object()
+    hub._responses = {"spoke-1": _ok(), "spoke-2": _ok(),
+                      "pve-22": _clear_reply(reboot_required=True)}
+    st = hub._osu_state()
+    old = {"kind": "agent", "id": "guid-22", "label": "h-pve22", "checked_at": time.time(),
+           "marker": "old"}
+    st["nodes"]["agent:guid-22"] = dict(old)
+    inventory_before = {"os": {}, "installed": [], "at": 1.0}
+    st["inventory"] = {"agent:guid-22": inventory_before}
+    run = {"status": "done", "items": [{"key": "agent:guid-22", "reboot_state": _REBOOT_DRAINED,
+                                        "auto_reboot": "left in maintenance"}]}
+    st["run"] = run
+    hub.holds["pve-22"] = asyncio.Event()
+    if path == "partial":
+        task = asyncio.ensure_future(hub._osu_catchup_agents())
+    else:
+        task = asyncio.ensure_future(hub.osu_check_fleet(refresh=False))
+    await _spin_until(lambda: "pve-22" in hub.waiting)
+    if how == "disconnect":
+        del hub.active_connections["spoke-2"]
+    else:
+        hub.synthetic_spokes = {"spoke-2"}
+    hub.holds["pve-22"].set()
+    await task
+    assert st["nodes"]["agent:guid-22"] == old
+    assert st["inventory"]["agent:guid-22"] is inventory_before
+    assert run["items"][0]["reboot_state"] == _REBOOT_DRAINED
+    assert "maintenance_verified_at" not in run["items"][0]
+
+
+@pytest.mark.asyncio
+async def test_reconnected_owner_is_probed_once_the_floor_from_the_lost_attempt_has_passed():
+    """After the owner reconnects, its agent route is eligible again, but the retry floor from the
+    attempt that was discarded still holds until it has passed."""
+    hub = _catchup_hub([("guid-23", "pve-23")])
+    hub.agent_info["guid-23"]["spoke_id"] = "spoke-2"
+    hub.active_connections["spoke-2"] = object()
+    hub._responses = {"spoke-1": _ok(), "spoke-2": _ok(), "pve-23": _ok()}
+    hub.holds["pve-23"] = asyncio.Event()
+    task = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: "pve-23" in hub.waiting)
+    del hub.active_connections["spoke-2"]  # lost during the probe
+    hub.holds["pve-23"].set()
+    await task
+    assert "agent:guid-23" not in hub._osu_state()["nodes"]
+    hub.active_connections["spoke-2"] = object()  # reconnects
+    hub.holds.clear()
+    hub.sent.clear()
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []  # the floor from the discarded attempt still holds
+    hub.clock[0] += _CATCHUP_RETRY_S
+    await hub._osu_catchup_agents()
+    assert hub.checks() == [("spoke-2", {"agent_id": "pve-23", "refresh": False})]
+    assert hub._osu_state()["nodes"]["agent:guid-23"]["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_catchup_logs_one_info_line_with_probed_and_merged_counts(caplog):
+    """Each completed pass logs its probed and merged counts, so a startup gap can be confirmed."""
+    hub = _catchup_hub([("guid-24", "pve-24")])
+    hub._responses = {"spoke-1": _ok(), "pve-24": _ok()}
+    with caplog.at_level(logging.INFO, logger="Hub"):
+        await hub._osu_catchup_agents()
+    assert "agent catch-up probed 1 agent(s), merged 1" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_status", ["done", "failed"])
+async def test_stale_clear_reply_never_settles_a_run_replaced_during_the_probe(new_status):
+    """A run starts and finishes while a catch-up probe is held, so st['run'] is a new object by the
+    time the old clear reading arrives. That reading is discarded: no row, inventory, or drained
+    reconciliation of the new run, and the attempt keeps its retry floor."""
+    hub = _catchup_hub([("guid-25", "pve-25")])
+    hub._responses = {"spoke-1": _ok(), "pve-25": _clear_reply(reboot_required=True)}
+    st = hub._osu_state()
+    st["run"] = {"status": "done", "items": [{"key": "agent:guid-25", "reboot_state": _REBOOT_DRAINED,
+                                              "auto_reboot": "left in maintenance"}]}
+    hub.holds["pve-25"] = asyncio.Event()
+    task = asyncio.ensure_future(hub._osu_catchup_agents())
+    await _spin_until(lambda: "pve-25" in hub.waiting)
+    new_run = {"status": new_status, "items": [{"key": "agent:guid-25", "reboot_state": _REBOOT_DRAINED,
+                                                "auto_reboot": "failed for the new run"}]}
+    st["run"] = new_run  # a new run replaces the old one during the probe
+    hub.holds["pve-25"].set()
+    await task
+    assert "agent:guid-25" not in st.get("nodes", {})
+    assert "agent:guid-25" not in st.get("inventory", {})
+    item = new_run["items"][0]
+    assert st["run"] is new_run and new_run["status"] == new_status
+    assert item["reboot_state"] == _REBOOT_DRAINED and item["auto_reboot"] == "failed for the new run"
+    assert "previous_auto_reboot" not in item and "maintenance_verified_at" not in item
+    # The attempt keeps its floor: no probe until it has passed.
+    hub.sent.clear()
+    hub.clock[0] += _CATCHUP_RETRY_S - 1
+    await hub._osu_catchup_agents()
+    assert hub.checks() == []
+    hub.clock[0] += 1
+    await hub._osu_catchup_agents()
+    assert [d["agent_id"] for _, d in hub.checks()] == ["pve-25"]
