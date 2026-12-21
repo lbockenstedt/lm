@@ -137,6 +137,14 @@ logger = logging.getLogger("Hub")
 _NEVER_PROBE_TYPES = {"nw", "firewall", "storage"}
 # How long a node that misses checks (disconnected) keeps its last result.
 _OSU_KEEP_OFFLINE_S = 7 * 86400
+# Agent catch-up (see _osu_catchup_agents): a failed probe waits this long before a retry, each
+# pass probes at most _CATCHUP_PER_PASS agents, _CATCHUP_CONCURRENCY at a time. The catch-up loop
+# starts 90s after boot (the full scan starts at 45s) and then runs every 60s.
+_CATCHUP_RETRY_S = 300.0
+_CATCHUP_PER_PASS = 8
+_CATCHUP_CONCURRENCY = 4
+_CATCHUP_STAGGER_S = 90.0
+_CATCHUP_DELAY_S = 60.0
 # Why each never-probed type is unmanaged (shown in the panel).
 _NEVER_PROBE_REASON = {
     "nw": "network device (switch/AP) — no host OS we manage; firmware is out of scope",
@@ -379,6 +387,13 @@ def window_bounds(window: Dict[str, str], now: float) -> Optional[Tuple[float, f
     if local >= closes:
         return None
     return opened.timestamp(), closes.timestamp()
+
+
+def _osu_route(t: Dict[str, Any]) -> "tuple[str, str, str, str]":
+    """Route identity of a node: (kind, id, owning spoke, agent id). It is read from a target or
+    result row only, never from a name, so an agent moved to another spoke is a new route."""
+    return (str(t.get("kind") or ""), str(t.get("id") or ""),
+            str(t.get("spoke_id") or ""), str(t.get("agent_id") or ""))
 
 
 class HubOsUpdatesMixin:
@@ -627,7 +642,9 @@ class HubOsUpdatesMixin:
             # exception: that node is unreachable, not unmanaged.
             return {**base, "eligible": None, "unreachable": True,
                     "reason": f"no answer: {d.get('message') or 'error'}", "count": 0}
-        # Normalised result.
+        # Normalised result. A strict reading is an eligible SUCCESS with a bool reboot flag.
+        strict = (d.get("status") == "SUCCESS" and d.get("eligible") is True
+                  and isinstance(d.get("reboot_required"), bool))
         return {
             **base,
             "eligible": bool(d.get("eligible")),
@@ -648,21 +665,97 @@ class HubOsUpdatesMixin:
             # Popped by osu_check_fleet and the other stores; never in the snapshot or the state.
             "_boot_id": str(d.get("boot_id") or ""),
             # Internal, never stored: a strict reading of the raw reply for the reboot gate.
-            "_strict_ok": (d.get("status") == "SUCCESS" and d.get("eligible") is True
-                           and isinstance(d.get("reboot_required"), bool)),
+            "_strict_ok": strict,
+            # Internal, never stored: a valid SUCCESS reply is complete (strict, or ineligible),
+            # so the catch-up need not retry it. An ERROR reply is not complete.
+            "_covered": d.get("status") == "SUCCESS" and (strict or d.get("eligible") is False),
             # Popped by osu_check_fleet into st["inventory"]; never in the snapshot.
             "_inventory": {"os": d.get("os") or {}, "installed": d.get("installed")},
         }
 
+    def _osu_check_lock(self) -> asyncio.Lock:
+        """The one lock that serialises OS checks on this hub (full, manual and agent catch-up).
+        Created on first use, so a hub built without the constructor still works."""
+        # Create the lock once; asyncio binds it to the running loop on first use.
+        lock = getattr(self, "_osu_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._osu_lock = lock
+        return lock
+
+    def _osu_monotonic(self) -> float:
+        """Monotonic clock for the agent retry floors. A method so tests can drive a fake clock."""
+        return time.monotonic()
+
+    def _osu_attempts(self) -> Dict[tuple, tuple]:
+        """In-memory agent probe bookkeeping: route -> (monotonic attempt time, covered). It is
+        never persisted, so a cached row from an earlier process never counts as a current attempt."""
+        m = getattr(self, "_osu_attempt_map", None)
+        if m is None:
+            m = {}
+            self._osu_attempt_map = m
+        return m
+
+    async def _osu_probe_target(self, t: Dict[str, str], refresh: bool,
+                                sem: Optional[asyncio.Semaphore] = None) -> Optional[Dict[str, Any]]:
+        """One ``_osu_check_one`` probe, optionally behind a concurrency semaphore. A raised error
+        is logged and yields None, so the caller never stores a made-up result."""
+        try:
+            if sem is None:
+                return await self._osu_check_one(t, refresh)
+            async with sem:
+                return await self._osu_check_one(t, refresh)
+        except Exception as exc:  # noqa: BLE001 - one bad probe must not blank the others
+            logger.warning("OS-UPDATE: check of %s %s raised: %s", t.get("kind"), t.get("id"), exc)
+            return None
+
     async def osu_check_fleet(self, refresh: bool = True) -> Dict[str, Any]:
-        """Probe every node concurrently. Read-only — installs nothing."""
-        # Probe all nodes in parallel.
-        targets = self._osu_targets()
-        results = await asyncio.gather(
-            *[self._osu_check_one(t, refresh) for t in targets],
-            return_exceptions=True)
-        # Ignore exceptions; keep result rows.
-        nodes = [r for r in results if isinstance(r, dict)]
+        """Probe every node concurrently. Read-only - installs nothing. Runs under the OS-check
+        lock, so it never overlaps the agent catch-up. Targets are resolved inside the lock."""
+        async with self._osu_check_lock():
+            # Resolve the targets now, and mark each agent attempt before its probe is sent.
+            targets = self._osu_targets()
+            mono = self._osu_monotonic()
+            attempts = self._osu_attempts()
+            for t in targets:
+                if t["kind"] == "agent":
+                    attempts[_osu_route(t)] = (mono, False)
+            # Probe all nodes in parallel.
+            results = await asyncio.gather(
+                *[self._osu_probe_target(t, refresh) for t in targets],
+                return_exceptions=True)
+            # Store the results, enrol new nodes and save.
+            self._osu_merge_results(results, full_scan=True)
+            # Warm the CVE feeds now so a lookup doesn't wait on a download.
+            inventory = self._osu_state().setdefault("inventory", {})
+            await asyncio.to_thread(self._osu_feeds_for, inventory)
+            asyncio.ensure_future(self.osu_warm_cache())
+        return self.osu_snapshot()
+
+    def _osu_merge_results(self, results: List[Any], full_scan: bool) -> Dict[str, Dict[str, Any]]:
+        """Store probe results. Shared by the full scan and the agent catch-up.
+
+        A reply is accepted only when its route is still a current target, so an old owner's reply
+        is never filed under a reassigned or removed route. A full scan replaces the node map
+        (keeping recently-seen offline nodes) and advances ``checked_at``. A catch-up merges into
+        the map and leaves ``checked_at`` alone, since that is the time of the last FULL scan.
+        """
+        # Current routes, resolved now (after the I/O). An agent route is current only while its
+        # owning spoke is connected and not synthetic, since the target list keeps offline owners.
+        current = {_osu_route(t) for t in self._osu_targets()
+                   if t["kind"] != "agent" or self._osu_agent_live(t)}
+        attempts = self._osu_attempts()
+        mono = self._osu_monotonic()
+        # Keep only the replies whose route is still current; a probe error was logged already.
+        nodes = []
+        for r in results:
+            if not isinstance(r, dict):
+                continue
+            if _osu_route(r) not in current:
+                logger.info("OS-UPDATE: discarded the %s:%s reply, its route is no longer current",
+                            r.get("kind"), r.get("id"))
+                continue
+            nodes.append(r)
         # Move each node's package inventory into the state's inventory map.
         st = self._osu_state()
         inventory = st.setdefault("inventory", {})
@@ -672,6 +765,11 @@ class HubOsUpdatesMixin:
             n.pop("_boot_id", None)  # internal to the reboot check; never stored
             # Captured before the pop: the drained-run reconciliation needs the strict reading.
             strict_ok[key] = n.pop("_strict_ok", None) is True
+            # The attempt outcome: a complete reply is covered and never retried, anything else
+            # keeps its retry floor.
+            covered = n.pop("_covered", False) is True
+            if n["kind"] == "agent":
+                attempts[_osu_route(n)] = (mono, covered)
             inv = n.pop("_inventory", None)
             if inv is None:
                 continue  # unreachable/unmanaged: keep the last inventory we had
@@ -681,24 +779,89 @@ class HubOsUpdatesMixin:
                 inventory.pop(key, None)  # node too old to report one
         # Fresh results by node key.
         fresh = {f"{n['kind']}:{n['id']}": n for n in nodes}
-        # A verified-clear fresh check settles a last run's "left in maintenance" warning.
-        self._osu_reconcile_drained(st.get("run") or {}, fresh, strict_ok, time.time())
-        # A node not connected right now (a check just after a hub restart,
-        # before the fleet reconnects) keeps its last result; the snapshot only
-        # shows live nodes, so it reappears with data once it reconnects.
-        # Keep results for recently-seen offline nodes.
         now = time.time()
-        kept = {k: v for k, v in (st.get("nodes") or {}).items()
-                if k not in fresh and now - float(v.get("checked_at") or 0) < _OSU_KEEP_OFFLINE_S}
-        # Store results, enrol new nodes and save.
-        st["nodes"] = {**kept, **fresh}
-        st["checked_at"] = now
+        # A verified-clear fresh check settles a last run's "left in maintenance" warning.
+        self._osu_reconcile_drained(st.get("run") or {}, fresh, strict_ok, now)
+        if full_scan:
+            # A node not connected right now (a check just after a hub restart, before the fleet
+            # reconnects) keeps its last result; the snapshot reappears with data on reconnect.
+            kept = {k: v for k, v in (st.get("nodes") or {}).items()
+                    if k not in fresh and now - float(v.get("checked_at") or 0) < _OSU_KEEP_OFFLINE_S}
+            st["nodes"] = {**kept, **fresh}
+            st["checked_at"] = now
+        else:
+            # A partial catch-up: merge, keep every other node, and leave checked_at alone.
+            st["nodes"] = {**(st.get("nodes") or {}), **fresh}
         self._osu_enroll_new_nodes(list(fresh))
         self._osu_save()
-        # Warm the CVE feeds now so a lookup doesn't wait on a download.
-        await asyncio.to_thread(self._osu_feeds_for, inventory)
-        asyncio.ensure_future(self.osu_warm_cache())
-        return self.osu_snapshot()
+        return fresh
+
+    def _osu_catchup_allowed(self) -> bool:
+        """True when the agent catch-up may probe: auto-check is on and no OS apply or reboot run
+        is going. The same switch the full scan uses, so there is no new setting."""
+        return (bool(self.osu_autocheck_config()["enabled"])
+                and (self._osu_state().get("run") or {}).get("status") != "running")
+
+    def _osu_agent_live(self, t: Dict[str, Any]) -> bool:
+        """True when an agent row's owning spoke is connected right now and is not synthetic. The
+        target list keeps agents whose owner is offline, so this is the live check that both the
+        catch-up's selection and the merge's route acceptance use."""
+        conns = getattr(self, "active_connections", {}) or {}
+        synthetic = getattr(self, "synthetic_spokes", ()) or ()
+        sid = t.get("spoke_id") or ""
+        return sid in conns and sid not in synthetic
+
+    def _osu_catchup_due(self) -> List[Dict[str, str]]:
+        """Up to ``_CATCHUP_PER_PASS`` agent targets to probe now. Eligible agents are owned by a
+        connected, non-synthetic spoke. A route is due when it was never attempted, or it failed
+        and has waited the retry floor; a covered route is never due. Routes that are no longer
+        eligible are pruned here, so the bookkeeping stays bounded."""
+        # Eligible agents: owned by a connected, non-synthetic spoke.
+        agents = [t for t in self._osu_targets() if t["kind"] == "agent" and self._osu_agent_live(t)]
+        # Prune bookkeeping for routes that are no longer eligible.
+        attempts = self._osu_attempts()
+        live = {_osu_route(t) for t in agents}
+        for route in [r for r in attempts if r not in live]:
+            del attempts[route]
+        # Due: never attempted, or a failed attempt past its retry floor.
+        mono = self._osu_monotonic()
+        due = []
+        for t in agents:
+            rec = attempts.get(_osu_route(t))
+            if rec is None or (not rec[1] and mono - rec[0] >= _CATCHUP_RETRY_S):
+                due.append(t)
+        return due[:_CATCHUP_PER_PASS]
+
+    async def _osu_catchup_agents(self) -> None:
+        """One bounded catch-up pass: probe agents that the full scans did not cover, such as an
+        agent that connected after the last full scan. Read-only: ``refresh=False`` and no apply,
+        reboot, maintenance or apt refresh. Runs under the OS-check lock, and the targets are
+        chosen only after the lock is held, so a pass never works from a stale list."""
+        async with self._osu_check_lock():
+            # Skip while auto-check is off or an apply/reboot run is going.
+            if not self._osu_catchup_allowed():
+                return
+            due = self._osu_catchup_due()
+            if not due:
+                return
+            # Mark each attempt before its probe is sent, so a failure keeps its retry floor.
+            # The run object is remembered too: a run that starts and finishes during the probes
+            # replaces it, and a stale clear reading must never settle the new run.
+            run_before = self._osu_state().get("run")
+            mono = self._osu_monotonic()
+            attempts = self._osu_attempts()
+            for t in due:
+                attempts[_osu_route(t)] = (mono, False)
+            sem = asyncio.Semaphore(_CATCHUP_CONCURRENCY)
+            results = await asyncio.gather(
+                *[self._osu_probe_target(t, False, sem) for t in due], return_exceptions=True)
+            # Recheck right before the merge: if auto-check was turned off, or a run started or was
+            # replaced during the probes, the replies are discarded and the run is left untouched.
+            if not self._osu_catchup_allowed() or self._osu_state().get("run") is not run_before:
+                logger.info("OS-UPDATE: agent catch-up replies discarded: auto-check is off or a run started or changed")
+                return
+            fresh = self._osu_merge_results(results, full_scan=False)
+            logger.info("OS-UPDATE: agent catch-up probed %d agent(s), merged %d", len(due), len(fresh))
 
     def _osu_reconcile_drained(self, run: Dict[str, Any], fresh: Dict[str, Dict[str, Any]],
                                strict_ok: Dict[str, bool], now: float) -> None:
@@ -824,10 +987,18 @@ class HubOsUpdatesMixin:
             """One cycle: re-check the whole fleet."""
             await self.osu_check_fleet(refresh=True)
 
-        # Warm caches, then run the loop.
+        # Warm caches, then run the loop. The agent catch-up runs beside it as a child task, and
+        # the finally block cancels and awaits that child so no task outlives this loop.
         asyncio.ensure_future(self.osu_warm_cache())
-        await run_sync_loop(stagger=45, guard=_guard, body=_check, delay=_delay,
-                            error_label="os-updates auto-check loop cycle failed")
+        catchup = asyncio.ensure_future(run_sync_loop(
+            stagger=_CATCHUP_STAGGER_S, guard=_guard, body=self._osu_catchup_agents,
+            delay=lambda: _CATCHUP_DELAY_S, error_label="os-updates agent catch-up failed"))
+        try:
+            await run_sync_loop(stagger=45, guard=_guard, body=_check, delay=_delay,
+                                error_label="os-updates auto-check loop cycle failed")
+        finally:
+            catchup.cancel()
+            await asyncio.gather(catchup, return_exceptions=True)
 
     async def run_os_updates_autopatch_loop(self):
         """Every few minutes: when the maintenance window has opened and
