@@ -81,3 +81,40 @@ def test_real_timeout_still_marks_draining():
     asyncio.new_event_loop().run_until_complete(
         hub.push_or_queue_to_spoke("cs-svr-01", "CS_CONFIG_UPDATE", {}))
     assert hub.is_draining(GUID)
+
+
+class _RealRequestHub(_Hub):
+    """The fixture above, with the REAL request_response wrappers (no constructor, no live state).
+    Records every send so a short-circuited request can be shown to send nothing."""
+    request_response = LabManagerHub.request_response
+    _request_response_impl = LabManagerHub._request_response_impl
+
+    def __init__(self):
+        """Initialize only the existing fake-hub fixture and send recorder."""
+        super().__init__()
+        self.sent_commands = []
+
+    async def send_to_spoke(self, msg, signing_secret=None):
+        """Record any send that should have been skipped for the draining spoke."""
+        self.sent_commands.append(msg)
+
+
+def test_real_draining_short_circuit_marks_only_maintenance_as_unsent():
+    """The real request_response answers a draining spoke at once and sends nothing. For
+    AGENT_OS_MAINTENANCE the reply carries the proven ``maintenance_maybe_enabled: False``; any other
+    command keeps the exact reply it always had."""
+    hub = _RealRequestHub()
+    hub.mark_draining(GUID, window=60.0)
+    loop = asyncio.new_event_loop()
+    try:
+        maint = loop.run_until_complete(hub.request_response(
+            "cs-svr-01", "AGENT_OS_MAINTENANCE", {"action": "enable"}, timeout=5))
+        other = loop.run_until_complete(hub.request_response(
+            "cs-svr-01", "OS_UPDATE_CHECK", {}, timeout=5))
+    finally:
+        loop.close()
+    assert maint == {"status": "ERROR", "message": "Timed out waiting for spoke response",
+                     "updating": True, "draining": True, "maintenance_maybe_enabled": False}
+    assert other == {"status": "ERROR", "message": "Timed out waiting for spoke response",
+                     "updating": True, "draining": True}
+    assert hub.sent_commands == []
