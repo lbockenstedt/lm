@@ -19,12 +19,12 @@ function markup(state) {
         u => u.id === e.id || u.username.toLowerCase() === e.username.toLowerCase()));
     const candidates = users.filter(u => u.status === 'inactive').slice(0, 100);
     return safeHtml`<div class="space-y-4">
-        <h2 class="text-xl font-bold text-slate-800">Compliance - Accounts</h2>
+        <h2 class="text-lg font-bold text-navy">Compliance - Accounts</h2>
         <p class="text-sm text-slate-500">GreenLake last-login audits, not API-usage measurements.
             Removing an account removes its membership from the selected workspace and all its applications.
             It does not delete the global HPE identity. Removed users must request access again; LM never re-invites them.
             Protected accounts are never removed through any instance in this tenant. Unknown dates never trigger removal.</p>
-        ${canEdit ? safeHtml`<form data-submit="add" class="flex flex-wrap gap-3 items-center">
+        ${canEdit ? safeHtml`<form data-submit="add" class="hpe-card rounded-lg shadow-sm p-5 flex flex-wrap gap-3 items-center">
             <fieldset ${busy ? safeHtml`disabled` : ''} class="flex flex-wrap gap-3 items-center">
             <input name="name" required maxlength="120" placeholder="Central / GreenLake instance name"
                 title="Human-readable name for this workspace connection" class="border rounded px-2 py-1">
@@ -33,17 +33,18 @@ function markup(state) {
                 ${data.vault_names.map(name => safeHtml`<option value="${name}">${name}</option>`)}</select>
             <button type="submit" title="Add a vault-linked instance with automatic purge disabled"
                 ${busy || !data.vault_names.length ? safeHtml`disabled` : ''}
-                class="bg-[#01A982]/10 text-[#01A982] border border-[#01A982] rounded px-3 py-1">Add instance</button>
+                class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand rounded-full px-3 py-1.5 text-xs font-bold">Add instance</button>
             </fieldset></form>` : ''}
         <div class="flex flex-wrap justify-between gap-3">
             <div class="flex flex-wrap gap-2">${data.instances.map(i => safeHtml`
                 <button data-action="select" data-id="${i.id}" title="Show this instance's cached account report"
-                    class="border rounded px-3 py-1">${i.name} - ${i.auto_purge ? 'Automatic purge on' : 'Audit only'}</button>`)}</div>
+                    aria-pressed="${i.id === selected?.id}"
+                    class="${i.id === selected?.id ? 'bg-primary text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'} rounded-full px-3 py-1.5 text-xs font-bold">${i.name} - ${i.auto_purge ? 'Automatic purge on' : 'Audit only'}</button>`)}</div>
             <button data-action="refresh" title="Reload cached evidence without contacting GreenLake"
-                ${busy ? safeHtml`disabled` : ''} class="border rounded px-3 py-1">Refresh report</button>
+                ${busy ? safeHtml`disabled` : ''} class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Refresh report</button>
         </div>
-        ${selected ? safeHtml`<section class="space-y-3">
-            <h3 class="font-semibold">${selected.name}</h3>
+        ${selected ? safeHtml`<section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+            <h3 class="text-lg font-bold text-navy">${selected.name}</h3>
             <p class="text-sm">Vault: ${selected.vault_name} | Audited: ${date(selected.fetched_at)}
                 ${selected.cached ? '(cached)' : ''} | Active: ${selected.counts.active} |
                 Inactive: ${selected.counts.inactive} | Protected: ${selected.counts.protected} |
@@ -53,24 +54,24 @@ function markup(state) {
                 <p class="text-sm text-amber-700">Vault credentials changed: automatic removal is blocked until a fresh audit and policy approval.</p>` : ''}
             ${canEdit ? safeHtml`<button data-action="audit" data-id="${selected.id}"
                 title="Read all account pages and last-login evidence; never remove a user"
-                ${busy ? safeHtml`disabled` : ''} class="border rounded px-3 py-1">Audit now</button>` : ''}
+                ${busy ? safeHtml`disabled` : ''} class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Audit now</button>` : ''}
             ${canEdit ? safeHtml`<form data-submit="policy" data-id="${selected.id}" class="space-y-3">` : ''}
             <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                <thead><tr class="text-left border-b"><th>Account</th>${canEdit ? safeHtml`<th>Protected</th>` : ''}
-                    <th>Last login</th><th>Status</th></tr></thead>
+                <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Account</th>${canEdit ? safeHtml`<th class="px-4 py-2 font-medium">Protected</th>` : ''}
+                    <th class="px-4 py-2 font-medium">Last login</th><th class="px-4 py-2 font-medium">Status</th></tr></thead>
                 <tbody>${users.map(u => {
                     const checked = own.some(e => e.id === u.id || e.username.toLowerCase() === u.username.toLowerCase());
                     const inherited = u.status === 'protected' && !checked;
-                    return safeHtml`<tr class="border-b"><td class="py-2 pr-3">${u.username}</td>
-                        ${canEdit ? safeHtml`<td class="pr-3"><input type="checkbox" name="protected" value="${u.id}"
+                    return safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${u.username}</td>
+                        ${canEdit ? safeHtml`<td class="px-4 py-2"><input type="checkbox" name="protected" value="${u.id}"
                             data-input="policyInput" aria-label="Protect ${u.username}"
                             title="${inherited ? 'Protected by another instance' : 'Save policy to protect this account from removal'}"
                             ${checked || inherited ? safeHtml`checked` : ''} ${busy || inherited ? safeHtml`disabled` : ''}></td>` : ''}
-                        <td class="pr-3">${date(u.lastLogin)}</td><td>${u.status}</td></tr>`;
+                        <td class="px-4 py-2">${date(u.lastLogin)}</td><td class="px-4 py-2">${u.status}</td></tr>`;
                 })}</tbody></table></div>
             ${canEdit ? safeHtml`
                 <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-3">
-                <h4 class="font-semibold">Protected accounts and removal policy</h4>
+                <h4 class="text-sm font-bold text-slate-500">Protected accounts and removal policy</h4>
                 <p class="text-xs text-slate-500">Select essential administrators, break-glass accounts, automation accounts and the API credential owner.
                     Save protections before purging. Previously selected accounts remain protected even when absent from the current list.</p>
                 ${absent.length ? safeHtml`<p class="text-xs">Protected accounts absent from this audit:</p>
@@ -82,11 +83,13 @@ function markup(state) {
                     class="border rounded px-2 py-1 w-24"></label>
                 <label class="block text-sm"><input type="checkbox" name="auto_purge" data-input="policyInput"
                     ${selected.auto_purge ? safeHtml`checked` : ''}> Enable automatic purge</label>
-                <label class="block text-sm"><input type="checkbox" name="confirm_workspace_removal" data-input="policyInput">
+                <p class="text-xs text-slate-500">Enabling automatic purge requires a complete audit less than five minutes old, a protected account and explicit approval.</p>
+                <label class="block text-sm"><input type="checkbox" name="confirm_workspace_removal" data-input="policyInput"
+                    ${selected.auto_purge && selected.approval_current ? safeHtml`checked` : ''}>
                     I approve workspace removal for inactive, unprotected accounts, including future scheduled batches.</label>
                 <div class="text-right"><button type="submit" title="Save exclusions and the explicitly approved tenant policy"
                     ${busy || selected.auto_purge ? safeHtml`disabled` : ''}
-                    class="bg-[#01A982]/10 text-[#01A982] border border-[#01A982] rounded px-3 py-1">Save policy</button></div>
+                    class="bg-primary hover:bg-primary-hover text-white rounded-full px-4 py-2 text-sm font-bold">Save policy</button></div>
                 </fieldset></form>` : ''}
             ${canEdit ? safeHtml`<div class="space-y-2">
                 <p class="text-sm">Next eligible batch (up to 100): ${candidates.map(u => u.username).join(', ') || 'None'}</p>
@@ -94,14 +97,14 @@ function markup(state) {
                     title="Remove only the named eligible batch above; recheck every login and saved protection before removal"
                     ${busy || !selected.auto_purge || !selected.approval_current || selected.error || !candidates.length
                         ? safeHtml`disabled` : ''}
-                    class="border border-red-200 text-red-700 rounded px-3 py-1">Purge named batch now</button>
+                    class="bg-red-50 text-red-700 rounded-full px-3 py-1.5 text-xs font-bold">Purge named batch now</button>
             </div>` : ''}
-            <h4 class="font-semibold">Removal history</h4>
+            <h4 class="text-sm font-bold text-slate-500">Removal history</h4>
             <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                <thead><tr class="text-left border-b"><th>Account</th><th>Time</th><th>Outcome</th><th>Initiated by</th></tr></thead>
-                <tbody>${selected.history.slice().reverse().map(h => safeHtml`<tr class="border-b">
-                    <td class="py-2 pr-3">${h.username}</td><td class="pr-3">${date(h.at)}</td>
-                    <td class="pr-3">${h.outcome}</td><td>${h.actor}</td></tr>`)}</tbody></table></div>
+                <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Account</th><th class="px-4 py-2 font-medium">Time</th><th class="px-4 py-2 font-medium">Outcome</th><th class="px-4 py-2 font-medium">Initiated by</th></tr></thead>
+                <tbody>${selected.history.slice().reverse().map(h => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50">
+                    <td class="px-4 py-2">${h.username}</td><td class="px-4 py-2">${date(h.at)}</td>
+                    <td class="px-4 py-2">${h.outcome}</td><td class="px-4 py-2">${h.actor}</td></tr>`)}</tbody></table></div>
             ${canEdit ? safeHtml`<form data-submit="removeInstance" data-id="${selected.id}"
                 class="space-y-2 border border-red-200 rounded p-3">
                 <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-2">
@@ -110,7 +113,7 @@ function markup(state) {
                     The vault secret, GreenLake users and API keys are not deleted.</label>
                 <div class="text-right"><button type="submit" disabled
                     title="Remove this LM audit connection only; pending removals and lost sibling protections block removal"
-                    class="bg-red-100 hover:bg-red-200 text-red-700 border border-red-200 rounded px-3 py-1">
+                    class="bg-red-50 text-red-700 rounded-full px-3 py-1.5 text-xs font-bold">
                     Remove instance</button></div></fieldset></form>` : ''}
         </section>` : safeHtml`<p class="text-sm">No account-audit instances configured for this tenant.</p>`}
         <p class="text-sm text-red-700" role="status">${state.error}</p>
@@ -191,6 +194,7 @@ function renderAccounts(root) {
         policyInput(input) {
             dirty = true;
             const form = input.closest('form');
+            if (input.name !== 'confirm_workspace_removal') form.elements.confirm_workspace_removal.checked = false;
             const enabled = form.elements.auto_purge.checked;
             const count = form.querySelectorAll('input[name="protected"]:checked:not(:disabled)').length;
             form.querySelector('button[type="submit"]').disabled = enabled

@@ -146,6 +146,9 @@ def test_account_protection_controls_and_named_purge(hub_url_and_session):
             }""")
             root = page.locator("#account-test-root")
             root.get_by_label("Protect old@example.invalid", exact=True).check()
+            assert root.locator("section.hpe-card").evaluate("(el) => getComputedStyle(el).padding") == "20px"
+            assert root.get_by_role("columnheader", name="Account", exact=True).first.evaluate(
+                "(el) => getComputedStyle(el).paddingLeft") == "16px"
             assert root.get_by_role("button", name="Audit now", exact=True).is_disabled()
             root.get_by_label("Enable automatic purge", exact=True).check()
             assert root.get_by_role("button", name="Save policy", exact=True).is_disabled()
@@ -154,10 +157,26 @@ def test_account_protection_controls_and_named_purge(hub_url_and_session):
             purge = root.get_by_role("button", name="Purge named batch now", exact=True)
             purge.wait_for()
             page.wait_for_function("!document.querySelector('#account-test-root [data-action=purge]').disabled")
+            assert root.get_by_label("Enable automatic purge", exact=True).is_checked()
+            assert root.get_by_label("I approve workspace removal", exact=False).is_checked()
             purge.click()
             root.get_by_role("cell", name="pending", exact=True).wait_for()
             assert writes[0][0] == "policy" and writes[0][1]["protected_ids"] == ["admin", "old"]
             assert writes[1] == ("purge", {"tenant": "t1", "instance_id": "instance", "user_ids": ["other"]})
+            data["instances"][0]["approval_current"] = False
+            with page.expect_response("**/tenant/compliance/accounts?tenant=t1"):
+                root.get_by_role("button", name="Refresh report", exact=True).click()
+            page.wait_for_function(
+                "!document.querySelector('#account-test-root [name=confirm_workspace_removal]').checked")
+            assert root.get_by_label("Enable automatic purge", exact=True).is_checked()
+            data["instances"][0]["approval_current"] = True
+            with page.expect_response("**/tenant/compliance/accounts?tenant=t1"):
+                root.get_by_role("button", name="Refresh report", exact=True).click()
+            page.wait_for_function(
+                "document.querySelector('#account-test-root [name=confirm_workspace_removal]').checked")
+            root.locator('input[name="period_days"]').fill("91")
+            assert not root.get_by_label("I approve workspace removal", exact=False).is_checked()
+            assert root.get_by_role("button", name="Save policy", exact=True).is_disabled()
             assert not errors
         finally:
             browser.close()
