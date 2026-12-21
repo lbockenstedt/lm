@@ -191,8 +191,14 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                     yield key, ts, {**node, "agent_id": aid, "cluster": cluster, "telemetry_ts": ts}
 
         all_nodes = _freshest_by_key(_disk_node_rows())
-        if all_nodes:
-            return {"status": "SUCCESS", "nodes": all_nodes, "stale": True}
+        if all_nodes or (disk_cache and not cp.connected_agents):
+            result = {"status": "SUCCESS", "nodes": all_nodes, "stale": True}
+            if not all_nodes and data.get("include_empty_cache_owners"):
+                result["_pxmx_empty_cache_agents"] = [
+                    {"agent_id": aid, "node": info.get("hostname") or ""}
+                    for aid, info in disk_cache.items()
+                ]
+            return result
 
     return {"status": "SUCCESS", "nodes": all_nodes}
 
@@ -531,9 +537,15 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         if tag_filter:
             stale_vms = [v for v in stale_vms
                          if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
-        if stale_vms:
-            return {"status": "SUCCESS", "vms": stale_vms, "source": "disk_cache",
-                    "stale": True, "agent_count": 0}
+        if stale_vms or not cp.connected_agents:
+            result = {"status": "SUCCESS", "vms": stale_vms, "source": "disk_cache",
+                      "stale": True, "agent_count": 0}
+            if not stale_vms and data.get("include_empty_cache_owners"):
+                result["_pxmx_empty_cache_agents"] = [
+                    {"agent_id": aid, "node": info.get("hostname") or ""}
+                    for aid, info in disk_cache.items()
+                ]
+            return result
 
     # Nothing anywhere: return the empty list.
     return {"status": "SUCCESS", "vms": all_vms, "source": "live_query",

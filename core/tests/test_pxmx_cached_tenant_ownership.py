@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from routes import pxmx
+from messaging import pxmx_node_vm_aggregation
 from warm_cache import WarmCacheMixin
 
 
@@ -115,6 +116,62 @@ def _seed(hub, tenant, row, kind):
         "data": data, "fetched_at": time.time(), "tenants": [tenant],
     }
     return data
+
+
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("tenant,hidden,moved,expected", [
+    ("owner", False, False, True),
+    ("reader", False, False, False),
+    ("owner", True, False, False),
+    ("owner", False, True, False),
+])
+def test_empty_cache_warning_is_scoped_on_real_routes(hub, kind, tenant, hidden, moved, expected):
+    """Current ownership and hidden hosts govern empty-cache warnings too."""
+    hub.agent_info["host-guid"]["spoke_id"] = "dedicated" if moved else "bridge"
+    if hidden:
+        hub.state.system_state["pxmx_hidden_nodes"] = ["host"]
+    ns = "pxmx_nodes" if kind == "nodes" else "pxmx_vms"
+    key = tenant if kind == "nodes" else f"{tenant}|agent="
+    hub.warm_cache.setdefault(ns, {})[key] = {
+        "data": {kind: [], "stale": True, "_pxmx_stale_spokes": ["bridge"],
+                 "_pxmx_empty_cache_agents": [
+                     {"agent_id": "owner-host", "node": "host", "spoke_id": "bridge"}]},
+        "fetched_at": time.time(), "tenants": [tenant],
+    }
+
+    response = _client(hub, tenant=tenant).get(f"/api/pxmx/{kind}?tenant={tenant}")
+    body = response.json()
+    assert response.status_code == 200
+    assert (body.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in body
+    assert "_pxmx_stale_spokes" not in body
+
+
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("tenant,expected", [("owner", True), ("reader", False)])
+def test_empty_disk_snapshot_through_spoke_and_route(hub, kind, tenant, expected):
+    """The opted-in spoke metadata is scoped and stripped before the HTTP response."""
+    hub.agent_info["host-guid"]["spoke_id"] = "bridge"
+    cp = SimpleNamespace(connected_agents={}, disk_cache={
+        "owner-host": {"hostname": "host", "nodes": [], "vms": []},
+    })
+
+    async def request(sid, command, payload, **kwargs):
+        """Run the actual empty-cache command against the shared spoke."""
+        if sid != "bridge" or payload.get("agent_id"):
+            return {"status": "ERROR", "message": "agent not connected"}
+        if command == "GET_NODE_STATS":
+            return await pxmx_node_vm_aggregation.get_node_stats(cp, payload)
+        return await pxmx_node_vm_aggregation.list_vms(cp, payload)
+
+    hub.request_response = request
+    response = _client(hub, tenant=tenant).get(f"/api/pxmx/{kind}?tenant={tenant}")
+    body = response.json()
+    assert response.status_code == 200
+    assert body[kind] == []
+    assert (body.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in body
+    assert "_pxmx_stale_spokes" not in body
 
 
 @pytest.mark.parametrize("kind", ["nodes", "vms"])
