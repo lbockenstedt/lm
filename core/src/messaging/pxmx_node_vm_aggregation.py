@@ -396,6 +396,10 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     agent_id = data.get("agent_id")
     tag_filter = data.get("tag_filter", "").lower() or None
 
+    def _matches_tag(vm):
+        """Check the requested tag using the same rules for rows and owners."""
+        return tag_filter in [tag.lower() for tag in (vm.get("tags") or [])]
+
     # Single agent request (sync scoped to one pinned Proxmox server).
     # The tenant tag_filter still applies — pinning a server must NOT bypass
     # tenant scoping (otherwise every tenant's VMs on that server would sync).
@@ -425,8 +429,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
             vms.append(vm)
         # Keep only VMs carrying the tag.
         if tag_filter:
-            vms = [v for v in vms
-                   if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
+            vms = [v for v in vms if _matches_tag(v)]
         logger.info("PXMX_LIST_VMS pinned agent=%s tag_filter=%r -> %d VMs (%s)",
                     agent_id, tag_filter, len(vms), source)
         # Return the pinned agent's list.
@@ -459,8 +462,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
 
     # Keep only VMs carrying the tag.
     if tag_filter:
-        cached_vms = [v for v in cached_vms
-                      if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
+        cached_vms = [v for v in cached_vms if _matches_tag(v)]
 
     # Return the cached list if it has anything.
     if cached_vms:
@@ -502,8 +504,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
 
     # Keep only VMs carrying the tag.
     if tag_filter:
-        all_vms = [v for v in all_vms
-                   if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
+        all_vms = [v for v in all_vms if _matches_tag(v)]
 
     # Return the live list if it has anything.
     if all_vms:
@@ -535,15 +536,17 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         # Dedup, filter by tag and return the stale list if non-empty.
         stale_vms: List[Dict] = _freshest_by_key(_disk_vm_rows())
         if tag_filter:
-            stale_vms = [v for v in stale_vms
-                         if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
+            stale_vms = [v for v in stale_vms if _matches_tag(v)]
         if stale_vms or not cp.connected_agents:
             result = {"status": "SUCCESS", "vms": stale_vms, "source": "disk_cache",
                       "stale": True, "agent_count": 0}
             if not stale_vms and data.get("include_empty_cache_owners"):
+                # Empty or legacy inventories cannot prove the tag is absent.
                 result["_pxmx_empty_cache_agents"] = [
                     {"agent_id": aid, "node": info.get("hostname") or ""}
                     for aid, info in disk_cache.items()
+                    if not tag_filter or not info.get("vms")
+                    or any(_matches_tag(vm) for vm in info["vms"])
                 ]
             return result
 

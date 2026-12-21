@@ -188,6 +188,46 @@ def test_list_vms_marks_empty_offline_cache_stale():
     assert requested["_pxmx_empty_cache_agents"] == [{"agent_id": "agent-1", "node": ""}]
 
 
+def test_filtered_empty_cache_omits_agents_with_only_other_tags():
+    """Keep unknown empty inventories, but not known nonmatching inventories."""
+    cache = {
+        "other": {"hostname": "host-other", "vms": [{"vmid": 1, "tags": ["other"]}]},
+        "empty": {"hostname": "host-empty", "vms": []},
+        "legacy": {"hostname": "host-legacy"},
+    }
+    cp = _FakeCP({}, disk_cache=cache)
+    result = _run(agg.list_vms(cp, {
+        "tag_filter": "wanted", "include_empty_cache_owners": True,
+    }))
+    assert result["vms"] == []
+    assert result["stale"] is True
+    assert result["_pxmx_empty_cache_agents"] == [
+        {"agent_id": "empty", "node": "host-empty"},
+        {"agent_id": "legacy", "node": "host-legacy"},
+    ]
+    other_only = _run(agg.list_vms(_FakeCP({}, disk_cache={"other": cache["other"]}), {
+        "tag_filter": "wanted", "include_empty_cache_owners": True,
+    }))
+    assert other_only["_pxmx_empty_cache_agents"] == []
+
+
+def test_filtered_empty_cache_retains_matching_owner_lost_to_deduplication():
+    """An older matching report remains relevant when a newer copy wins."""
+    cache = {
+        "matching": {"hostname": "host-a", "telemetry_ts": 1,
+                     "vms": [{"node": "host-a", "vmid": 1, "tags": ["WANTED"]}]},
+        "newer": {"hostname": "host-b", "telemetry_ts": 2,
+                  "vms": [{"node": "host-a", "vmid": 1, "tags": ["other"]}]},
+    }
+    result = _run(agg.list_vms(_FakeCP({}, disk_cache=cache), {
+        "tag_filter": "wanted", "include_empty_cache_owners": True,
+    }))
+    assert result["vms"] == []
+    assert result["_pxmx_empty_cache_agents"] == [
+        {"agent_id": "matching", "node": "host-a"},
+    ]
+
+
 def test_list_vms_fresh_empty_inventory_is_not_stale():
     """A connected agent's empty VM list is not an offline snapshot."""
     cp = _FakeCP({"agent-1": {"vms": []}}, {"agent-1": {"vms": []}})
