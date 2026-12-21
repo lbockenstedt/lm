@@ -10,6 +10,76 @@ The tenant-bound proxy retrieves a device login only after a tenant operator
 approves the specific SSH challenge in LM. Royal TS/TSX interoperability and
 the production deployment have not yet been verified.
 
+## Nightly document sync prototype
+
+This separate, **not production-ready** option retrieves one tenant's secret-free
+inventory and updates a password-protected `.rtsz` document. A local fixture
+test opened, updated and reopened a password-protected document. The actual
+Royal document, Windows server and Royal Server document store have not been
+tested. Do not schedule or use this against production until those checks pass.
+
+An administrator can enable document inventory separately from the SSH broker
+in Network Devices → Royal SSH. It defaults off and does not start the broker.
+The `GET /api/royal/document-inventory?tenant=<tenant-id>` endpoint requires
+the existing tenant and Network Devices read authorization. Disabled inventory
+returns an explicit false flag and no devices; the sync rejects it.
+
+The sync must be the **only writer** of its document. Royal merge-mode saves lost
+an edit in a local concurrent-writer fixture. Enforce the single-writer rule with
+permissions and configure all sync jobs to use the same document path. The lock
+serializes cooperating syncs, not Royal clients or other writers; the source
+hash check cannot prevent an external edit between the check and replacement.
+Readers may need to reload the document; Royal Server caching and any document
+store database or API interaction are unverified. Do not replace a
+Royal Server-managed file directly without verifying the supported update method.
+
+`scripts/royal-inventory-nightly.ps1` uses a preconfigured
+`Microsoft.PowerShell.SecretManagement` vault registered for the scheduled-task
+identity. It reads an LM login as a `PSCredential` and the Royal document
+password as a `SecureString`; the vault must be usable without an interactive
+unlock. The script calls `royal-inventory-publish.ps1`, which signs in to LM over
+verified HTTPS, stages and reopens the document, then signs out before
+publication. The endpoint URL must be a bare HTTPS origin, and the tools server
+must trust its certificate. Use a separate document and authorized LM account
+per tenant. A login that requires an interactive challenge cannot run unattended.
+Never put passwords in task arguments, scripts, output or logs.
+
+The staging and backup directory must already exist, be restricted to the sync
+account and authorized recovery administrators, and be on the document's volume.
+Protect the source document and persistent `<document>.lm-sync.lock` file too;
+do not remove or replace the lock file while jobs may run. For each changed
+inventory the publisher checks the source hash, uses `File.Replace` with a
+uniquely named backup, and verifies the published and backup hashes. Unchanged
+inventory does not replace the document. Backups and failed staged copies are
+retained for an administrator to manage; monitor disk space and apply an
+approved retention policy. The lock is not a substitute for restricting writers.
+
+If staging, login, logout or the source-change check fails, the sync does not
+publish. A filesystem replacement error can leave the original under the backup
+name; inspect the source, staged file and backup paths reported in the error
+before restoring anything. Test replacement, ACLs, backup recovery and reader
+reload behavior on the actual Windows filesystem with a disposable copy.
+Same-volume replacement, ACL preservation and locking on SMB or other remote
+filesystems are not established by the local tests.
+
+After validation, a Windows Task Scheduler action can run the following
+noninteractive command as the vault-enabled account. Replace the placeholders;
+the secret *names* are not secret values. This example does not install a task.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File "C:\LM\scripts\royal-inventory-nightly.ps1" `
+  -Hub "https://lm.example" -Tenant "<tenant-id>" -DocumentPath "<document-path>" `
+  -FolderName "<existing-folder>" -StagingDirectory "<restricted-directory>" `
+  -VaultName "<vault-name>" -LmCredentialName "<lm-secret-name>" `
+  -DocumentPasswordName "<document-secret-name>" -SingleWriterConfirmed
+```
+
+The target folder must already exist exactly once. New connections inherit its
+credentials and Secure Gateway settings; existing connection credentials are
+preserved. Configure those settings in Royal and verify gateway-to-device
+reachability separately. Missing managed devices, duplicate IDs and invalid
+inventory stop staging instead of deleting connections.
+
 **Not production-ready:** record reuse and active-session transfer fencing are
 not yet resolved, and the gateway adapter has not been tested with Royal.
 

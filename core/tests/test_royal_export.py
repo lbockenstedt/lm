@@ -157,6 +157,61 @@ def test_real_middleware_authorization_and_tenant_opt_in(tmp_path, monkeypatch):
     assert bearer.status_code == 200
     assert [row["name"] for row in bearer.json()["devices"]] == ["ACME-SW1"]
 
+def test_document_inventory_requires_own_opt_in_and_tenant_authorization(tmp_path, monkeypatch):
+    """Document exports stay disabled until a direct administrator opts in."""
+    api_mod._sessions.clear()
+    monkeypatch.setattr("access._SHARED_TENANT_ID", None)
+    client, hub = _build(tmp_path=tmp_path)
+    hub.state.tenant_state = {"tenants": {
+        "acme": {"royal_sync": {"enabled": False}},
+        "beta": {"royal_sync": {"enabled": True}},
+        "shared": {},
+    }}
+    hub.state.system_state["global_config"] = _State().system_state["global_config"]
+    hub.nw_cache_get_device = _Hub().nw_cache_get_device
+    hub.state.update_tenant = lambda tid, data: hub.state.tenant_state["tenants"][tid].update(data)
+
+    def session(uid, tenants, permissions):
+        """Create a session for the requested permissions."""
+        return api_mod._record_session(
+            hub, {"user_id": uid, "permissions": permissions, "tenants": tenants})
+
+    own = session("reader", ["acme"], {"nw": True})
+    no_nw = session("limited", ["acme"], {})
+    other = session("other", ["beta"], {"nw": True})
+    admin = session("admin", [], {"admin": True})
+    url = "/api/royal/document-inventory?tenant=acme"
+    settings = "https://testserver/api/royal/inventory-settings?tenant=acme"
+    headers = {"origin": "https://testserver"}
+    assert client.get(url).status_code == 401
+    assert client.get(url, cookies={"lm_session": no_nw}).status_code == 403
+    assert client.get(url, cookies={"lm_session": other}).status_code in (403, 404)
+    assert client.get("/api/royal/document-inventory?tenant=shared",
+                      cookies={"lm_session": admin}).status_code == 404
+    disabled = client.get(url, cookies={"lm_session": own})
+    assert disabled.json() == {"tenant": "acme", "inventory_enabled": False, "devices": []}
+    assert disabled.headers["cache-control"] == "no-store"
+    assert client.post(settings, headers=headers, cookies={"lm_session": own},
+                       json={"enabled": True}).status_code == 403
+    assert client.post(settings, cookies={"lm_session": admin},
+                       json={"enabled": True}).status_code == 403
+    assert client.post(settings, headers=headers, cookies={"lm_session": admin},
+                       json={"enabled": "true"}).status_code == 400
+    response = client.post(settings, headers=headers, cookies={"lm_session": admin},
+                           json={"enabled": True})
+    assert response.status_code == 200
+    assert hub.state.tenant_state["tenants"]["acme"]["royal_sync"]["enabled"] is False
+    exported = client.get(url, cookies={"lm_session": own})
+    assert exported.json()["inventory_enabled"] is True
+    assert [row["name"] for row in exported.json()["devices"]] == ["ACME-SW1"]
+    assert "must-not-export" not in exported.text and "vault_credential" not in exported.text
+    user = {"user_id": "bearer", "permissions": {"nw": True}, "tenants": ["acme"]}
+    token, _, _ = api_tokens.issue_pair(hub, "bearer", user, _persist=False)
+    assert client.get(url, headers={"Authorization": f"Bearer {token}"}).json() == exported.json()
+    assert client.post(settings, headers=headers, cookies={"lm_session": admin},
+                       json={"enabled": False}).status_code == 200
+    assert client.get(url, cookies={"lm_session": own}).json()["devices"] == []
+
 
 def test_real_browser_approval_requires_tenant_writer_and_never_returns_credentials(tmp_path, monkeypatch):
     """Only a direct HTTPS tenant writer can approve a one-use SSH request."""
