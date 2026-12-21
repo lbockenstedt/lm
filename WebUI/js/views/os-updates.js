@@ -821,6 +821,7 @@ const _OSU_REBOOT_BADGES = {
 const _OSU_REBOOT_TITLES = {
     drained: 'The last run could not confirm this node was taken out of maintenance mode, so it needs verification. This is not the current HA state.',
 };
+// Only unresolved outcomes are problems; maintenance_cleared is recovery, not reboot proof.
 function _osuRebootProblem(item) {
     const s = item && item.reboot_state;
     return _OSU_REBOOT_BADGES[s] ? s : '';

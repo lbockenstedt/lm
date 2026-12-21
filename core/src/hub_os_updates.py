@@ -176,6 +176,9 @@ _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 #   drained      the node is left in HA maintenance mode, rebooted or not
 _REBOOT_OK, _REBOOT_NOT_STARTED, _REBOOT_FAILED, _REBOOT_UNCONFIRMED, _REBOOT_DRAINED = (
     "ok", "not_started", "failed", "unconfirmed", "drained")
+# maintenance_cleared: maintenance is verified off and no reboot is currently required. This is
+# NOT reboot proof: this records recovery without evidence of a completed or scheduled reboot.
+_REBOOT_MAINT_CLEARED = "maintenance_cleared"
 # What an updating spoke's skipped request says: request_response answers it at once with the text
 # of a real timeout plus ``draining``, so the text alone would read as a lost command.
 _NOT_SENT_UPDATING = "the spoke is updating, so nothing was sent"
@@ -691,17 +694,17 @@ class HubOsUpdatesMixin:
                 continue
             key = item.get("key")
             node = fresh.get(key)
-            if node is None or not strict_ok.get(key) or not _maint_verified_clear(
-                    node.get("maintenance_status")):
+            if node is None or not strict_ok.get(key) or type(node.get("reboot_required")) is not bool \
+                    or not _maint_verified_clear(node.get("maintenance_status")):
                 continue
             # Keep the old failure text; the new text says what is verified and what is still open.
             item["previous_auto_reboot"] = item.get("auto_reboot", "")
-            if node.get("reboot_required") is True:
+            if node["reboot_required"]:
                 item["auto_reboot"] = "maintenance verified clear; reboot still required"
                 item["reboot_state"] = _REBOOT_NOT_STARTED
             else:
                 item["auto_reboot"] = "maintenance verified clear; no reboot currently required"
-                item["reboot_state"] = _REBOOT_OK
+                item["reboot_state"] = _REBOOT_MAINT_CLEARED
             item["maintenance_verified_at"] = now
             logger.info("OS-UPDATE: %s maintenance verified clear by a fresh check", key)
 
@@ -2227,8 +2230,10 @@ class HubOsUpdatesMixin:
             if not result["reboot_required"] or key not in (run.get("reboot_after") or []):
                 cleared, message = await self._osu_leave_maintenance(n)
                 result_text = "not needed" if not result["reboot_required"] else "not rebooted: not requested"
+                # Maintenance off without a reboot is not a reboot success: say so in the state.
+                state = _REBOOT_MAINT_CLEARED if not result["reboot_required"] else _REBOOT_NOT_STARTED
                 return (result_text if cleared else f"failed: {message}"), not cleared, \
-                    _REBOOT_OK if cleared else _REBOOT_DRAINED
+                    state if cleared else _REBOOT_DRAINED
             apply_item["status"] = "rebooting"
             self._osu_save()
         # A node that advertises reboot-boot-id is confirmed by its boot ID. Read it now, while the

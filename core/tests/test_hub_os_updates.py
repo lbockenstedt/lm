@@ -2892,8 +2892,34 @@ async def test_fresh_check_settles_a_drained_warning_only_when_verified_clear(mo
         assert item["reboot_state"] == "not_started"
         assert item["auto_reboot"] == "maintenance verified clear; reboot still required"
     else:
-        assert item["reboot_state"] == "ok"
+        assert item["reboot_state"] == "maintenance_cleared"
         assert item["auto_reboot"] == "maintenance verified clear; no reboot currently required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reboot_required, requested, expected", [
+    (False, True, "maintenance_cleared"),   # a reboot was asked for, but none is due
+    (False, False, "maintenance_cleared"),  # no reboot due and none asked for
+    (True, False, "not_started"),           # a reboot is due but was not asked for
+])
+async def test_verified_disable_without_a_reboot_is_not_a_reboot_success(monkeypatch, reboot_required,
+                                                                        requested, expected):
+    """After a patch, a node whose maintenance is verified off and whose reboot was never sent must
+    not read as a reboot success: it is maintenance_cleared, or not_started while a reboot is still
+    due. Exactly one disable is sent, no reboot is sent, and the run goes on to the next node."""
+    # Exercise both no-reboot paths through the real rolling controller.
+    hub, events = _cluster_hub(monkeypatch, [[]], reboot_required=reboot_required)
+    reboot_after = ["agent:pve1"] if requested else []
+    await hub.osu_apply_fleet(node_keys=["agent:pve1", "agent:pve2"], reboot_after=reboot_after)
+    for _ in range(8):
+        await _drain()
+    run = hub._osu_state()["run"]
+    item = next(i for i in run["items"] if i["key"] == "agent:pve1")
+    assert item["reboot_state"] == expected
+    assert not any(e[0] == "reboot" for e in events)
+    assert [e for e in events if e == ("maint", "pve1", "disable")] == [("maint", "pve1", "disable")]
+    assert ("maint", "pve2", "enable") in events  # not stopped by pve1's cleanup
+    assert next(i for i in run["items"] if i["key"] == "agent:pve2")["status"] == "done"
 
 
 # ── footer "Pending Reboot" alert ────────────────────────────────────────────
