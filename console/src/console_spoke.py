@@ -161,6 +161,7 @@ class ConsoleSpoke(BaseSpoke):
         self._seen_ports: set = set()                 # port_ids seen last scan (for first-seen detection)
         self._probing: set = set()
         self._owner_transition_ports: set = set()
+        self._pending_return_ports: set = set()
         self._owner_transition_errors: set = {
             pid for pid, entry in self.store.all_items().items()
             if entry.get("owner_transition") is not None
@@ -283,6 +284,11 @@ class ConsoleSpoke(BaseSpoke):
             return
         # Data: decode and write to the port.
         if cmd == "CONSOLE_DATA":
+            self._dpa_scoped_state()
+            pid = self.sessions._session_port.get(sid)
+            if (pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                    or pid in self._pending_return_ports):
+                return
             raw = data.get("data", "")
             try:
                 payload = base64.b64decode(raw) if raw else b""
@@ -344,7 +350,7 @@ class ConsoleSpoke(BaseSpoke):
                 del self._absent_since[pid]
             elif now - since >= _ORPHAN_GRACE_S:
                 scope = self._dpa_scoped_state()
-                if scope is not None and pid in scope["bindings"]:
+                if scope is not None and (pid in scope["bindings"] or pid in self._pending_return_ports):
                     continue
                 del self._absent_since[pid]
                 self.store.delete(pid)
@@ -399,6 +405,7 @@ class ConsoleSpoke(BaseSpoke):
         """Dispatch one CONSOLE_* (or GET_VERSION) command from the hub and return its reply."""
         # Normalise the command and make sure the background loops are running.
         cmd = command_type.upper()
+        self._dpa_scoped_state()
         self._ensure_autoprobe_task()  # start the fully-automatic identify loop once
         self._ensure_monitor_task()    # start the passive keep-alive capture loop once
         self._ensure_dpa_task()        # start the Direct Port Access listeners (if enabled)
@@ -416,7 +423,8 @@ class ConsoleSpoke(BaseSpoke):
         if cmd in guarded:
             pid = (data or {}).get("port_id")
             revision = (data or {}).get("expected_owner_revision")
-            if pid in self._owner_transition_ports or pid in self._owner_transition_errors:
+            if (pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                    or pid in self._pending_return_ports):
                 return {"status": "ERROR", "message": "Port ownership is changing; retry"}
             if self._dpa_scoped_state() is not None and revision is None:
                 return {"status": "ERROR", "message": "Update the hub before using scoped console ports"}
@@ -430,9 +438,13 @@ class ConsoleSpoke(BaseSpoke):
         # Port inventory with saved settings, probe data and live state.
         if cmd == "CONSOLE_LIST_PORTS":
             ports = []
+            inventory = await self._enumerate_ports()
             # Hide unopenable ports unless a user is on them.
-            for p in await self._enumerate_ports():
+            for p in inventory:
                 pid = p["port_id"]
+                if (pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                        or pid in self._pending_return_ports):
+                    continue
                 # Hide ports the automated system can't open (faulty/non-real
                 # serial devices) so the operator never sees a broken port or its
                 # raw error — unless a live session is somehow attached to it.
@@ -446,6 +458,7 @@ class ConsoleSpoke(BaseSpoke):
                     "alias": saved.get("alias", ""),
                     "tenant_id": saved.get("tenant_id", ""),  # per-port override; hub fills effective
                     "owner_revision": self._owner_revision(pid),
+                    "owner_hardware": (confirmed_hardware(inventory, pid) or ("",))[0],
                     "settings": self.store.settings(pid),
                     "probe": saved.get("probe", {}),
                     "in_use": snap["has_user"],          # a HUMAN/relay is attached (not the monitor)
@@ -641,6 +654,12 @@ class ConsoleSpoke(BaseSpoke):
             task.add_done_callback(self._dpa_update_done)
             return await asyncio.shield(task)
 
+        if cmd == "CONSOLE_RETURN_TENANT_TO_POOL":
+            task = asyncio.create_task(self._dpa_return_tenant(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
+
         # Run an identify now on a free port.
         if cmd == "CONSOLE_AUTOPROBE":
             # Port must exist and be free.
@@ -789,6 +808,10 @@ class ConsoleSpoke(BaseSpoke):
             raw = data.get("data", "")
             if not sid:
                 return {"status": "ERROR", "message": "session_id is required"}
+            pid = self.sessions._session_port.get(sid)
+            if (pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                    or pid in self._pending_return_ports):
+                return {"status": "ERROR", "message": "Port ownership is changing; retry"}
             try:
                 payload = base64.b64decode(raw) if raw else b""
             except Exception:
@@ -844,7 +867,8 @@ class ConsoleSpoke(BaseSpoke):
         # until the nudge's worker has released its transient serial handle.
         if port_id in self._boot_nudge_pending:
             raise RuntimeError("boot liveness check in progress; retry shortly")
-        if port_id in self._owner_transition_ports or port_id in self._owner_transition_errors:
+        if (port_id in self._owner_transition_ports or port_id in self._owner_transition_errors
+                or port_id in self._pending_return_ports):
             raise RuntimeError("port is temporarily unavailable; retry shortly")
         return self.sessions.open(session_id, port_id, dev, settings, writable)
 
@@ -935,7 +959,9 @@ class ConsoleSpoke(BaseSpoke):
         keep the connect burst light for the browser terminal."""
         # Need a live channel.
         chan = self.sessions.channel(pid)
-        if not chan:
+        if (not chan or self.sessions._session_port.get(sid) != pid
+                or pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                or pid in self._pending_return_ports):
             return
         # Replay size: env, then config, default 1 MiB.
         try:
@@ -1159,7 +1185,9 @@ class ConsoleSpoke(BaseSpoke):
         "llm" for hub LLM-driven identify). ``source`` stays "active" for both —
         a logged-in identity is authoritative and outranks passive glean."""
         # Earlier probe record.
-        if expected_revision is not None and expected_revision != self._owner_revision(port_id):
+        if (port_id in self._pending_return_ports or port_id in self._owner_transition_ports
+                or port_id in self._owner_transition_errors
+                or (expected_revision is not None and expected_revision != self._owner_revision(port_id))):
             return False
         prev = self.store.get(port_id).get("probe") or {}
         # scrub_identity also cleans junk stored by older versions (hostname
@@ -1270,7 +1298,9 @@ class ConsoleSpoke(BaseSpoke):
             except Exception as e:  # noqa: BLE001
                 logger.warning("console: port enumeration failed, keeping port records: %s", e)
             else:
-                if expected_revision is not None and expected_revision != self._owner_revision(port_id):
+                if (port_id in self._pending_return_ports or port_id in self._owner_transition_ports
+                        or port_id in self._owner_transition_errors
+                        or (expected_revision is not None and expected_revision != self._owner_revision(port_id))):
                     return False
                 old_pid = self.store.find_by_identity(identity, exclude_port_id=port_id,
                                                       skip_ports=present)
@@ -1317,7 +1347,9 @@ class ConsoleSpoke(BaseSpoke):
             # Save carried-over fields, then the probe.
             if fields:
                 self.store.update(port_id, **fields)
-        if expected_revision is not None and expected_revision != self._owner_revision(port_id):
+        if (port_id in self._pending_return_ports or port_id in self._owner_transition_ports
+                or port_id in self._owner_transition_errors
+                or (expected_revision is not None and expected_revision != self._owner_revision(port_id))):
             return False
         self.store.update(port_id, probe=probe)
         # Refresh the warm cache with whatever we now know, so the NEXT restart
@@ -1667,7 +1699,8 @@ class ConsoleSpoke(BaseSpoke):
         # Under the lock, stop the monitor and run the op in a thread.
         async with lock:
             if (revision != self._owner_revision(pid)
-                    or pid in self._owner_transition_ports or pid in self._owner_transition_errors):
+                    or pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                    or pid in self._pending_return_ports):
                 raise RuntimeError("port ownership is changing")
             self._probing.add(pid)
             self.sessions.stop_monitor(pid)
@@ -1770,6 +1803,8 @@ class ConsoleSpoke(BaseSpoke):
         state = self._dpa_scope_store.snapshot()
         if state is None and self._dpa_cfg.effective().get("scoped_required"):
             return {"phase": "quarantined", "bindings": {}, "credentials": {}}
+        pending = state.get("pending_return") if state else None
+        self._pending_return_ports = set(pending["ports"]) if pending else set()
         return state
 
     def _dpa_scoped_auth(self, port_id):
@@ -1906,6 +1941,7 @@ class ConsoleSpoke(BaseSpoke):
             public_scope = {
                 "generation": scope.get("generation"),
                 "phase": scope["phase"],
+                "pending_return": bool(scope.get("pending_return")),
                 "pool_tenant": scope.get("pool_tenant", ""),
                 "pool_credential": (scope["credentials"].get(scope.get("pool_tenant")) or {}).get(
                     "vault_credential"),
@@ -2162,6 +2198,105 @@ class ConsoleSpoke(BaseSpoke):
                 await self._dpa_apply_locked()
             except (ScopedDpaError, DpaShutdownError, OSError) as exc:
                 logger.warning("console: scoped DPA revocation failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_return_tenant(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a deleted tenant's verified ports using a durable quarantine."""
+        tenant, operation = data.get("tenant_id"), data.get("operation")
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if not state or "generation" not in state or state["generation"] != data.get("expected_generation"):
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            if state.get("pool_tenant") != data.get("pool_tenant"):
+                return {"status": "ERROR", "message": "Shared pool tenant changed"}
+            pending = state.get("pending_return")
+            if pending:
+                if pending["tenant"] != tenant or pending["operation"] != operation:
+                    return {"status": "ERROR", "message": "Another tenant return is pending"}
+            else:
+                ports = data.get("ports")
+                if not isinstance(ports, dict) or any(not isinstance(pid, str) or not pid for pid in ports):
+                    return {"status": "ERROR", "message": "Invalid tenant return plan"}
+                if not isinstance(tenant, str) or not tenant.strip():
+                    return {"status": "ERROR", "message": "Invalid tenant return plan"}
+                records = self.store.all_items()
+                owners = [entry.get("tenant_id", "") for entry in records.values()]
+                owners += [binding["tenant"] for binding in state["bindings"].values()]
+                if any(isinstance(owner, str) and owner != tenant
+                       and owner.strip().casefold() == tenant.strip().casefold() for owner in owners):
+                    return {"status": "ERROR", "message": "Tenant ownership spelling is ambiguous"}
+                if any(entry.get("tenant_id") == tenant and pid not in ports
+                       for pid, entry in records.items()):
+                    return {"status": "ERROR", "message": "The return plan omits an assigned port"}
+                self._owner_transition_ports.update(ports)
+                try:
+                    await asyncio.to_thread(self._dpa_scope_store.prepare_return,
+                                            state["generation"], tenant, operation, ports)
+                except (ScopedDpaError, OSError) as exc:
+                    state = self._dpa_scoped_state()
+                    if state and state.get("pending_return"):
+                        await self._dpa_apply_locked()
+                    return {"status": "ERROR", "message": str(exc)}
+                finally:
+                    self._dpa_scoped_state()
+                    self._owner_transition_ports.difference_update(ports)
+                state = self._dpa_scoped_state()
+                pending = state["pending_return"]
+
+            try:
+                await self._dpa_apply_locked()
+                ports = pending["ports"]
+                if any(pid in self._probing or pid in self._boot_nudge_pending for pid in ports):
+                    raise ScopedDpaError("Port operation is still running; retry")
+                inventory = await self._enumerate_ports()
+                for pid, item in ports.items():
+                    hardware = confirmed_hardware(inventory, pid)
+                    entry = self.store.get(pid)
+                    current = self._owner_revision(pid)
+                    moved = entry.get("tenant_id") == state["pool_tenant"] and current == item["after"]
+                    if not hardware or hardware[0] != item["hardware"]:
+                        raise ScopedDpaError("Port hardware is missing or changed; retry")
+                    if not moved and (entry.get("tenant_id", "") != item["owner"] or current != item["before"]):
+                        raise ScopedDpaError("Port ownership changed; retry")
+                    identity = (entry.get("probe") or {}).get("identity") or {}
+                    if not moved and not item["owner"] and identity.get("ip", "") != item["device_ip"]:
+                        raise ScopedDpaError("Port address changed; retry")
+
+                channels = [self.sessions.channel(pid) for pid in ports]
+                channels = [channel for channel in channels if channel is not None]
+                for channel in channels:
+                    channel.fence_output()
+                idle = await asyncio.gather(*(
+                    asyncio.to_thread(channel.wait_output_idle, _DPA_SHUTDOWN_TIMEOUT) for channel in channels
+                ))
+                if not all(idle):
+                    raise ScopedDpaError("Serial output did not stop; retry")
+                for sid, pid in list(self.sessions._session_port.items()):
+                    if pid not in ports:
+                        continue
+                    self.sessions.close(sid)
+                    if self.control_plane is not None:
+                        if hasattr(self.control_plane, "unregister_console_relay"):
+                            self.control_plane.unregister_console_relay(sid)
+                        await self.control_plane.send_to_hub("CONSOLE_CLOSED", {"session_id": sid})
+                for pid, item in ports.items():
+                    if self._owner_revision(pid) != item["after"]:
+                        await asyncio.to_thread(self._change_port_owner, pid, state["pool_tenant"], item["after"])
+                    self._owner_transition_errors.discard(pid)
+
+                inventory = await self._enumerate_ports()
+                if any(not (confirmed_hardware(inventory, pid) or ("",))[0] == item["hardware"]
+                       or self._owner_revision(pid) != item["after"]
+                       or self.store.get(pid).get("tenant_id") != state["pool_tenant"]
+                       for pid, item in ports.items()):
+                    raise ScopedDpaError("Port hardware or ownership changed; retry")
+                await asyncio.to_thread(self._dpa_scope_store.finish_return, state["generation"], operation)
+                for channel in channels:
+                    channel.resume_output()
+                await self._dpa_apply_locked()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: tenant return failed: %s", exc)
                 return {"status": "ERROR", "message": str(exc)}
             return {"status": "SUCCESS", **self._dpa_describe()}
 
@@ -2440,7 +2575,8 @@ class ConsoleSpoke(BaseSpoke):
         # Check each port.
         for p in self._enumerate_ports_sync():
             pid = p["port_id"]
-            if pid in self._owner_transition_ports or pid in self._owner_transition_errors:
+            if (pid in self._owner_transition_ports or pid in self._owner_transition_errors
+                    or pid in self._pending_return_ports):
                 continue
             # A human/relay owns the handle, or an exclusive probe is mid-flight —
             # don't interfere; the live session already fans bytes into capture.
@@ -3391,6 +3527,7 @@ class ConsoleSpoke(BaseSpoke):
     async def get_status(self) -> Dict[str, Any]:
         """Return spoke health: port counts, sessions, monitored ports and credentials."""
         # Make sure the loops are running, then count ports.
+        self._dpa_scoped_state()
         self._ensure_autoprobe_task()
         self._ensure_monitor_task()
         ports = await self._enumerate_ports()

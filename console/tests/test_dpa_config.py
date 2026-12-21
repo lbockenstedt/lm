@@ -134,8 +134,8 @@ def test_scoped_shared_pool_credential_survives_without_bound_ports(tmp_path):
     assert "pool-password" not in path.read_text()
 
 
-def test_scoped_return_to_pool_retires_tenant_and_stays_quarantined(tmp_path):
-    """Returning ports never resumes access before their ownership is updated."""
+def test_scoped_return_to_pool_is_durable_and_fences_other_mutations(tmp_path):
+    """The return plan survives restart and cannot activate before it is completed."""
     path = tmp_path / "scoped.json"
     store = dpa_scoped.ScopedDpaStore(path)
     generation = store.quarantine(None)
@@ -146,10 +146,23 @@ def test_scoped_return_to_pool_retires_tenant_and_stays_quarantined(tmp_path):
     generation = store.quarantine(generation)
     generation = store.bind(generation, "p2", "hardware-b", "tenant-b",
                             {"bucket": "tenant-b", "name": "dpa"}, "other-password")
-    generation = store.quarantine(generation)
-    generation = store.return_to_pool(generation, "tenant-a")
+    plan = {"p1": {"hardware": "hardware-a", "before": "", "after": "next-owner",
+                   "owner": "tenant-a", "device_ip": ""}}
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="cover every tenant binding"):
+        store.prepare_return(generation, "tenant-a", "operation-1", {})
+    generation = store.prepare_return(generation, "tenant-a", "operation-1", plan)
+    store = dpa_scoped.ScopedDpaStore(path)
     state = dpa_scoped.ScopedDpaStore(path).snapshot()
     assert state["generation"] == generation and state["phase"] == "quarantined"
+    assert state["pending_return"]["ports"] == plan
+    assert state["bindings"]["p1"]["tenant"] == "tenant-a"
+    with pytest.raises(dpa_scoped.ScopedDpaError):
+        store.activate_pool(generation)
+    with pytest.raises(dpa_scoped.ScopedDpaError):
+        store.finish_return(generation, "wrong-operation")
+    generation = store.finish_return(generation, "operation-1")
+    state = dpa_scoped.ScopedDpaStore(path).snapshot()
+    assert state["phase"] == "active" and state["pending_return"] is None
     assert state["bindings"]["p1"] == {"tenant": "shared", "hardware": "hardware-a"}
     assert state["bindings"]["p2"]["tenant"] == "tenant-b"
     assert "tenant-a" not in state["credentials"]
@@ -157,7 +170,7 @@ def test_scoped_return_to_pool_retires_tenant_and_stays_quarantined(tmp_path):
         store.validate_binding("p1", "hardware-a", "tenant-c",
                                {"bucket": "tenant-c", "name": "dpa"}, "tenant-password")
     with pytest.raises(dpa_scoped.ScopedDpaError, match="distinct shared pool"):
-        store.return_to_pool(generation, "shared")
+        store.prepare_return(generation, "shared", "operation-2", {})
 
 
 def test_scoped_pool_cannot_be_cleared_until_all_bindings_are_removed(tmp_path):

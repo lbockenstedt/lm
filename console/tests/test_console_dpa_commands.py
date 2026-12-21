@@ -319,6 +319,81 @@ def test_probe_event_carries_owner_revision(monkeypatch, tmp_path):
     assert sent[0][1]["owner_revision"] == "revision-1"
 
 
+def test_tenant_return_retries_after_hardware_mismatch_and_closes_old_session(monkeypatch, tmp_path):
+    """Keep a failed return quarantined, then archive and bind the pool on retry."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    port = {"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "uart"}
+    hardware = dpa_scoped.confirmed_hardware([port], "p1")[0]
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [port])
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "admin", "name": "pool"}, "pool-pass")
+    generation = store.bind(generation, "p1", hardware, "tenant-a",
+                            {"bucket": "tenant-a", "name": "dpa"}, "tenant-pass")
+    sp._dpa_scope_store = store
+    sp.store.update("p1", tenant_id="tenant-a", owner_revision="old")
+    (tmp_path / "p1.log").write_bytes(b"old owner")
+    channel = sm.PortChannel("p1", "/dev/ttyUSB0", {}, lambda *_args: None)
+    channel.monitored = True
+    channel.attach("old-session", True)
+    channel.write("old-session", b"old pending input")
+    sp.sessions._channels["p1"] = channel
+    sp.sessions._session_port["old-session"] = "p1"
+    sent = []
+
+    async def send(command, payload):
+        sent.append((command, payload))
+
+    async def apply():
+        return None
+
+    sp.control_plane = types.SimpleNamespace(send_to_hub=send)
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+    plan = {"p1": {"hardware": hardware, "before": "old", "after": "new",
+                   "owner": "tenant-a", "device_ip": ""}}
+    payload = {"tenant_id": "tenant-a", "pool_tenant": "shared", "operation": "delete-1",
+               "expected_generation": generation, "ports": plan}
+
+    async def run():
+        incomplete = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", {**payload, "ports": {}})
+        assert incomplete["status"] == "ERROR"
+        assert store.snapshot()["pending_return"] is None
+        port["device"] = "/dev/ttyUSB1"
+        failed = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        pending = sp._dpa_scoped_state()
+        assert pending["phase"] == "quarantined" and pending["pending_return"]
+        blocked = await sp.handle_command("CONSOLE_GET_CAPTURE", {
+            "port_id": "p1", "expected_owner_revision": "old",
+        })
+        queued = channel.pending_out()
+        data = {"session_id": "old-session", "data": "eA=="}
+        blocked_input = await sp.handle_command("CONSOLE_DATA", data)
+        await sp._serial_relay_down("CONSOLE_DATA", data)
+        await sp._replay_capture("old-session", "p1")
+        assert blocked_input["status"] == "ERROR"
+        assert channel.pending_out() == queued
+        assert not sent
+        port["device"] = "/dev/ttyUSB0"
+        payload["expected_generation"] = pending["generation"]
+        completed = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        return failed, blocked, completed
+
+    failed, blocked, completed = asyncio.run(run())
+    assert failed["status"] == blocked["status"] == "ERROR"
+    assert completed["status"] == "SUCCESS"
+    assert sp.store.get("p1")["tenant_id"] == "shared"
+    assert sp.store.get("p1")["owner_revision"] == "new"
+    state = store.snapshot()
+    assert state["phase"] == "active" and state["pending_return"] is None
+    assert state["bindings"]["p1"]["tenant"] == "shared"
+    assert "tenant-a" not in state["credentials"]
+    assert "old-session" not in sp.sessions._session_port
+    assert channel.pending_out() == 0
+    assert sent == [("CONSOLE_CLOSED", {"session_id": "old-session"})]
+    assert b"old owner" in {p.read_bytes() for p in (tmp_path / "history").glob("p1-*.log")}
+
+
 def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp_path):
     """A queued device operation must not execute for a different tenant."""
     sp = _make_spoke(monkeypatch, tmp_path)

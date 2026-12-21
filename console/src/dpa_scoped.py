@@ -100,13 +100,14 @@ class ScopedDpaStore:
         fields = {"version", "generation", "phase", "credentials", "bindings", "retired"}
         if not isinstance(state, dict) or (
                 state.get("version") == 1 and set(state) != fields) or (
-                state.get("version") == 2 and set(state) != fields | {"pool_tenant"}):
+                state.get("version") == 2 and set(state) != fields | {"pool_tenant"}) or (
+                state.get("version") == 3 and set(state) != fields | {"pool_tenant", "pending_return"}):
             raise ValueError("invalid scoped DPA document")
-        if (state.get("version") not in (1, 2) or type(state["generation"]) is not int
+        if (state.get("version") not in (1, 2, 3) or type(state["generation"]) is not int
                 or state["generation"] < 1 or state["phase"] not in ("quarantined", "active")
                 or not isinstance(state["credentials"], dict) or not isinstance(state["bindings"], dict)
                 or not isinstance(state["retired"], list)
-                or (state["version"] == 2 and not isinstance(state["pool_tenant"], str))
+                or (state["version"] >= 2 and not isinstance(state["pool_tenant"], str))
                 or any(not isinstance(value, str) or not value for value in state["retired"])):
             raise ValueError("invalid scoped DPA metadata")
         for tenant, cred in state["credentials"].items():
@@ -121,8 +122,38 @@ class ScopedDpaStore:
                     or binding["tenant"] not in state["credentials"]
                     or not isinstance(binding["hardware"], str) or not binding["hardware"]):
                 raise ValueError("invalid scoped DPA binding")
-        if state["version"] == 2 and state["pool_tenant"] and state["pool_tenant"] not in state["credentials"]:
+        if state["version"] >= 2 and state["pool_tenant"] and state["pool_tenant"] not in state["credentials"]:
             raise ValueError("missing shared pool credential")
+        if state["version"] == 3 and state["pending_return"] is not None:
+            pending = state["pending_return"]
+            if (not isinstance(pending, dict) or set(pending) != {"tenant", "operation", "ports"}
+                    or not isinstance(pending["tenant"], str) or not pending["tenant"].strip()
+                    or not state["pool_tenant"]
+                    or pending["tenant"] == state["pool_tenant"]
+                    or not isinstance(pending["operation"], str) or not pending["operation"]
+                    or not isinstance(pending["ports"], dict)
+                    or state["phase"] != "quarantined"
+                    or any(not isinstance(port, str) or not port
+                           or not isinstance(item, dict)
+                           or set(item) != {"hardware", "before", "after", "owner", "device_ip"}
+                           or not isinstance(item["hardware"], str) or not item["hardware"]
+                           or not isinstance(item["before"], str)
+                           or not isinstance(item["after"], str) or not item["after"]
+                           or not isinstance(item["owner"], str)
+                           or item["owner"] not in ("", pending["tenant"])
+                           or not isinstance(item["device_ip"], str)
+                           or (not item["owner"] and not item["device_ip"])
+                           or item["after"] == item["before"]
+                           for port, item in pending["ports"].items())):
+                raise ValueError("invalid pending pool return")
+            if (len({item["hardware"] for item in pending["ports"].values()}) != len(pending["ports"])
+                    or any(binding["tenant"] == pending["tenant"] and
+                           (port not in pending["ports"] or
+                            pending["ports"][port]["hardware"] != binding["hardware"])
+                           for port, binding in state["bindings"].items())
+                    or any(port in state["bindings"] and state["bindings"][port]["tenant"] != pending["tenant"]
+                           for port in pending["ports"])):
+                raise ValueError("inconsistent pending pool return")
 
     @staticmethod
     def _valid_ref(ref):
@@ -166,8 +197,11 @@ class ScopedDpaStore:
             "credentials": {}, "bindings": {}, "retired": [legacy_hash] if legacy_hash else [],
             "pool_tenant": "",
         }
-        state["version"] = 2
+        state["version"] = 3
         state.setdefault("pool_tenant", "")
+        state.setdefault("pending_return", None)
+        if state["pending_return"] is not None:
+            raise ScopedDpaError("A tenant return is pending")
         state["generation"] += 1
         state["phase"] = "quarantined"
         self._write(state)
@@ -194,7 +228,7 @@ class ScopedDpaStore:
         """Activate an explicitly confirmed port with a tenant's Vault password."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         previous, unchanged = self.validate_binding(port, hardware, tenant, ref, password)
         state = copy.deepcopy(current)
@@ -214,7 +248,7 @@ class ScopedDpaStore:
         """Retain the shared pool's distinct Vault credential even without bound ports."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         old_pool = current.get("pool_tenant", "")
         if old_pool and old_pool != tenant:
@@ -232,23 +266,50 @@ class ScopedDpaStore:
         self._write(state)
         return state["generation"]
 
-    def return_to_pool(self, expected_generation, tenant):
-        """Retire a tenant's credential and rebind its ports while quarantined."""
+    def prepare_return(self, expected_generation, tenant, operation, ports):
+        """Persist the complete return plan and quarantine before touching ports."""
         current = self._state
-        if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+        if (not current or current["phase"] != "active"
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         pool = current.get("pool_tenant")
         if not pool or tenant == pool or not isinstance(tenant, str) or not tenant.strip():
             raise ScopedDpaError("A distinct shared pool credential is required")
+        if not isinstance(ports, dict) or any(
+                binding["tenant"] == tenant
+                and (port not in ports or not isinstance(ports[port], dict)
+                     or ports[port].get("hardware") != binding["hardware"])
+                for port, binding in current["bindings"].items()):
+            raise ScopedDpaError("The return plan does not cover every tenant binding")
         state = copy.deepcopy(current)
-        for binding in state["bindings"].values():
-            if binding["tenant"] == tenant:
-                binding["tenant"] = pool
+        state["version"] = 3
+        state["pending_return"] = {"tenant": tenant, "operation": operation, "ports": copy.deepcopy(ports)}
+        state["phase"] = "quarantined"
+        state["generation"] += 1
+        try:
+            self._write(state)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ScopedDpaError("Invalid tenant return plan") from exc
+        return state["generation"]
+
+    def finish_return(self, expected_generation, operation):
+        """Commit a verified return and resume only its new pool bindings."""
+        current = self._state
+        pending = current.get("pending_return") if current else None
+        if (not pending or current["phase"] != "quarantined"
+                or current["generation"] != expected_generation or pending["operation"] != operation):
+            raise ScopedDpaError("Tenant return changed; retry")
+        tenant = pending["tenant"]
+        pool = current["pool_tenant"]
+        state = copy.deepcopy(current)
+        for port, item in pending["ports"].items():
+            state["bindings"][port] = {"tenant": pool, "hardware": item["hardware"]}
         credential = state["credentials"].pop(tenant, None)
         if credential:
             state["retired"].append(credential["password_hash"])
+        state["pending_return"] = None
         state["generation"] += 1
+        state["phase"] = "active"
         self._write(state)
         return state["generation"]
 
@@ -256,7 +317,8 @@ class ScopedDpaStore:
         """Resume scoped access only after a pool credential is configured."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation or not current.get("pool_tenant")):
+                or current["generation"] != expected_generation or not current.get("pool_tenant")
+                or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed or shared pool is missing")
         state = copy.deepcopy(current)
         state["generation"] += 1
@@ -268,7 +330,7 @@ class ScopedDpaStore:
         """Retire the pool credential only once every port binding is gone."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         pool = current.get("pool_tenant")
         if current["bindings"] or any(tenant != pool for tenant in current["credentials"]):
@@ -285,7 +347,7 @@ class ScopedDpaStore:
         """Remove a port and discard a tenant credential no longer in use."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         if port not in current["bindings"]:
             raise ScopedDpaError("Port is not bound")
@@ -303,7 +365,7 @@ class ScopedDpaStore:
         """Fence stale commands and remove all bindings for the named tenants."""
         current = self._state
         if (not current or current["phase"] != "quarantined"
-                or current["generation"] != expected_generation):
+                or current["generation"] != expected_generation or current.get("pending_return")):
             raise ScopedDpaError("Scoped DPA state changed; retry")
         if not isinstance(tenants, list) or not tenants or any(
                 not isinstance(tenant, str) or not tenant.strip() for tenant in tenants):
