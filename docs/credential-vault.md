@@ -49,6 +49,11 @@ and toggle numbers/specials. Every selected class is included using secure
 system randomness. It fills the masked password field only; Save/Stage is still
 required. It neither creates provider API keys nor resets devices.
 
+### Editing descriptions
+
+Use **Description** in an entry's table row to edit only its descriptive text; an empty description clears it. The stable name, underlying value, retained versions and existing references stay intact.
+Original creation/update dates and verified rotation dates remain unchanged. Description edits have separate time/actor metadata and require the bucket passphrase.
+
 ## Tenant credential rotation
 
 An assigned **tenant administrator** can expand **Credential rotation** in their
@@ -83,6 +88,42 @@ API: `GET /tenant/cred-vault/rotation?bucket=`, and POST
 `/tenant/cred-vault/rotation/policy`, `/rotation/stage`, `/rotation/check`, `/rotation/apply`.
 Every operation requires an assigned tenant-admin role and an exact live tenant
 bucket. Report reads perform no device calls.
+
+### Following Current Password in NW and Console
+
+A tenant admin can select **Current Password** instead of a named vault entry in
+NW device/scan credentials and Console's credential-source control. The binding
+follows the latest staged version of the selected tenant password, so rotation
+does not require selecting the account again in each module. Switching to a
+different current group also refreshes these bindings; clear them back to named
+credentials before clearing the tenant's current-password designation.
+
+NW retains each configured device/scan username and requires an owning-tenant
+NW spoke. Ancillary enable, API-token and SNMP fields are supplied only when the
+selected current entry carries them; old inline secrets are not used as fallback.
+Use a named entry for a separate API/SNMP credential.
+While a module uses this password source, stage only password changes in its
+selected group; keep separately rotating API/SNMP credentials in named entries.
+Console uses the current vault login's username and password, ignores the named/shared account sweep in
+this mode, and requires a nonempty username. Neither mode renames a device account
+or resets its password.
+
+Saving a source or staging a new version refreshes the affected tenant's modules.
+Saved-but-pending delivery is reported separately; disconnected agents resolve
+the latest source on reconnect or their next seed. Agents can retain previously
+delivered configuration while delivery is pending. An unavailable current source
+never resolves to a retained, named, shared or inline credential instead.
+Configuration delivery is not evidence that a device password changed: use the
+verified rotation report and current-password scan evidence described above.
+
+API: POST `/api/console/credentials/selection` accepts
+`{"source":"current_password","tenant":"<tenant>"}`. Explicit `"source":"named"`
+without `selected` preserves the named selection; `selected: null` clears it.
+Legacy requests without `source` retain their existing selection semantics.
+The NW vault reference is
+`{"bucket":"<tenant>","source":"current_password"}`. Source/report responses
+contain no password values. Description edits use
+POST `/tenant/cred-vault/secret/description` with bucket, name, description and PSK.
 
 ### Buckets — one per tenant + the Global-Admin slot
 Each **bucket** holds one tenant's secrets. A tenant-admin can reach only their

@@ -125,13 +125,19 @@ async function _henetVaultCredOptions() {
 // server-side at push time (instance_vault.overlay), so the plaintext never
 // lives in global_config nor returns to the browser. Same automation-readable
 // source the LE/HE.NET pickers use, so admin-slot secrets show up too.
-async function _instanceVaultCredOptions() {
+async function _instanceVaultCredOptions(currentPassword = false) {
     try {
         const v = await apiJson('/tenant/cred-vault/automation-secrets');
         const opts = ((v && v.secrets) || []).map(s => ({
             bucket: s.bucket, name: s.name,
             label: `${s.is_admin_slot ? 'Global Admin' : s.bucket} › ${s.name}${s.type ? ' (' + _cvTypeLabel(s.type) + ')' : ''}`,
         }));
+        if (currentPassword) {
+            opts.unshift(...(v.current_passwords || []).map(s => ({
+                bucket: s.bucket, source: 'current_password', disabled: !s.available,
+                label: `Current Password — ${s.label}${s.available ? '' : ' (not selected in vault)'}`,
+            })));
+        }
         opts.vaultAvailable = !!(v && v.vault_available);
         return opts;
     } catch (e) { return []; }
@@ -161,20 +167,22 @@ function _vaultCredSelectHtml(elId) {
 async function _fillVaultCredSelect(elId, current, vaultOnly) {
     const el = document.getElementById(elId);
     if (!el) return;
-    const opts = await _instanceVaultCredOptions();
+    const opts = await _instanceVaultCredOptions(!!vaultOnly?.currentPassword);
     el._opts = opts;
-    const cur = current && current.bucket && current.name ? current : null;
+    const cur = current && current.bucket && (current.name || current.source === 'current_password') ? current : null;
     let curIdx = '';
     el.innerHTML = '<option value="">— none (enter secret inline) —</option>' +
         opts.map((o, i) => {
-            if (cur && o.bucket === cur.bucket && o.name === cur.name) curIdx = String(i);
-            return `<option value="${i}">${escapeHtml(o.label)}</option>`;
+            if (cur && o.bucket === cur.bucket && o.name === cur.name && o.source === cur.source) curIdx = String(i);
+            return `<option value="${i}" ${o.disabled ? 'disabled' : ''}>${escapeHtml(o.label)}</option>`;
         }).join('');
     // A stored reference that isn't automation-listable (e.g. reach changed) is
     // still shown "(current)" so the operator sees it's set and doesn't silently
     // clear it just by saving.
     if (cur && curIdx === '') {
-        el.innerHTML += `<option value="keep" selected>🔐 ${escapeHtml(cur.bucket)} › ${escapeHtml(cur.name)} (current)</option>`;
+        el.innerHTML += cur.source === 'current_password'
+            ? '<option value="keep" selected>🔐 Current Password (current; unavailable)</option>'
+            : `<option value="keep" selected>🔐 ${escapeHtml(cur.bucket)} › ${escapeHtml(cur.name)} (current)</option>`;
         el._keep = cur;
     } else {
         el.value = curIdx;
@@ -219,7 +227,9 @@ function _collectVaultCred(elId) {
     if (el.value === 'keep' && el._keep) return el._keep;
     if (el.value === '') return null;
     const o = (el._opts || [])[+el.value];
-    return o ? { bucket: o.bucket, name: o.name } : null;
+    return o ? (o.source === 'current_password'
+        ? { bucket: o.bucket, source: o.source }
+        : { bucket: o.bucket, name: o.name }) : null;
 }
 
 // The current HE.NET tenant scope for a Global Admin, derived from the top

@@ -105,6 +105,59 @@ async def test_purge_keeps_vendor_failure_when_final_history_save_also_fails(env
 
 
 @pytest.mark.asyncio
+async def test_successful_purge_does_not_inherit_an_unrelated_outer_exception(env, monkeypatch):
+    """Final storage failure is not replaced by the caller's unrelated exception context."""
+    await approve(env)
+    original = env.hub.state.save_state_now
+
+    async def save():
+        """Allow pre-DELETE durability, fail only after the mock removes the account."""
+        if OLD not in env.users:
+            raise OSError("synthetic storage failure")
+        await original()
+
+    monkeypatch.setattr(env.hub.state, "save_state_now", save)
+    try:
+        raise ValueError("unrelated outer error")
+    except ValueError:
+        with pytest.raises(HTTPException) as caught:
+            await env.service.purge("t1", env.identifier, [OLD])
+    assert caught.value.status_code == 503
+    assert "unrelated" not in caught.value.detail
+    assert len([r for r in env.calls if r.method == "DELETE"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_purge_retains_cancellation_when_final_save_fails(env, monkeypatch):
+    """Cancellation remains cancellation even when final journal persistence is unavailable."""
+    import asyncio
+    await approve(env)
+    cancelled = False
+    original = env.hub.state.save_state_now
+
+    def transport(request):
+        """Interrupt only the destructive boundary in the fake vendor."""
+        nonlocal cancelled
+        if request.method == "DELETE":
+            cancelled = True
+            raise asyncio.CancelledError()
+        return env.transport(request)
+
+    async def save():
+        """Fail final persistence only after the operation was interrupted."""
+        if cancelled:
+            raise OSError("synthetic storage failure")
+        await original()
+
+    env.service.client_factory = lambda **kw: httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), **kw)
+    monkeypatch.setattr(env.hub.state, "save_state_now", save)
+    with pytest.raises(asyncio.CancelledError):
+        await env.service.purge("t1", env.identifier, [OLD])
+    assert cancelled and OLD in env.users
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [False, True])
 async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
     """Exercise the actual OAuth helper with a vaulted UI-shaped client, never a stubbed token method."""
@@ -119,7 +172,7 @@ async def test_workspace_oauth_mints_token_before_identity_audit(env, compact):
         if request.method == "POST":
             env.calls.append(request)
             assert str(request.url) == (
-                f"https://global.api.greenlake.hpe.com/authorization/v2/oauth2/{workspace}/token")
+                f"https://global.api.greenlake.hpe.com/authorization/v2/oauth2/{uuid.UUID(workspace).hex}/token")
             assert parse_qs(request.content.decode()) == {
                 "grant_type": ["client_credentials"], "client_id": [client_id],
                 "client_secret": ["fake-greenlake-secret"],

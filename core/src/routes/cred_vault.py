@@ -349,7 +349,12 @@ def register(app, hub, ctx):
                 out.append({"bucket": b, "name": s["name"], "type": s.get("type", "generic"),
                             "fields": s.get("fields", []), "description": s.get("description", ""),
                             "is_admin_slot": b == _cv.ADMIN_BUCKET})
-        return {"secrets": out, "is_global_admin": _is_global_admin(sess),
+        tenants = _all_tenants(hub)
+        current_passwords = [{"bucket": bucket, "label": tenants[bucket],
+                             "available": bool(_rotation._current_password(hub, bucket))}
+                            for bucket in sorted(reach & tenants.keys())]
+        return {"secrets": out, "current_passwords": current_passwords,
+                "is_global_admin": _is_global_admin(sess),
                 "vault_available": _cv._vault_available(hub)}
 
     # ── pass-phrase ─────────────────────────────────────────────────────────
@@ -447,6 +452,25 @@ def register(app, hub, ctx):
         _rotation_tenant(request, bucket)
         result = await _rotation.check(hub, bucket, body.get("name"),
                                        body.get("device_id"), apply=True)
+        return {"status": "ok", **result}
+
+    @app.post("/tenant/cred-vault/secret/description")
+    @_guard
+    async def cv_update_description(request: Request):
+        """Edit a reachable credential's description, including retained versions."""
+        body = await _body(request)
+        if (not isinstance(body, dict) or set(body) != {"bucket", "name", "description", "psk"}
+                or any(not isinstance(value, str) for value in body.values())):
+            raise HTTPException(400, "Invalid credential description fields")
+        sess = _sess(request)
+        bucket = body["bucket"].strip()
+        _require_reach(sess, bucket)
+        # This metadata-only path cannot alter immutable values or recovery references.
+        result = await _cv.update_description(
+            hub, bucket, body["name"], body["description"],
+            psk=body["psk"], actor=_actor(sess))
+        logger.info("cred-vault: description updated for %r in %s by %s",
+                    result["name"], bucket, _actor(sess))
         return {"status": "ok", **result}
 
     @app.post("/tenant/cred-vault/secret")

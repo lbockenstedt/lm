@@ -39,6 +39,10 @@ def _run(identified, *, push_creds, dry_run_req=True, auto_add=False, by_name=No
     ns = {
         "by_name": by_name or {},
         "targets": list(targets),
+        "scanned_targets": set(targets),
+        "scan_agent_by_ip": {},
+        "scan_agent_by_object": {},
+        "changed_spokes": set(),
         "alive": set(alive),
         "alt_added": False,
         "nw_short_name": nw_short_name,

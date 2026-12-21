@@ -1493,7 +1493,8 @@ async function _renderNwScanTab() {
             // tenant's credential sets listed under whichever tenant is selected.
             setupFetch(`/setup/nw-scan-credentials${tenantQs}`),
         ]);
-        if (cfgR.ok) cfg = await cfgR.json();
+        if (!cfgR.ok) throw new Error(`Configuration unavailable (${cfgR.status})`);
+        cfg = await cfgR.json();
         if (credR.ok) {
             const cj = await credR.json();
             creds = cj.instances || [];
@@ -1504,6 +1505,7 @@ async function _renderNwScanTab() {
         c.innerHTML = `<div class="py-12 text-center text-amber-600 italic">Could not load scan settings: ${escapeHtml(e.message)}</div>`;
         return;
     }
+    if (c.isConnected === false || tenantQs !== (currentTenant ? `?tenant=${encodeURIComponent(currentTenant)}` : '')) return;
     window._nwScanCfg = cfg;
 
     const scan = cfg.scan || {};
@@ -1550,13 +1552,14 @@ async function _renderNwScanTab() {
           <p class="${lblCls}">Scan Agent</p>
           ${spokeRows}
         </div>
+        <div id="nwt-distribution" class="mb-4"></div>
         <div class="mb-4">
           <p class="${lblCls}">Scan Credential Sets</p>
           <div id="nwt-creds" class="space-y-1.5">${credRows}</div>
           ${vaultError ? '<p class="text-xs text-red-600 mt-1">No vault login is offered; saved ones are kept, though not shown. A scan is refused while a vault login is saved, or when no set is ticked and none is saved: <span id="nwt-vault-error"></span></p>' : ''}
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
-          <label class="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" id="nwt-crawl" class="rounded border-slate-300 text-primary-text" ${chk(scan.crawl)}> Crawl LLDP neighbors</label>
+          <label class="flex items-center gap-2 text-sm text-slate-600" title="Unavailable when neighbors could cross tenant or exclusion boundaries"><input type="checkbox" id="nwt-crawl" class="rounded border-slate-300 text-primary-text" ${chk(scan.crawl && !scan.crawl_restricted)} ${scan.crawl_restricted ? 'disabled' : ''}> Crawl LLDP neighbors</label>
           <label class="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" id="nwt-snmp" class="rounded border-slate-300 text-primary-text" ${chk(scan.try_snmp !== false)}> Try SNMP</label>
           <label class="flex items-center gap-2 text-sm text-slate-600"><input type="checkbox" id="nwt-autoadd" class="rounded border-slate-300 text-primary-text" ${chk(scan.auto_add)}> Auto-add discovered</label>
         </div>
@@ -1579,6 +1582,7 @@ async function _renderNwScanTab() {
           <div><label class="${lblCls}">Concurrency</label><input type="number" id="nwt-concurrency" min="1" max="128" value="${escapeHtml(String(scan.concurrency || 32))}" class="${inCls}"></div>
         </div>
         <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+          <div id="nwt-exclusion-editor" class="w-full mb-3"></div>
           <button onclick="saveNwTenantScanConfig(this)" class="px-4 py-2 rounded-full bg-primary text-white text-sm font-bold hover:bg-[#018f6f]" title="Save tenant network scan configuration">Save config</button>
           <button onclick="runNwTenantScan(this, true)" class="px-4 py-2 rounded-full bg-slate-100 text-slate-700 text-sm font-bold hover:bg-slate-200" title="Run discovery scan in preview mode without adding devices to inventory">Preview scan</button>
           <button onclick="runNwTenantScan(this, false)" class="px-4 py-2 rounded-full bg-blue-600 text-white text-sm font-bold hover:bg-blue-700" title="Execute discovery scan and automatically enroll discovered devices">Scan &amp; add</button>
@@ -1623,6 +1627,7 @@ async function _renderNwScanTab() {
         <div id="nwt-sched-list"><p class="text-xs text-slate-500 italic">Loading…</p></div>
       </div>
     </div>`;
+    lmViews.nwScanDistribution?.(document.getElementById('nwt-distribution'), !!scan.distributed);
     // Fill in the vault error as text, so the server's message is never parsed as markup.
     const vaultErrEl = document.getElementById('nwt-vault-error');
     if (vaultErrEl) vaultErrEl.textContent = vaultError;
@@ -1633,6 +1638,11 @@ async function _renderNwScanTab() {
     const credsEl = document.getElementById('nwt-creds');
     if (credsEl) credsEl.dataset.hiddenCreds = JSON.stringify(
         vaultError ? _nwtHiddenVaultCreds(scan.credential_ids, creds) : []);
+    const exclusions = document.getElementById('nwt-exclusion-editor');
+    if (exclusions && typeof lmViews !== 'undefined' && lmViews.nwExclusions) {
+        lmViews.nwExclusions(exclusions, scan.exclusions || []);
+        exclusions.dataset.tenant = currentTenant || '';
+    }
     _loadNwScanSchedules();
 }
 
@@ -1743,9 +1753,17 @@ function _nwtParseList(str) {
     return String(str || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
 }
 function _nwtScanConfigBody() {
+    const field = document.getElementById('nwt-exclusions');
+    const distribution = document.getElementById('nwt-distributed');
+    const exclusions = field?.value.split('\n').map(s => s.trim()).filter(Boolean).map(line => {
+        const cidr = line.split(/\s/, 1)[0];
+        return { cidr, reason: line.slice(cidr.length).trim() };
+    });
     return {
-        crawl: !!document.getElementById('nwt-crawl')?.checked,
+        ...(field ? { exclusions, previous_exclusions: window._nwScanCfg.scan.exclusions || [] } : {}),
+        ...(!document.getElementById('nwt-crawl')?.disabled ? { crawl: !!document.getElementById('nwt-crawl')?.checked } : {}),
         try_snmp: !!document.getElementById('nwt-snmp')?.checked,
+        ...(distribution ? { distributed: !!distribution.checked } : {}),
         spoke_id: document.getElementById('nwt-spoke')?.value || '',
         auto_add: !!document.getElementById('nwt-autoadd')?.checked,
         credential_ids: _nwtSelectedCreds(),
@@ -1759,6 +1777,8 @@ function _nwtScanConfigBody() {
 }
 
 async function saveNwTenantScanConfig(btn) {
+    const editor = document.getElementById('nwt-exclusion-editor');
+    if (editor?.dataset.tenant !== undefined && editor.dataset.tenant !== (currentTenant || '')) return;
     if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
     const body = { scan: _nwtScanConfigBody() };
     if (currentTenant) body.tenant = currentTenant;
@@ -1767,7 +1787,21 @@ async function saveNwTenantScanConfig(btn) {
             method: 'POST', body: JSON.stringify(body),
         });
         const d = await r.json().catch(() => ({}));
-        if (r.ok) showToast('Scan configuration saved.', 'success');
+        if (editor?.isConnected === false) return;
+        if (r.ok && d.status === 'ok' && (!body.scan.exclusions || Array.isArray(d.scan?.exclusions))) {
+            if (body.scan.exclusions) {
+                window._nwScanCfg.scan = d.scan;
+                const field = document.getElementById('nwt-exclusions');
+                field.defaultValue = d.scan.exclusions.map(row => `${row.cidr} ${row.reason}`.trim()).join('\n');
+                if (JSON.stringify(_nwtScanConfigBody().exclusions) === JSON.stringify(body.scan.exclusions)) {
+                    field.value = field.defaultValue;
+                }
+                const crawl = document.getElementById('nwt-crawl');
+                crawl.disabled = d.scan.crawl_restricted;
+                crawl.checked = !crawl.disabled && d.scan.crawl;
+            }
+            showToast('Scan configuration saved.', 'success');
+        }
         else showToast('Failed to save: ' + (d.detail || r.status), 'error');
     } catch (e) {
         showToast('Error saving: ' + e.message, 'error');
@@ -1896,6 +1930,12 @@ async function nwtSweepAction(body) {
 }
 
 async function runNwTenantScan(btn, dryRun) {
+    const field = document.getElementById('nwt-exclusions');
+    const distribution = document.getElementById('nwt-distributed');
+    if (field && field.value !== (field.defaultValue ?? '')) {
+        showToast('Save the exclusion changes before scanning.', 'warning');
+        return;
+    }
     const out = document.getElementById('nwt-results');
     const label = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = dryRun ? 'Scanning…' : 'Scanning & adding…'; }
@@ -1904,6 +1944,7 @@ async function runNwTenantScan(btn, dryRun) {
         dry_run: !!dryRun,
         auto_add: !dryRun,
         crawl: !!document.getElementById('nwt-crawl')?.checked,
+        ...(distribution ? { distributed: !!distribution.checked } : {}),
         credential_ids: _nwtSelectedCreds(),
         ip_sources: _nwtSources(),
         subnets: _nwtParseList(document.getElementById('nwt-subnets')?.value),
@@ -1911,7 +1952,7 @@ async function runNwTenantScan(btn, dryRun) {
         max_targets: parseInt(document.getElementById('nwt-maxtargets')?.value, 10) || 1024,
     };
     const _sp = document.getElementById('nwt-spoke')?.value;
-    if (_sp) body.spoke_id = _sp;
+    if (_sp && !(distribution ? body.distributed : window._nwScanCfg?.scan?.distributed)) body.spoke_id = _sp;
     if (currentTenant) body.tenant = currentTenant;
     try {
         const r = await setupFetch('/setup/nw-scan/run', {
@@ -1920,7 +1961,8 @@ async function runNwTenantScan(btn, dryRun) {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) { if (out) out.innerHTML = `<p class="text-red-500">Scan failed: ${escapeHtml(d.detail || String(r.status))}</p>`; return; }
         _renderNwScanResults2(out, d);
-        if (d.status === 'partial') showToast((d.warnings || []).join('; '), 'warning');
+        lmViews.nwScanDistributionResult?.(out, d);
+        if (d.status === 'partial') showToast([d.reason, ...(d.warnings || [])].filter(Boolean).join('; '), 'warning');
         else if (!dryRun && (d.added || []).length) showToast(`Added ${d.added.length} discovered device(s).`, 'success');
     } catch (e) {
         if (out) out.innerHTML = `<p class="text-red-500">Error: ${escapeHtml(e.message)}</p>`;
@@ -1937,6 +1979,7 @@ function _renderNwScanResults2(out, d) {
         return;
     }
     out.innerHTML = _nwScanResultsHtml(d);
+    if (d.sources?.excluded) out.append(document.createTextNode(`Excluded: ${d.sources.excluded}`));
 }
 
 // Render the device list for one category (click a row to open its detail).

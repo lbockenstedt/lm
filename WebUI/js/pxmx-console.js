@@ -2112,6 +2112,7 @@ async function openConsoleCredentialsModal() {
     let canManage = false;
     let bucketHasPsk = false;
     let loadFailed = false;
+    const sourceQuery = _consoleTenantQuery();
     try {
         const res = await fetch('/api/console/credentials' + _consoleTenantQuery(), { credentials: 'same-origin' });
         if (res.ok) {
@@ -2119,7 +2120,7 @@ async function openConsoleCredentialsModal() {
             existing = j.credentials || [];
             vaultBacked = (j.read_only !== false);
             source = j.source || 'hub';
-            migrateWarning = j.migrate_warning || '';
+            migrateWarning = j.credential_error || j.migrate_warning || '';
             localCreds = j.local_credentials || [];
             tenantScope = j.tenant || '';
             sharedGlobalCount = j.shared_global_count || 0;
@@ -2137,15 +2138,20 @@ async function openConsoleCredentialsModal() {
     // so a 403 here simply means "no picker for you" — never a modal failure.
     let credCandidates = [];
     let selectionActive = false;
+    let currentPassword = { selected: source === 'current_password', available: false,
+        reason: 'Could not load credential source metadata' };
     try {
-        const cres = await fetch('/api/console/credentials/candidates' + _consoleTenantQuery(),
+        const cres = await fetch('/api/console/credentials/candidates' + sourceQuery,
                                  { credentials: 'same-origin' });
         if (cres.ok) {
             const cj = await cres.json();
             credCandidates = cj.candidates || [];
             selectionActive = (cj.selection_active === true);
+            currentPassword = cj.current_password || {};
+            if (cj.candidate_error) migrateWarning = [migrateWarning, cj.candidate_error].filter(Boolean).join('; ');
         }
     } catch (e) { console.error('console credential candidates fetch failed', e); }
+    if (_consoleTenantQuery() !== sourceQuery) return;
     const selectionSection = credCandidates.length
         ? `<div class="pt-2 border-t border-slate-100">
              <p class="text-xs font-semibold text-slate-500 mb-1">Accounts used for scanning &amp; auto-identify</p>
@@ -2167,6 +2173,7 @@ async function openConsoleCredentialsModal() {
              </div>
            </div>`
         : '';
+    const currentSourceSection = lmViews.consoleSourceMarkup?.(currentPassword, tenantScope) || '';
     if (vaultBacked) {
         // Creation is disabled: console logins are managed in the Credential
         // Vault (or a legacy Key Vault ref). The hub only reads them here, so
@@ -2175,7 +2182,9 @@ async function openConsoleCredentialsModal() {
         const list = existing.length
             ? existing.map(c => `<li class="font-mono text-xs text-slate-600">${escapeHtml(c.username)}${c.has_password ? '' : ' <span class="text-amber-500">(no password)</span>'}</li>`).join('')
             : '<li class="text-xs text-slate-500 italic">no credentials resolved from the vault</li>';
-        const srcLabel = tenantScope
+        const srcLabel = source === 'current_password'
+            ? "the tenant's Current Password (no named or shared-account fallback)"
+            : tenantScope
             ? `the <b>Credential Vault</b> (tenant <b>${escapeHtml(tenantScope)}</b> bucket + shared global slot)`
             : source === 'cred_vault' ? 'the <b>Credential Vault</b> (Global Admin slot)'
             : source === 'keyvault' ? 'a legacy <b>Key Vault</b> reference'
@@ -2209,10 +2218,12 @@ async function openConsoleCredentialsModal() {
               <ul class="space-y-1 list-disc list-inside">${list}</ul>
               ${sharedNote}
               ${selectionSection}
+              ${currentSourceSection}
               ${localSection}
               <div class="pt-3 flex justify-end"><button onclick="this.closest('#console-creds-modal').remove()" class="px-4 py-2 text-sm text-slate-600">Close</button></div>
             </div></div>`;
         _mountModal(modal);
+        lmViews.bindConsoleSource?.(modal, () => _consoleTenantQuery() === sourceQuery);
         return;
     }
     const rowFor = (u) => `<div class="flex gap-2 console-cred-row">
@@ -2233,6 +2244,7 @@ async function openConsoleCredentialsModal() {
         </div>
         <div class="p-6 space-y-3">
           ${scopeNote}
+          ${currentSourceSection}
           <p class="text-xs text-slate-500">Tried in order when scanning/auto-identifying serial-attached devices. Stored in the Credential Vault; passwords are never displayed back. Leave a password blank to keep the stored one. Remove all rows to clear this tenant's console logins.</p>
           <div id="console-cred-rows" class="space-y-2">${(existing.length ? existing.map(c => rowFor(c.username)).join('') : rowFor(''))}</div>
           <button onclick="document.getElementById('console-cred-rows').insertAdjacentHTML('beforeend', _consoleCredRowHtml())" class="text-xs px-3 py-1 rounded-full border border-slate-300 hover:bg-slate-50">+ Add credential</button>
@@ -2243,6 +2255,7 @@ async function openConsoleCredentialsModal() {
           </div>
         </div></div>`;
     _mountModal(modal);
+    lmViews.bindConsoleSource?.(modal, () => _consoleTenantQuery() === sourceQuery);
 }
 
 // Persist which vault accounts the console scan / auto-identify sweep may use.
@@ -3405,6 +3418,7 @@ function openConsoleDpaModal() {
         <input type="checkbox" id="dpa-ssh-enabled" class="rounded">
         <span class="text-sm">SSH (authenticated, encrypted)</span>
       </label>
+      <p class="ml-6 mt-1 text-xs text-slate-500">Recommended SSH username: <code>dpa</code>. DPA does not validate the username; authentication uses the DPA password or authorized key.</p>
       <div class="ml-6 mt-1 grid grid-cols-2 gap-2">
         <div><label class="text-xs text-slate-500">Bind address</label>
           <input id="dpa-ssh-bind" placeholder="0.0.0.0" class="w-full border border-slate-300 rounded-md px-3 py-1 text-sm"></div>

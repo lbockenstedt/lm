@@ -6,6 +6,7 @@ import json
 import time
 
 import instance_vault
+import nw_exclusions
 import nw_seen_hosts
 from hub_spoke_registry import CONFIG_FAILED, CONFIG_PENDING, spoke_config_state
 from api import (
@@ -1305,7 +1306,8 @@ def register(app, hub, ctx):
         # Devices bound to this spoke, else all unbound devices.
         devices = (hub.state.system_state.get("global_config", {})
                    .get("nw_devices", []) or [])
-        mine = [d for d in devices if isinstance(d, dict) and d.get("spoke_id") == spoke_id]
+        mine = [d for d in devices if isinstance(d, dict) and d.get("spoke_id")
+                and hub._primary_key(d["spoke_id"]) == hub._primary_key(spoke_id)]
         if not mine:
             mine = [d for d in devices if isinstance(d, dict) and not d.get("spoke_id")]
         return mine
@@ -1319,13 +1321,16 @@ def register(app, hub, ctx):
     async def _nw_push_fleet(hub, spoke_id: str):
         """Re-push the bound device slice to a connected nw spoke."""
         # Nothing to push when the spoke is not connected.
+        spoke_id = hub._primary_key(spoke_id) if spoke_id else None
         if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
             return False
         # Overlay any per-device Credential Vault secret (password / enable
         # secret / API token / SNMP community) just before the push, so the
         # plaintext lives only in the vault, not in global_config.
-        slice_ = await instance_vault.overlay_many(
-            hub, _nw_devices_for_spoke(hub, spoke_id), "nw_devices")
+        tenant = access.nw_spoke_tenant(hub, spoke_id)
+        devices = [device for device in _nw_devices_for_spoke(hub, spoke_id)
+                   if instance_vault.allow_current_on_spoke(device, tenant)]
+        slice_ = await instance_vault.overlay_many(hub, devices, "nw_devices")
         # Per-tenant poll knobs overlaid on the global defaults for the spoke's
         # owning tenant (see access.nw_poll_cfg_for_tenant).
         poll_cfg = access.nw_poll_cfg_for_tenant(hub, access.nw_spoke_tenant(hub, spoke_id))
@@ -2595,6 +2600,9 @@ def register(app, hub, ctx):
         cfg.setdefault("max_targets", 1024)
         cfg.setdefault("concurrency", 32)
         cfg.setdefault("spoke_id", "")
+        cfg["exclusions"] = nw_exclusions.rules(hub, tenant_id) if tenant_id is not None else []
+        cfg["crawl_restricted"] = bool(cfg["exclusions"]) or len(access._scope_tenant_ids(hub)) > 1
+        cfg.setdefault("distributed", False)
         return cfg
 
     @app.get("/setup/nw-scan-config")
@@ -2925,7 +2933,21 @@ def register(app, hub, ctx):
             # Copy the tenant's scan override and apply each field that was sent.
             s = data["scan"]
             scan_ov = dict(cur.get("scan") or {})
-            for k in ("enabled", "crawl", "auto_add", "try_snmp"):
+            if "exclusions" in s:
+                try:
+                    scan_ov["exclusions"] = nw_exclusions.normalize(s["exclusions"])
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                # Reject stale saves rather than dropping another admin's denials.
+                current = nw_exclusions.rules(hub, tid)
+                if s.get("previous_exclusions", current) != current:
+                    raise HTTPException(status_code=409, detail="Exclusions changed. Reload before saving.")
+                for key in access.tenant_keys_in(tmap, tid):
+                    other = dict(tmap[key])
+                    other["scan"] = dict(other.get("scan") or {})
+                    other["scan"].pop("exclusions", None)
+                    tmap[key] = other
+            for k in ("enabled", "crawl", "auto_add", "try_snmp", "distributed"):
                 if k in s:
                     scan_ov[k] = bool(s[k])
             # Lists are stored as trimmed strings.
@@ -3119,6 +3141,13 @@ def register(app, hub, ctx):
         # Fill in each set's secrets from the vault and shape them for the spoke.
         import copy
         import credential_rotation
+        if any(not instance_vault.allow_current_on_spoke(
+                record, access.nw_spoke_tenant(hub, spoke_id)) for record in chosen):
+            reason = "Current Password scan credentials require an own-tenant NW spoke"
+            if system:
+                return {"status": "error", "reason": reason, "tenant": tenant_id,
+                        "added": [], "identified": []}
+            raise HTTPException(503, reason)
         chosen = copy.deepcopy(chosen)
         overlaid = await instance_vault.overlay_many(hub, chosen, "nw_scan_credentials")
         rotation_context = credential_rotation.scan_context(hub, tenant_id)
@@ -3149,18 +3178,11 @@ def register(app, hub, ctx):
         # tenants' VRFs; tenants of different groups can share one VRF).
         scan_owner = access.spoke_owner_tenant(hub, spoke_id)
         own_agent = bool(scan_owner) and access.tenant_in(scan_owner, tenant_id)
-        foreign = await access.foreign_tenant_ips(hub, tenant_id, targets, own_vrf_only=own_agent)
-        # Still scan a device another tenant recorded whose agent has moved
-        # here, so the scan can verify and relocate it.
-        _relocatable = getattr(hub, "nw_relocatable", None)
-        if foreign and callable(_relocatable):
-            foreign -= {str(a or "").strip()
-                        for d in hub.state.system_state.get("global_config", {}).get("nw_devices") or []
-                        if isinstance(d, dict) and _relocatable(d, tenant_id)
-                        for a in [d.get("address")] + list(d.get("alt_addresses") or [])}
+        # Relocation is not authorization to contact a foreign address.
+        foreign = await nw_exclusions.excluded(hub, tenant_id, targets, spoke_id)
         if foreign:
             targets = [t for t in targets if t not in foreign]
-            per_source["other_tenant"] = len(foreign)
+            per_source["excluded"] = len(foreign)
         # Log the targets and sources for troubleshooting.
         logger.info("nw scan tenant=%s targets=%d sources=%s creds=%d cred_ids=%s",
                     tenant_id, len(targets), per_source, len(chosen),
@@ -3169,7 +3191,8 @@ def register(app, hub, ctx):
                     " ".join(sorted(str(t) for t in targets)))
         # No candidates: report that and stop.
         if not targets:
-            return {"status": "ok", "message": "No candidate IPs found for this tenant "
+            return {"status": "ok", "message": f"All {len(foreign)} candidates excluded." if foreign else
+                    "No candidate IPs found for this tenant "
                     "(no DNS/DHCP/NAC rows and no NetBox prefixes tagged to it). Add "
                     "subnets or targets under Network Scan.",
                     "tenant": tenant_id, "targets": 0, "sources": per_source,
@@ -3194,31 +3217,97 @@ def register(app, hub, ctx):
             "try_snmp": bool(saved.get("try_snmp", True)),
             "use_nmap": use_nmap,
             "concurrency": int(saved.get("concurrency") or 32),
-            "crawl": bool(data.get("crawl", saved.get("crawl", False))),
+            # Spoke-side neighbor expansion cannot enforce hub ownership rules.
+            "crawl": not saved.get("crawl_restricted", True) and not foreign
+                     and bool(data.get("crawl", saved.get("crawl", False))),
             "max_targets": cap,
             "max_depth": int(data.get("max_depth") or 2),
         }
-        # Ping every target too: a host that only answers ping is still a
-        # device (NetBox + Zabbix), and a missed reply is what ages it out.
-        alive = await _nw_ping_all(spoke_id, targets)
+        # A caller naming a spoke explicitly keeps the single-agent behavior.
+        distributed = bool(data.get("distributed", saved.get("distributed", False))) \
+            and not data.get("spoke_id")
+        choices = nw_scan_spoke_choices(hub, tenant_id, access.shared_tenant_id()) if distributed else []
+        primary_scope = next((c["scope"] for c in choices if c["spoke_id"] == spoke_id), "")
+        if distributed and not any(c["spoke_id"] == spoke_id and c["connected"] for c in choices):
+            if system:
+                return {"status": "error", "reason": "scan agent no longer belongs to this tenant",
+                        "tenant": tenant_id, "added": [], "identified": []}
+            raise HTTPException(status_code=503, detail="Scan agent no longer belongs to this tenant.")
+        agents = [c["spoke_id"] for c in choices
+                  if c["connected"] and c["scope"] == primary_scope] if distributed else [spoke_id]
+        if not agents:
+            agents = [spoke_id]
+        distributed = distributed and len(agents) > 1
+        # Keep a batch small enough to use all selected agents, even for one subnet.
+        batch_size = min(cap, max(1, (len(targets) + len(agents) - 1) // len(agents))) \
+            if distributed else cap
+        alive = set() if distributed else await _nw_ping_all(tenant_id, spoke_id, targets)
         # Split the targets into batches, a few running at once.
-        batches = [targets[i:i + cap] for i in range(0, len(targets), cap)]
+        batches = [targets[i:i + batch_size] for i in range(0, len(targets), batch_size)]
         sem = asyncio.Semaphore(_NW_SCAN_PARALLEL_BATCHES)
+        agent_locks = {sid: asyncio.Lock() for sid in agents}
 
-        async def _run_batch(batch):
+        async def _run_batch(index, batch):
             """Send one batch to the spoke (limited by the semaphore) and return its unwrapped
             result.
             """
             async with sem:
-                result = await hub.request_response(
-                    spoke_id, "NW_SCAN",
-                    {"targets": batch, "credentials": push_creds, "options": options,
-                     "tenant": tenant_id},
-                    timeout=max(60.0, min(len(batch) * 2.0, 900.0)))
-                return access.unwrap_spoke(result)
+                candidates = [agents[index % len(agents)]]
+                if distributed:
+                    candidates += [sid for sid in agents if sid != candidates[0]]
+                error = None
+                for sid in candidates:
+                    dispatched = False
+                    try:
+                        async with (agent_locks[sid] if distributed else asyncio.Lock()):
+                            if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                                raise RuntimeError("Exclusions changed; restart discovery")
+                            # Recheck the allowlist before each relay, including retries.
+                            def allowed(sid=sid):
+                                """Check that this agent is still connected and tenant-eligible."""
+                                return any(c["spoke_id"] == sid and c["connected"]
+                                           and c["scope"] == primary_scope
+                                           for c in nw_scan_spoke_choices(
+                                               hub, tenant_id, access.shared_tenant_id()))
+
+                            if distributed and not allowed():
+                                raise RuntimeError("scan agent no longer available for this tenant")
+                            batch_alive = set()
+                            if distributed:
+                                for pos in range(0, len(batch), _NW_PING_CHUNK):
+                                    if not allowed():
+                                        raise RuntimeError("scan agent no longer available for this tenant")
+                                    got = await _nw_ping(tenant_id, sid, batch[pos:pos + _NW_PING_CHUNK])
+                                    if got is None:
+                                        raise RuntimeError("scan agent could not complete ping sweep")
+                                    batch_alive.update(got)
+                                if not allowed():
+                                    raise RuntimeError("scan agent no longer available for this tenant")
+                            if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                                raise RuntimeError("Exclusions changed; restart discovery")
+                            dispatched = True
+                            result = access.unwrap_spoke(await hub.request_response(
+                                sid, "NW_SCAN",
+                                {"targets": batch, "credentials": push_creds, "options": options,
+                                 "tenant": tenant_id},
+                                timeout=max(60.0, min(len(batch) * 2.0, 900.0))))
+                            if distributed and not allowed():
+                                raise RuntimeError("scan agent no longer available for this tenant")
+                            if distributed and (not isinstance(result, dict) or
+                                    str(result.get("status", "")).upper() != "SUCCESS"):
+                                raise RuntimeError("scan agent returned an incomplete or failed result")
+                            return sid, batch, batch_alive, result
+                    except Exception as exc:
+                        error = exc
+                        if not distributed:
+                            raise
+                        logger.warning("nw scan tenant=%s agent=%s batch failed: %s", tenant_id, sid, exc)
+                        if dispatched:
+                            raise
+                raise error or RuntimeError("no scan agent available")
 
         # Run every batch; failed batches come back as exceptions.
-        outcomes = await asyncio.gather(*(_run_batch(b) for b in batches),
+        outcomes = await asyncio.gather(*(_run_batch(i, b) for i, b in enumerate(batches)),
                                         return_exceptions=True)
         failed = [o for o in outcomes if isinstance(o, BaseException)]
         # Every batch failed: a scheduled scan reports an error, an interactive one gets a 500.
@@ -3226,12 +3315,19 @@ def register(app, hub, ctx):
             e = failed[0]
             logger.error("nw scan failed (tenant=%s): %s", tenant_id, e)
             warning = None
-            try:
-                warning = await _observe_scan_password(
-                    hub, tenant_id, spoke_id, [], overlaid, rotation_context, scanned_addresses=targets)
-            except Exception:
-                logger.error("Failed NW scan evidence could not be persisted; retaining original scan failure")
-                warning = "Current-password evidence could not be persisted; the scan failed."
+            failed_owners = {spoke_id}
+            failed_owners.update(str(d["spoke_id"]) for d in
+                                 (hub.state.system_state.get("global_config", {}).get("nw_devices") or [])
+                                 if isinstance(d, dict) and d.get("spoke_id")
+                                 and access.same_tenant(d.get("tenant_id"), tenant_id)
+                                 and d.get("address") in targets)
+            for owner in sorted(failed_owners):
+                try:
+                    warning = await _observe_scan_password(
+                        hub, tenant_id, owner, [], overlaid, rotation_context, scanned_addresses=targets) or warning
+                except Exception:
+                    logger.error("Failed NW scan evidence could not be persisted; retaining original scan failure")
+                    warning = "Current-password evidence could not be persisted; the scan failed."
             if system:
                 return {"status": "error", "reason": str(e), "tenant": tenant_id,
                         "added": [], "identified": [], "warnings": [warning] if warning else []}
@@ -3242,7 +3338,20 @@ def register(app, hub, ctx):
                            tenant_id, len(failed), len(outcomes), failed[0])
             per_source["failed_batches"] = len(failed)
         # Successful batch results.
-        scans = [o for o in outcomes if isinstance(o, dict)]
+        completed = [o for o in outcomes if isinstance(o, tuple)]
+        scans = [o[3] for o in completed if isinstance(o[3], dict)]
+        scan_agent_by_ip = {}
+        scan_agent_by_object = {}
+        scanned_targets = set()
+        for sid, batch, batch_alive, result in completed:
+            alive.update(batch_alive)
+            scanned_targets.update(batch)
+            for ip in batch:
+                scan_agent_by_ip[ip] = sid
+            if isinstance(result, dict):
+                for host in (result.get("identified") or []) + (result.get("reachable") or []):
+                    if isinstance(host, dict):
+                        scan_agent_by_object[id(host)] = sid
         # Addresses that answered a probe, plus every address already in the fleet.
         answered = {str(d.get("address") or "").strip() for o in scans
                     for d in (o.get("reachable") or []) + (o.get("identified") or [])}
@@ -3250,6 +3359,7 @@ def register(app, hub, ctx):
                      for d in (hub.state.system_state.get("global_config", {}) or {}).get("nw_devices") or []
                      if isinstance(d, dict) for a in [d.get("address")] + list(d.get("alt_addresses") or [])}
         # Hosts that answered ping but nothing else.
+        alive -= nw_exclusions.denied(hub, tenant_id, alive)
         quiet = [ip for ip in targets if ip in alive and ip not in answered]
         # Results of probing those ping-only hosts.
         pinged = {}
@@ -3261,8 +3371,25 @@ def register(app, hub, ctx):
                                            or (reg.get(ip) or {}).get("profile")))
             try:
                 # Recorded as sightings only: never auto-added or monitored as SNMP.
-                pinged = await _nw_probe_pinged(tenant_id, spoke_id, quiet[:_NW_PINGED_PROBE_MAX],
-                                                bool(saved.get("try_snmp", True)))
+                for sid in agents:
+                    ips = [ip for ip in quiet[:_NW_PINGED_PROBE_MAX]
+                           if scan_agent_by_ip.get(ip, spoke_id) == sid]
+                    if not ips:
+                        continue
+
+                    def validate_probe():
+                        """Recheck authorization after loading probe credentials."""
+                        if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                            raise RuntimeError("Exclusions changed; restart discovery")
+                        if distributed and not any(
+                                c["spoke_id"] == sid and c["connected"] and c["scope"] == primary_scope
+                                for c in nw_scan_spoke_choices(hub, tenant_id, access.shared_tenant_id())):
+                            raise RuntimeError("scan agent no longer available for this tenant")
+
+                    part = await _nw_probe_pinged(tenant_id, sid, ips, bool(saved.get("try_snmp", True)),
+                                                  validate_probe)
+                    for key in ("identified", "reachable"):
+                        pinged.setdefault(key, []).extend(part.get(key) or [])
             except Exception as e:  # noqa: BLE001
                 logger.warning("nw scan tenant=%s ping-only probe failed: %s", tenant_id, e)
         # Every identified device across all batches.
@@ -3278,6 +3405,13 @@ def register(app, hub, ctx):
         # Total hosts scanned.
         scan = {"scanned": sum(int(o.get("scanned") or 0) for o in scans)}
 
+        # Reject unsolicited results before relocation or compliance processing.
+        candidates = set(targets)
+        if options["crawl"]:
+            candidates.update(d.get("address") for d in identified + reachable if d.get("address"))
+        allowed = candidates - await nw_exclusions.excluded(hub, tenant_id, candidates, spoke_id)
+        identified = [d for d in identified if d.get("address") in allowed]
+        reachable = [d for d in reachable if d.get("address") in allowed]
         # The current fleet.
         gc = hub.state.system_state.get("global_config", {})
         devices = gc.get("nw_devices", []) or []
@@ -3290,11 +3424,14 @@ def register(app, hub, ctx):
             data.get("auto_add", saved.get("auto_add", True)))
         # Moved devices, previews of moves, and the spokes they moved from.
         moved, move_preview, from_spokes = [], [], set()
+        move_candidates = []
+        changed_spokes = set()
         _scan_creds = {c.get("id"): c for c in chosen}
         _finder = getattr(hub, "nw_find_relocation", None)
         # Check each identified device for a record under another tenant that should move here.
         for dev in (identified if callable(_finder) else []):
-            hit = _finder(devices, tenant_id, spoke_id, dev.get("address"),
+            found_sid = scan_agent_by_object.get(id(dev), spoke_id)
+            hit = _finder(devices, tenant_id, found_sid, dev.get("address"),
                                          dev.get("hostname"), str(dev.get("object_type") or ""))
             if not hit:
                 continue
@@ -3305,25 +3442,40 @@ def register(app, hub, ctx):
                                      "address": d.get("address"), "from_tenant": d.get("tenant_id"),
                                      "to_tenant": tenant_id, "evidence": evidence})
                 continue
-            # Move the record to this tenant and this spoke.
+            # Defer mutation until the asynchronous tenant checks finish.
+            if not any(candidate[0] is d for candidate in move_candidates):
+                move_candidates.append((d, found_sid, evidence, _scan_creds.get(dev.get("credential_id")),
+                                        str(dev.get("address") or "").strip()))
+        # Recheck ownership after a long running scan.
+        pinged_hosts = (pinged.get("identified") or []) + (pinged.get("reachable") or [])
+        pinged_hosts = [d for d in pinged_hosts if d.get("address") in allowed]
+        foreign = await access.foreign_tenant_ips(hub, tenant_id, {
+            str(d.get("address") or "").strip() for d in identified + reachable + pinged_hosts},
+            own_vrf_only=own_agent)
+        if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+            if system:
+                return {"status": "error", "reason": "exclusions changed; restart discovery",
+                        "tenant": tenant_id, "added": [], "identified": []}
+            raise HTTPException(status_code=503, detail="Exclusions changed; restart discovery.")
+        if distributed:
+            current = {c["spoke_id"] for c in nw_scan_spoke_choices(
+                hub, tenant_id, access.shared_tenant_id())
+                if c["connected"] and c["scope"] == primary_scope}
+            if any(sid not in current for sid, _, _, _ in completed):
+                if system:
+                    return {"status": "error", "reason": "scan agent changed tenant or went offline",
+                            "tenant": tenant_id, "added": [], "identified": []}
+                raise HTTPException(status_code=503, detail="Scan agent changed tenant or went offline.")
+        for d, found_sid, evidence, cred, address in move_candidates:
+            if address in foreign:
+                continue
             from_spokes.add(str(d.get("spoke_id") or ""))
-            moved.append(hub.nw_relocate_device(d, tenant_id, spoke_id, evidence,
-                                                _scan_creds.get(dev.get("credential_id"))))
-        # Every address of the moved devices.
-        moved_addrs = {str(a or "").strip() for m in moved for d in devices
-                       if isinstance(d, dict) and d.get("id") == m["id"]
-                       for a in [d.get("address")] + list(d.get("alt_addresses") or [])}
+            moved.append(hub.nw_relocate_device(d, tenant_id, found_sid, evidence, cred))
+            changed_spokes.add(found_sid)
         if moved or move_preview:
             logger.info("nw scan tenant=%s relocated from other tenants: %s%s", tenant_id,
                         [(m["name"], m["address"], m["from_tenant"], "+".join(m["evidence"])) for m in moved],
                         f" (preview: {len(move_preview)})" if move_preview else "")
-        # LLDP crawling can reach past the targets: never add an address NetBox
-        # assigns to another tenant (a just-relocated device is still recorded
-        # there until its next NetBox push).
-        pinged_hosts = (pinged.get("identified") or []) + (pinged.get("reachable") or [])
-        foreign = await access.foreign_tenant_ips(hub, tenant_id, {
-            str(d.get("address") or "").strip() for d in identified + reachable + pinged_hosts},
-            own_vrf_only=own_agent) - moved_addrs
         identified = [d for d in identified if str(d.get("address") or "").strip() not in foreign]
         reachable = [d for d in reachable if str(d.get("address") or "").strip() not in foreign]
         # Name the hosts that got no SNMP answer from any community, so "found
@@ -3400,13 +3552,14 @@ def register(app, hub, ctx):
                     alts = set(same.get("alt_addresses") or []) | {addr}
                     # The primary was scanned and is silent while this address
                     # answers (DHCP moved the management IP): make it the primary.
-                    if old_primary in targets and old_primary not in alive and addr in alive:
+                    if old_primary in scanned_targets and old_primary not in alive and addr in alive:
                         same["address"] = addr
                         alts = (alts | {old_primary}) - {addr}
                         logger.info("nw scan tenant=%s %s: address %s is silent, now %s",
                                     tenant_id, same.get("id"), old_primary, addr)
                     same["alt_addresses"] = sorted(alts)
                     alt_added = True
+                    changed_spokes.add(str(same.get("spoke_id") or spoke_id))
                 continue
             # The credential set that worked (else the first chosen one), and a summary of the
             # device.
@@ -3440,7 +3593,7 @@ def register(app, hub, ctx):
                 "transport": (dev.get("method") if dev.get("method") in ("ssh", "snmp") else "auto"),
                 "username": scan_users.get(cred_set.get("id")) or cred_set.get("username") or cred_set.get("user") or "",
                 "tenant_id": tenant_id,
-                "spoke_id": spoke_id,
+                "spoke_id": scan_agent_by_object.get(id(dev), spoke_id),
                 "source": "scanned",
             }
             # Link the credential set's vault entry.
@@ -3451,6 +3604,7 @@ def register(app, hub, ctx):
             devices.append(new_dev)
             known.add(addr)
             added.append(new_dev)
+            changed_spokes.add(new_dev["spoke_id"])
 
         # Save any new devices or addresses and push the fleet to the spoke.
         if added or alt_added:
@@ -3464,11 +3618,12 @@ def register(app, hub, ctx):
             hub.state._mark_dirty()
             if not (added or alt_added):
                 await _nw_push_fleet(hub, spoke_id)
-            for old_sid in from_spokes - {spoke_id, ""}:
-                try:
-                    await _nw_push_fleet(hub, old_sid)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("nw scan: re-push to former agent %s failed: %s", old_sid, e)
+            changed_spokes.update(from_spokes)
+        for changed_sid in changed_spokes - {spoke_id, ""}:
+            try:
+                await _nw_push_fleet(hub, changed_sid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("nw scan: re-push to agent %s failed: %s", changed_sid, e)
 
         # Hosts that answered SNMP but aren't an auto-addable platform (e.g. TOR
         # switches) are still monitorable: hand them to the monitoring sync.
@@ -3501,8 +3656,8 @@ def register(app, hub, ctx):
         # Record every host that answered (not for preview scans).
         if not data.get("dry_run"):
             await _nw_note_responders(
-                tenant_id, identified + reachable + (pinged.get("reachable") or [])
-                + (pinged.get("identified") or []) + [{"address": ip} for ip in sorted(alive)],
+                tenant_id, identified + reachable + [d for d in pinged_hosts if d.get("address") not in foreign]
+                + [{"address": ip} for ip in sorted((alive & allowed) - foreign)],
                 known)
 
         # Also backfill any device on THIS spoke that was auto-added by a scan
@@ -3514,7 +3669,9 @@ def register(app, hub, ctx):
         # them without waiting on the autonomous per-device cadence (3-9h,
         # reset by any spoke reconnect) or a manual "Poll Now".
         stale_ids = [d["id"] for d in devices
-                     if isinstance(d, dict) and d.get("spoke_id") == spoke_id
+                     if isinstance(d, dict) and (d.get("spoke_id") == spoke_id
+                                                 or d.get("spoke_id") in agents)
+                     and d.get("address") in allowed and d.get("address") not in foreign
                      and d.get("id") and d.get("id") not in {a["id"] for a in added}
                      and str(d.get("name") or "").strip()
                      == str(d.get("address") or "").strip()]
@@ -3524,21 +3681,48 @@ def register(app, hub, ctx):
             _nw_spawn_refresh(f"discovery-poll:{poll_ids[0]}",
                               lambda: _nw_poll_discovered(hub, poll_ids))
 
-        # Password evidence uses only hub-held candidates and the pre-scan tenant/identity binding.
-        warning = await _observe_scan_password(
-            hub, tenant_id, spoke_id, identified + reachable, overlaid, rotation_context,
-            added_ids={device["id"] for device in added}, scanned_addresses=targets)
+        # Evidence may only be credited to the agent that actually made the observation.
+        evidence_targets = {ip for ip in targets if ip in allowed and ip not in foreign}
+        evidence_spokes = {sid for sid, _, _, _ in completed}
+        evidence_spokes.update(str(d["spoke_id"]) for d in devices
+                               if isinstance(d, dict) and d.get("spoke_id")
+                               and access.same_tenant(d.get("tenant_id"), tenant_id)
+                               and d.get("address") in evidence_targets)
+        warnings = []
+        evidence_error = None
+        for evidence_sid in sorted(evidence_spokes):
+            evidence_results = [d for d in identified + reachable
+                                if scan_agent_by_object.get(id(d), spoke_id) == evidence_sid]
+            try:
+                warning = await _observe_scan_password(
+                    hub, tenant_id, evidence_sid, evidence_results, overlaid, rotation_context,
+                    added_ids={device["id"] for device in added}, scanned_addresses=evidence_targets)
+            except Exception as exc:
+                evidence_error = evidence_error or exc
+                continue
+            if warning and warning not in warnings:
+                warnings.append(warning)
+        if evidence_error:
+            raise evidence_error
+        warning = "; ".join(warnings)
         # The full scan result.
         return {
-            "status": "partial" if warning else "ok",
+            "status": "partial" if warning or (distributed and failed) else "ok",
             "warnings": [warning] if warning else [],
             **({"credential_evidence": "unavailable"} if warning else {}),
+            "reason": f"{len(failed)} scan batch(es) failed" if distributed and failed else "",
             "tenant": tenant_id,
             "spoke_id": spoke_id,
             "targets": len(targets),
             "sources": per_source,
             "scanned": scan["scanned"],
             "batches": len(batches),
+            "distributed": distributed,
+            "scan_agents": [
+                {"name": c["name"] if c["name"] != c["spoke_id"] else "Unnamed agent",
+                 "batches": sum(1 for o in completed if o[0] == c["spoke_id"])}
+                for c in choices if c["spoke_id"] in agents
+            ],
             "identified": identified,
             "reachable": reachable,
             "discovery_only": discovery_only,
@@ -3679,6 +3863,9 @@ def register(app, hub, ctx):
         if st.get("last_ip"):
             start = sweep_resume_cursor(ranges, st["last_ip"])
         batch, cursor, total = sweep_take(ranges, start, _NW_SWEEP_BATCH, skip=frozenset(covered))
+        wrapped = cursor == 0 and bool(batch)
+        blocked = await nw_exclusions.excluded(hub, tid, batch, spoke_id)
+        batch = [ip for ip in batch if ip not in blocked]
         started = time.time()
         # Probe options for the sweep.
         options = {"tcp_ports": list(_NW_SWEEP_PORTS), "try_snmp": True, "use_nmap": False,
@@ -3689,13 +3876,14 @@ def register(app, hub, ctx):
         # rather than port-probing thousands of hosts.
         alive = []
         for i in range(0, len(batch), _NW_PING_CHUNK):
-            got = await _nw_ping(spoke_id, batch[i:i + _NW_PING_CHUNK])
+            got = await _nw_ping(tid, spoke_id, batch[i:i + _NW_PING_CHUNK])
             if got is None:
                 raise RuntimeError("nw spoke ping sweep failed (spoke busy, or too old for NW_PING_SWEEP)")
             alive += got
         # When most of the batch answers (e.g. a proxy-ARP network), probe at most
         # _NW_PINGED_PROBE_MAX hosts and resume after the last one probed.
-        alive.sort(key=lambda ip: int(ipaddress.IPv4Address(ip)))
+        denied = nw_exclusions.denied(hub, tid, alive)
+        alive = sorted((ip for ip in alive if ip not in denied), key=lambda ip: int(ipaddress.IPv4Address(ip)))
         if len(alive) > _NW_PINGED_PROBE_MAX:
             alive = alive[:_NW_PINGED_PROBE_MAX]
             stop = int(ipaddress.IPv4Address(alive[-1]))
@@ -3719,7 +3907,9 @@ def register(app, hub, ctx):
         foreign = await access.foreign_tenant_ips(
             hub, tid, set(found) | {str(h.get("address") or "").strip() for h in heard},
             own_vrf_only=bool(owner) and access.tenant_in(owner, tid))
-        heard = [h for h in heard if str(h.get("address") or "").strip() not in foreign]
+        foreign |= nw_exclusions.denied(hub, tid, set(found) | set(alive))
+        allowed = set(alive) - foreign
+        heard = [h for h in heard if h.get("address") in allowed]
         found = {ip: d for ip, d in found.items() if ip not in foreign}
         # Merge what answered into the discovered list, keyed by address.
         for r in heard:
@@ -3738,7 +3928,7 @@ def register(app, hub, ctx):
         # Record the responders.
         await _nw_note_responders(tid, heard, fleet)
         # Save progress, counting a completed pass when the cursor wraps.
-        wrapped = cursor == 0 and bool(batch)
+        wrapped = wrapped and cursor == 0
         # Average gap between batches (for the ETA); gaps over 6h are downtime, not pace.
         gap = now - float(st.get("last_ok_at") or 0)
         avg = float(st.get("avg_interval_s") or 0)
@@ -3764,23 +3954,28 @@ def register(app, hub, ctx):
                  "snmp_community": c.get("snmp_community")}
                 for c in sets if c.get("snmp_community")]
 
-    async def _nw_ping(spoke_id, targets):
+    async def _nw_ping(tid, spoke_id, targets):
         """IPs from ``targets`` that answer a ping on the nw spoke, or None when
         the spoke can't ping (older spoke without NW_PING_SWEEP)."""
-        # Ask the spoke to ping the targets.
+        # A tenant may have saved exclusions during a previous request.
+        denied = nw_exclusions.denied(hub, tid, targets)
+        targets = [ip for ip in targets if ip not in denied]
+        if not targets:
+            return []
         res = access.unwrap_spoke(await hub.request_response(
             spoke_id, "NW_PING_SWEEP", {"targets": targets}, timeout=300.0)) or {}
         if str(res.get("status", "")).upper() != "SUCCESS":
             return None
-        return list(res.get("alive") or [])
+        sent = set(targets)
+        return [ip for ip in res.get("alive") or [] if ip in sent]
 
-    async def _nw_ping_all(spoke_id, targets):
+    async def _nw_ping_all(tid, spoke_id, targets):
         """Set of ``targets`` answering ping (empty when the spoke can't ping)."""
         # Ping the targets in chunks; stop at the first chunk the spoke cannot ping.
         alive = set()
         for i in range(0, len(targets), _NW_PING_CHUNK):
             try:
-                got = await _nw_ping(spoke_id, targets[i:i + _NW_PING_CHUNK])
+                got = await _nw_ping(tid, spoke_id, targets[i:i + _NW_PING_CHUNK])
             except Exception as e:  # noqa: BLE001
                 logger.warning("nw ping spoke=%s failed: %s", spoke_id, e)
                 got = None
@@ -3789,16 +3984,19 @@ def register(app, hub, ctx):
             alive.update(got)
         return alive
 
-    async def _nw_probe_pinged(tid, spoke_id, ips, snmp=True):
+    async def _nw_probe_pinged(tid, spoke_id, ips, snmp=True, validate=None):
         """NW_SCAN of hosts known to answer ping: sweep ports + SNMP + profile."""
         # Probe options: the sweep ports, plus SNMP if asked.
         options = {"tcp_ports": list(_NW_SWEEP_PORTS), "try_snmp": snmp, "use_nmap": False,
                    "concurrency": 32, "crawl": False, "max_targets": len(ips),
                    "max_depth": 1, "pinged": True}
         # Run the scan on the spoke and return its unwrapped result.
+        credentials = await _nw_snmp_creds(tid) if snmp else []
+        if validate:
+            validate()
         return access.unwrap_spoke(await hub.request_response(
             spoke_id, "NW_SCAN", {"targets": ips,
-                                  "credentials": await _nw_snmp_creds(tid) if snmp else [],
+                                  "credentials": credentials,
                                   "options": options, "tenant": tid},
             timeout=600.0)) or {}
 
@@ -3825,6 +4023,7 @@ def register(app, hub, ctx):
         while _NW_SEEN_PENDING.get(tid):
             # Take everything pending and push the matching registry entries.
             ips = _NW_SEEN_PENDING.pop(tid)
+            ips -= nw_exclusions.hidden(hub, tid, ips)
             reg = _seen_registry(tid)
             # Skip hosts NetBox already has as they are now and refreshed recently.
             due = nw_seen_hosts.due_for_push(reg, ips, time.time())
@@ -3911,9 +4110,12 @@ def register(app, hub, ctx):
         for b in blocks:
             gateways[str(b[1])] = b
             gateways[str(b[254])] = b
+        blocked = await nw_exclusions.excluded(hub, tid, list(gateways), spoke_id)
+        gateways = {ip: block for ip, block in gateways.items() if ip not in blocked}
+        blocks = set(gateways.values())
         # Ping them; failure or a spoke without ping support is recorded as an error.
         try:
-            alive = await _nw_ping(spoke_id, list(gateways)) if gateways else []
+            alive = await _nw_ping(tid, spoke_id, list(gateways)) if gateways else []
         except Exception as e:
             alive, err = None, str(e)
         else:
@@ -3924,8 +4126,10 @@ def register(app, hub, ctx):
             return {"status": "error", "reason": err}
         # Blocks that answered, with the first gateway that did.
         found = {}
+        denied = nw_exclusions.denied(hub, tid, alive)
         for ip in alive:
-            found.setdefault(gateways[ip], ip)
+            if ip not in denied:
+                found.setdefault(gateways[ip], ip)
         if len(blocks) >= 32 and len(found) == len(blocks):
             # Every gateway answering is a device replying for any address,
             # not real subnets — don't flood NetBox.
@@ -3972,7 +4176,14 @@ def register(app, hub, ctx):
         known = {str((d or {}).get("address", "")).strip()
                  for d in ((hub.state.system_state.get("global_config", {}) or {}).get("nw_devices") or [])
                  if isinstance(d, dict)}
-        st["found"] = sum(1 for d in st.pop("discovered", None) or [] if d.get("address") not in known)
+        seen = ((hub.state.system_state.get("global_config", {}) or {}).get("nw_seen_hosts") or {}).get(tid) or {}
+        discovered = st.pop("discovered", None) or []
+        gateway = dict(_gw_state(hub, tid))
+        history = gateway.get("found") or []
+        hidden = nw_exclusions.hidden(hub, tid, set(seen) | {d.get("address") for d in discovered}
+                                      | {d.get("gateway") for d in history})
+        known.update(hidden)
+        st["found"] = sum(1 for d in discovered if d.get("address") not in known)
         st["enabled"] = _sweep_enabled(hub, tid)
         # Health, and how long the rest of the cycle should take at the current pace.
         now = time.time()
@@ -3984,9 +4195,10 @@ def register(app, hub, ctx):
         st["eta_s"] = (round(left / _NW_SWEEP_BATCH * st["avg_interval_s"])
                        if st.get("avg_interval_s") and st.get("total") else None)
         st["tenant"] = tid
-        st["gateway"] = dict(_gw_state(hub, tid))
+        gateway["found"] = [d for d in history if d.get("gateway") not in hidden]
+        st["gateway"] = gateway
         st["unidentified"] = nw_seen_hosts.unidentified(
-            ((hub.state.system_state.get("global_config", {}) or {}).get("nw_seen_hosts") or {}).get(tid) or {})
+            {ip: row for ip, row in seen.items() if ip not in hidden})
         return st
 
     @app.post("/api/nw/sweep")
@@ -4035,6 +4247,40 @@ def register(app, hub, ctx):
     # Expose the scheduled scan, fleet push and schedule reader to the hub.
     hub.run_nw_scheduled_scan = _run_nw_scheduled_scan
     hub.nw_push_fleet = lambda sid: _nw_push_fleet(hub, sid)
+
+    async def _nw_refresh_current_credentials(tenant):
+        """Queue current device passwords only to the owning tenant's NW spokes."""
+        devices = [device for device in hub.state.get_global_config().get("nw_devices", []) or []
+                   if isinstance(device, dict) and access.same_tenant(device.get("tenant_id"), tenant)
+                   and isinstance(device.get("vault_credential"), dict)
+                   and device["vault_credential"].get("source") == "current_password"]
+        # Scan credential sets already resolve the live source at each scan.
+        if not devices:
+            return {"status": "queued", "spokes": 0}
+        device_ids = {id(device) for device in devices}
+        slices = {}
+        for sid in hub.get_all_spokes_by_type("nw") or []:
+            owner = access.nw_spoke_tenant(hub, sid)
+            if not access.same_tenant(owner, tenant):
+                continue
+            included = {id(device) for device in _nw_devices_for_spoke(hub, sid)
+                        if id(device) in device_ids
+                        and instance_vault.allow_current_on_spoke(device, owner)}
+            if included:
+                slices[hub._primary_key(sid)] = included
+        queued = set()
+        for sid in slices:
+            try:
+                if await _nw_push_fleet(hub, sid):
+                    queued.add(hub._primary_key(sid))
+            except Exception as error:  # noqa: BLE001 -- never expose credential-bearing errors
+                logger.warning("NW current credential refresh failed for %r (%s)",
+                               sid, type(error).__name__)
+        covered = set().union(*(slices[sid] for sid in queued))
+        complete = covered == device_ids and len(queued) == len(slices)
+        return {"status": "queued" if complete else "pending", "spokes": len(queued)}
+
+    hub.nw_refresh_current_credentials = _nw_refresh_current_credentials
     hub.nw_scan_schedule_for_tenant = lambda tid: _nw_scan_schedule(hub, tid)
 
     @app.post("/setup/nw-scan/run")
