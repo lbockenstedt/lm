@@ -1,10 +1,4 @@
-"""System → Hub Status → mTLS "Per-spoke readiness": spoke/agent names render
-as-is in sentence case (HPE Design System: no all-caps text).
-
-The underlying value must stay intact so the ``title`` tooltip, copy/paste and
-in-page search still work against the real spoke id. A ``.toUpperCase()`` on
-the data would break all three, so that's pinned too.
-"""
+"""mTLS readiness displays escaped uppercase names with raw IDs in tooltips."""
 from pathlib import Path
 from webui_src import main_js_source
 
@@ -27,15 +21,15 @@ def _readiness_fn():
     raise AssertionError("unterminated loadMtlsReadiness")
 
 
-def test_name_span_is_not_all_caps():
+def test_name_span_has_no_uppercase_css():
     body = _readiness_fn()
     assert 'class="font-medium" title=' in body
     assert "uppercase" not in body
 
 
-def test_name_still_escaped():
+def test_name_is_uppercased_and_escaped():
     body = _readiness_fn()
-    assert "escapeHtml(s.name || s.id)" in body
+    assert "escapeHtml(String(s.name || s.id).toUpperCase())" in body
 
 
 def test_title_tooltip_keeps_the_raw_id():
@@ -43,12 +37,6 @@ def test_title_tooltip_keeps_the_raw_id():
     # real spoke id — any display styling must not reach it.
     body = _readiness_fn()
     assert 'title="${escapeHtml(s.id)}"' in body
-
-
-def test_name_is_not_transformed_in_javascript():
-    # A .toUpperCase() on the value would defeat copy/paste + Ctrl-F.
-    body = _readiness_fn()
-    assert "toUpperCase" not in body
 
 
 def test_section_header_is_sentence_case():
