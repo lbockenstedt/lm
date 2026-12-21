@@ -17,6 +17,7 @@ import os
 import types
 
 import pytest
+from fastapi import HTTPException
 
 _CONSOLE = os.path.join(os.path.dirname(__file__), "..", "src", "routes", "console.py")
 _WANTED = {"_console_seed_credentials", "_console_mark_seeded",
@@ -31,6 +32,7 @@ def _load_seed_helpers(creds):
     src = open(_CONSOLE).read()
     tree = ast.parse(src)
     ns = {"getattr": getattr,
+          "HTTPException": HTTPException,
           "asyncio": asyncio,
           "_console_load_credentials": lambda hub: creds,
           "logger": types.SimpleNamespace(warning=lambda *a, **k: None,
@@ -45,6 +47,7 @@ class _Hub:
     def __init__(self, seeded=None):
         self._console_creds_seeded = set(seeded or [])
         self.pushed = []  # (sid, cmd, data)
+        self.state = types.SimpleNamespace(system_state={"global_config": {}})
 
     async def send_to_spoke_command(self, sid, cmd, data):
         self.pushed.append((sid, cmd, data))

@@ -4,6 +4,7 @@ The Key Vault broker is replaced by an in-memory dict so the crypto/metadata
 logic is exercised without any Azure calls.
 """
 import asyncio
+import copy
 
 import pytest
 
@@ -60,6 +61,37 @@ def test_psk_too_short_rejected(hub):
 def test_put_requires_psk(hub):
     with pytest.raises(cv.CredVaultError):
         run(cv.put_secret(hub, "t1", "he", {"user": "a"}, psk="nope"))
+
+
+@pytest.mark.parametrize("mode", ["hub", "psk"])
+def test_description_edit_preserves_secret_and_all_credential_dates(hub, mode):
+    """Metadata edits never replace encrypted values or move credential timestamps."""
+    run(cv.set_bucket_psk(hub, "t1", "hunter2pass"))
+    run(cv.put_secret(hub, "t1", "login", {"username": "operator", "password": "test-only"},
+                      mode=mode, psk="hunter2pass", description="Before"))
+    before = copy.deepcopy(cv._meta(hub)["secrets"]["t1"]["login"])
+    ciphertext = dict(hub._kv_store)
+    result = run(cv.update_description(
+        hub, "t1", "login", "After", psk="hunter2pass", actor="tenant-admin"))
+    after = copy.deepcopy(cv._meta(hub)["secrets"]["t1"]["login"])
+    assert result == {"bucket": "t1", "name": "login", "description": "After"}
+    assert after.pop("description_updated_by") == "tenant-admin"
+    assert after.pop("description_updated_at")
+    after["description"] = "Before"
+    assert after == before
+    assert hub._kv_store == ciphertext
+
+
+def test_description_edit_rejects_wrong_psk_and_missing_secret(hub):
+    """Failures leave metadata unchanged and never create a secret."""
+    run(cv.set_bucket_psk(hub, "t1", "hunter2pass"))
+    run(cv.put_secret(hub, "t1", "login", {"password": "test-only"}, psk="hunter2pass"))
+    before = copy.deepcopy(cv._meta(hub))
+    with pytest.raises(cv.CredVaultError):
+        run(cv.update_description(hub, "t1", "login", "After", psk="wrong"))
+    with pytest.raises(cv.CredVaultError):
+        run(cv.update_description(hub, "t1", "missing", "After", psk="hunter2pass"))
+    assert cv._meta(hub) == before
 
 
 def test_automation_get_caches_cloud_reads_and_update_misses(hub):
