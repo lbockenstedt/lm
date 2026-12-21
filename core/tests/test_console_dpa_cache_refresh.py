@@ -44,7 +44,8 @@ class _DpaHub(_Hub):
             self.payloads.append(payload)
             self.dpa_on = bool(payload.get("enabled"))
             self.credential = payload.get("vault_credential", self.credential)
-            return {"payload": {"data": {"status": "SUCCESS", "config": {}, "runtime": {}}}}
+            return {"payload": {"data": {"status": "SUCCESS", "config": {
+                "vault_credential": self.credential}, "runtime": {}}}}
         if cmd == "CONSOLE_SET_DPA_PORT":
             return {"payload": {"data": {"status": "SUCCESS", "port": payload.get("port")}}}
         dpa = {"host": "10.0.0.5", "ssh_port": 3002, "proto": "ssh"} if self.dpa_on else None
@@ -191,3 +192,28 @@ def test_disabled_dpa_rejects_credential_change_but_can_be_disabled_on_old_spoke
     assert r.status_code == 400
     assert not hub.payloads
     assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": False}).status_code == 200
+
+
+def test_dpa_responses_hide_former_tenant_reference(monkeypatch):
+    monkeypatch.setattr(console, "access", _TaAccess)
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "dxp"}
+    hub.credential = {"bucket": "other", "name": "former-secret"}
+    hub.state.system_state = {}
+    ctx = _ctx()
+    ctx._is_admin = lambda sess: False
+    ctx._is_tenant_admin = lambda sess: True
+    ctx._session_user = lambda request: {"user": {"tenant_id": "dxp", "tenants": ["dxp"]}}
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    c = TestClient(app)
+    for response in (
+        c.get("/api/console/dpa?spoke_id=c1"),
+        c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": False}),
+    ):
+        assert response.status_code == 200
+        assert response.json()["config"]["vault_credential"] is None
+        assert "former-secret" not in response.text
+    hub.credential = {"bucket": "dxp", "name": "current-secret"}
+    assert c.get("/api/console/dpa?spoke_id=c1").json()["config"]["vault_credential"] == hub.credential
