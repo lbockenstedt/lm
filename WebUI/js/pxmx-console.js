@@ -3558,14 +3558,14 @@ async function _consoleDpaLoad(spokeId) {
 
     const poolRoot = modal.querySelector('#dpa-scoped-pool');
     poolRoot.replaceChildren();
-    if (isAdmin() && data.shared_pool_owner && data.scoped_pool_supported && data.scoped) {
+    if (isAdmin() && data.shared_pool_owner && data.scoped_pool_supported) {
       if (!lmViews.consoleDpaPool) throw new Error('Shared pool controls unavailable; reload the page');
       lmViews.consoleDpaPool(poolRoot, modal, {
         credential: () => _vaultCredMissing('dpa-pool-credential') ? null : _collectVaultCred('dpa-pool-credential'),
         updateSelection: _consoleDpaScopedSelection, toast: showToast, confirm: showConfirmToast,
         refreshPorts: loadConsoleData, reload: _consoleDpaLoad,
       });
-      await _fillVaultCredSelect('dpa-pool-credential', data.scoped.pool_credential, {required: true, always: true});
+      await _fillVaultCredSelect('dpa-pool-credential', data.scoped?.pool_credential, {required: true, always: true});
       if (document.getElementById('console-dpa-modal') !== modal) return;
     }
 

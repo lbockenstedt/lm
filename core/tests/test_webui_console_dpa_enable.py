@@ -104,7 +104,7 @@ def test_shared_pool_actions_send_only_vault_references():
     const lmViews = {};
     let actions, sent, reloads = 0, confirmed = 0;
     const root = {innerHTML: '', querySelectorAll: () => [{}, {}]};
-    const modal = {_dpaReady: true, _dpaGeneration: 7,
+    const modal = {_dpaReady: true, _dpaScoped: true, _dpaGeneration: 7,
       querySelector: () => ({value: 'console-1'})};
     const document = {getElementById: () => modal};
     const fetch = async (url, init) => {

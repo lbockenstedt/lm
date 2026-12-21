@@ -333,6 +333,53 @@ def test_clear_shared_pool_disables_dpa_only_after_bindings_are_removed(monkeypa
     assert sp._dpa_cfg.effective()["enabled"] is False
 
 
+def test_initial_shared_pool_retires_legacy_global_password(monkeypatch, tmp_path):
+    """Switching to scoped mode cannot reuse the old console-wide password."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    ok, _ = sp._dpa_cfg.update({"enabled": True, "password": "global-password",
+                                 "vault_credential": {"bucket": "__admin__", "name": "old"}})
+    assert ok
+    monkeypatch.setattr(sp, "_ensure_dpa_task", lambda: None)
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+
+    async def run():
+        body = {"expected_generation": None, "tenant_id": "shared",
+                "vault_credential": {"bucket": "__admin__", "name": "pool"}}
+        denied = await sp.handle_command("CONSOLE_CONFIGURE_SCOPED_POOL", {**body, "password": "global-password"})
+        assert denied["status"] == "ERROR" and sp._dpa_scoped_state() is None
+        return await sp.handle_command("CONSOLE_CONFIGURE_SCOPED_POOL", {**body, "password": "fresh-password"})
+
+    result = asyncio.run(run())
+    assert result["status"] == "SUCCESS"
+    assert result["scoped"]["phase"] == "active" and result["scoped"]["bindings"] == {}
+    assert sp._dpa_cfg.effective()["password_hash"] == ""
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="not previously used"):
+        sp._dpa_scope_store.validate_binding("p1", "hardware", "tenant",
+            {"bucket": "tenant", "name": "dpa"}, "global-password")
+
+
+def test_initial_shared_pool_enables_scoped_dpa_without_port_bindings(monkeypatch, tmp_path):
+    """The first pool password enables scoped DPA even before a tenant is bound."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_ensure_dpa_task", lambda: None)
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+    result = asyncio.run(sp.handle_command("CONSOLE_CONFIGURE_SCOPED_POOL", {
+        "expected_generation": None, "tenant_id": "shared",
+        "vault_credential": {"bucket": "__admin__", "name": "pool"}, "password": "pool-password",
+    }))
+    assert result["status"] == "SUCCESS"
+    assert sp._dpa_cfg.effective()["enabled"] is True
+    assert result["scoped"]["bindings"] == {}
+
+
 def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
     """Only each port's tenant password works; global credentials never apply."""
     sp = _make_spoke(monkeypatch, tmp_path)

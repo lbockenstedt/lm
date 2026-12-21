@@ -82,7 +82,8 @@ class _DpaHub(_Hub):
             return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
         if cmd == "CONSOLE_CONFIGURE_SCOPED_POOL":
             self.payloads.append(payload)
-            self.scoped = {**self.scoped, "generation": payload["expected_generation"] + 3,
+            self.scoped = {**(self.scoped or {"phase": "active", "bindings": {}}),
+                           "generation": (payload["expected_generation"] or 0) + 3,
                            "pool_tenant": payload["tenant_id"], "pool_credential": payload["vault_credential"]}
             return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
         if cmd == "CONSOLE_CLEAR_SCOPED_POOL":
@@ -232,6 +233,19 @@ def test_scoped_pool_guard_is_forgotten_only_after_safe_retirement(monkeypatch):
     hub.scoped["bindings"] = {}
     assert client.post("/api/console/dpa-scoped/pool/clear", json=body).status_code == 200
     assert guard.tenants("c1") == []
+
+
+def test_scoped_pool_can_bootstrap_before_any_tenant_binding(monkeypatch):
+    """The pool can be set before the first scoped port exists."""
+    monkeypatch.setattr(_FakeAccess, "tenant_is_shared", staticmethod(lambda tenant: tenant == "shared"))
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "shared"}
+    hub.scoped_pool_supported = True
+    response = _client(hub).post("/api/console/dpa-scoped/pool", json={
+        "spoke_id": "c1", "generation": None, "vault_credential": {"bucket": "__admin__", "name": "pool"},
+    })
+    assert response.status_code == 200
+    assert hub.payloads[-1]["expected_generation"] is None
 
 
 def test_failed_scoped_bind_remains_registered_until_spoke_fences_it():

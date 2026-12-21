@@ -19,6 +19,8 @@ lmViews.consoleDpaPool = (root, modal, hooks) => {
         if (!modal._dpaReady) return;
         const spoke = modal.querySelector('#dpa-spoke').value;
         if (clear && !await hooks.confirm('Clear the shared pool password and disable DPA?')) return;
+        if (!clear && !modal._dpaScoped && !await hooks.confirm(
+            'Switch this console to scoped SSH DPA? Existing DPA sessions will disconnect and the console-wide password, keys and Telnet will be disabled.')) return;
         const ref = clear ? null : hooks.credential();
         if (!clear && !ref) return;
         const body = {spoke_id: spoke, generation: modal._dpaGeneration};

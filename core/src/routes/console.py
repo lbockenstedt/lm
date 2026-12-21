@@ -2134,7 +2134,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=400, detail="Select a password from the Credential Vault")
         sid = _console_dpa_spoke(hub, body)
         generation = body.get("generation")
-        if not sid or type(generation) is not int:
+        if not sid or "generation" not in body or (generation is not None and type(generation) is not int):
             raise HTTPException(status_code=400, detail="Console and scoped DPA generation are required")
         owner = hub.state.get_spoke_tenant(sid)
         if not owner or not access.tenant_is_shared(owner) or hub.state.get_tenant(owner) is None:
@@ -2148,7 +2148,9 @@ def register(app, hub, ctx):
         if current.get("scoped_pool_supported") is not True:
             raise HTTPException(status_code=409, detail="Update the console spoke before configuring the pool")
         scope = current.get("scoped")
-        if not isinstance(scope, dict) or scope.get("generation") != generation:
+        if scope is not None and not isinstance(scope, dict):
+            raise HTTPException(status_code=502, detail="Invalid shared DPA state")
+        if (scope.get("generation") if isinstance(scope, dict) else None) != generation:
             raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
         import instance_vault
         record = {"vault_credential": ref}

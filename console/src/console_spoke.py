@@ -2056,21 +2056,32 @@ class ConsoleSpoke(BaseSpoke):
         """Configure the parent pool without exposing its Vault password."""
         async with self._dpa_lock():
             state = self._dpa_scoped_state()
-            if not state or "generation" not in state or data.get("expected_generation") != state["generation"]:
+            if state is not None and "generation" not in state:
+                return {"status": "ERROR", "message": "Scoped DPA state is missing"}
+            current = state["generation"] if state else None
+            if data.get("expected_generation") != current:
                 return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
             tenant, ref, password = data.get("tenant_id"), data.get("vault_credential"), data.get("password")
-            if state.get("pool_tenant") and state["pool_tenant"] != tenant:
+            if state and state.get("pool_tenant") and state["pool_tenant"] != tenant:
                 return {"status": "ERROR", "message": "Shared pool tenant changed"}
             try:
+                legacy_hash = self._dpa_cfg.effective().get("password_hash", "") if state is None else ""
                 await asyncio.to_thread(self._dpa_scope_store.validate_binding,
-                                        "shared-pool", "shared-pool", tenant, ref, password)
-                resume = state["phase"] == "active"
-                generation = await self._dpa_quarantine_locked(state["generation"])
+                                        "shared-pool", "shared-pool", tenant, ref, password, legacy_hash)
+                resume = state is None or state["phase"] == "active"
+                generation = await self._dpa_quarantine_locked(current, legacy_hash)
                 generation = await asyncio.to_thread(self._dpa_scope_store.configure_pool,
                                                      generation, tenant, ref, password)
+                config = {"ssh_enabled": True}
+                if state is None:
+                    config["enabled"] = True
+                ok, error = await asyncio.to_thread(self._dpa_cfg.update, config, scoped=True)
+                if not ok:
+                    raise ScopedDpaError(error)
                 if resume:
                     await asyncio.to_thread(self._dpa_scope_store.activate_pool, generation)
                 await self._dpa_apply_locked()
+                self._ensure_dpa_task()
             except (ScopedDpaError, DpaShutdownError, OSError) as exc:
                 logger.warning("console: scoped DPA pool update failed: %s", exc)
                 return {"status": "ERROR", "message": str(exc)}
