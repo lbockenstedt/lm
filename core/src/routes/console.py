@@ -1895,6 +1895,8 @@ def register(app, hub, ctx):
                      "telnet_bind", "telnet_base", "allow", "advertise_host",
                      "authorized_keys")
         }
+        if not payload.get("enabled", config.get("enabled")) and "vault_credential" in body:
+            raise HTTPException(status_code=400, detail="Enable DPA to change its vault password")
         if payload.get("enabled", config.get("enabled")):
             if not config.get("vault_credential_supported"):
                 raise HTTPException(status_code=409, detail="Update the console spoke before enabling DPA")

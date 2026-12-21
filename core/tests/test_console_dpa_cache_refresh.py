@@ -179,3 +179,15 @@ def test_existing_reference_is_reused_and_old_spokes_fail_closed():
     r = c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True})
     assert r.status_code == 409
     assert not hub.payloads
+
+
+def test_disabled_dpa_rejects_credential_change_but_can_be_disabled_on_old_spoke():
+    hub = _DpaHub()
+    hub.vault_supported = False
+    c = _client(hub)
+    ref = {"bucket": "__admin__", "name": "dpa"}
+    r = c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": False,
+                                         "vault_credential": ref})
+    assert r.status_code == 400
+    assert not hub.payloads
+    assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": False}).status_code == 200

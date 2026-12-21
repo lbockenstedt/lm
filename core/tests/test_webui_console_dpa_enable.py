@@ -2,6 +2,7 @@
 
 import os
 import re
+import subprocess
 from webui_src import main_js_source
 
 
@@ -38,3 +39,20 @@ def test_dpa_panel_is_shown_only_for_the_console_role():
 def test_loadrole_does_not_enable_dpa():
     body = _fn("loadRole")
     assert "console_dpa_enabled" not in body
+
+
+def test_dpa_vault_picker_tracks_enabled_state():
+    body = _fn("_consoleDpaSyncVault")
+    js = f"""
+    const enabled = {{checked: false}}, picker = {{disabled: false}};
+    const document = {{getElementById: id => id === 'dpa-enabled' ? enabled : picker}};
+    {body}
+    _consoleDpaSyncVault();
+    if (!picker.disabled) throw Error('picker must be disabled');
+    enabled.checked = true;
+    _consoleDpaSyncVault();
+    if (picker.disabled) throw Error('picker must be enabled');
+    """
+    subprocess.run(["node", "-e", js], check=True)
+    assert "addEventListener('change', _consoleDpaSyncVault)" in _fn("openConsoleDpaModal")
+    assert "_consoleDpaSyncVault()" in _fn("_consoleDpaLoad")

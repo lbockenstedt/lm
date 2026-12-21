@@ -299,6 +299,7 @@ picks the console server, and sets:
   Select an automation-readable **Credential Vault** secret containing a `password`
   of at least 8 characters. The console host stores only its hash, never the password.
   Vault changes take effect on the console host when DPA settings are saved again.
+  To select a different password, enable DPA first; disabling DPA needs no Vault access.
   Authorized public keys may also be used.
   The SSH username is ignored. The host key is generated once (`<state>/dpa_ssh_host_key`),
   and its fingerprint is shown in the modal.

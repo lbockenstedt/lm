@@ -3445,6 +3445,7 @@ function openConsoleDpaModal() {
       <div><label class="text-xs text-slate-500 font-bold">Allow from</label>
         <input id="dpa-allow" placeholder="source IPs/CIDRs, comma-separated (blank = any)" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-1"></div>
       ${_vaultCredSelectHtml('dpa-vault-credential')}
+      <p class="text-xs text-slate-500">Enable DPA to choose or change its Vault password.</p>
       <div><label class="text-xs text-slate-500 font-bold">Authorized SSH keys</label>
         <textarea id="dpa-keys" rows="3" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm font-mono mt-1 text-xs" placeholder="authorized SSH public keys, one per line"></textarea></div>
       <div class="pt-3 flex justify-end gap-3">
@@ -3455,6 +3456,8 @@ function openConsoleDpaModal() {
   document.body.appendChild(modal);
 
   const spokeSelect = modal.querySelector('#dpa-spoke');
+  modal.querySelector('#dpa-enabled').addEventListener('change', _consoleDpaSyncVault);
+  _consoleDpaSyncVault();
   // Every connected console server (admin list from the hub), so a server with
   // no port visible under the current tenant can still have DPA enabled.
   _consoleDpaSpokes.forEach(({ spoke_id, name }) => {
@@ -3490,6 +3493,7 @@ async function _consoleDpaLoad(spokeId) {
     const status = data.runtime || {};
 
     document.getElementById('dpa-enabled').checked = !!config.enabled;
+    _consoleDpaSyncVault();
     document.getElementById('dpa-ssh-enabled').checked = !!config.ssh_enabled;
     document.getElementById('dpa-telnet-enabled').checked = !!config.telnet_enabled;
     document.getElementById('dpa-ssh-bind').value = config.ssh_bind || '';
@@ -3518,6 +3522,12 @@ async function _consoleDpaLoad(spokeId) {
   } finally {
     spokeSelect.disabled = false;
   }
+}
+
+// A disabled DPA configuration cannot change its Vault password.
+function _consoleDpaSyncVault() {
+  document.getElementById('dpa-vault-credential').disabled =
+    !document.getElementById('dpa-enabled').checked;
 }
 
 async function saveConsoleDpa() {
