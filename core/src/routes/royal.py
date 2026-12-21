@@ -153,8 +153,22 @@ def register(app, hub, ctx):
         """Return the selected tenant's Royal SSH configuration."""
         record = _settings_tenant(request, tenant)
         config = record.get("royal_sync") if isinstance(record, dict) else None
-        return JSONResponse({"config": config if isinstance(config, dict) else dict(_DEFAULTS)},
+        return JSONResponse({"config": config if isinstance(config, dict) else dict(_DEFAULTS),
+                             "inventory_enabled": isinstance(record, dict)
+                             and record.get("royal_inventory_enabled") is True},
                             headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/royal/inventory-settings")
+    async def royal_inventory_settings(request: Request, tenant: Optional[str] = None):  # noqa: UP045
+        """Enable document inventory separately from the Royal SSH listener."""
+        _require_direct_browser(request)
+        _real_admin(request, tenant)
+        body = await _json_body(request, 512)
+        if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+            raise HTTPException(status_code=400, detail="enabled must be a boolean")
+        _real_admin(request, tenant)
+        hub.state.update_tenant(tenant, {"royal_inventory_enabled": body["enabled"]})
+        return JSONResponse({"inventory_enabled": body["enabled"]}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/royal/inspect-bindings")
     async def royal_inspect_bindings(request: Request, tenant: Optional[str] = None):  # noqa: UP045
@@ -289,6 +303,16 @@ def register(app, hub, ctx):
         else:
             payload = build_royal_export(hub, tenant_id)
             payload["royal_sync"] = True
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/royal/document-inventory")
+    async def royal_document_inventory(request: Request, tenant: Optional[str] = None):  # noqa: UP045
+        """Return opted-in document inventory without enabling the SSH broker."""
+        tenant_id = _authorize_export(hub, request, ctx, tenant)
+        record = hub.state.tenant_state["tenants"][tenant_id]
+        enabled = isinstance(record, dict) and record.get("royal_inventory_enabled") is True
+        payload = build_royal_export(hub, tenant_id) if enabled else {"tenant": tenant_id, "devices": []}
+        payload["inventory_enabled"] = enabled
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/royal/rjson")

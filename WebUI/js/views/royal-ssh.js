@@ -17,12 +17,21 @@ async function request(path, body, signal) {
 
 // Render only public settings and the pending request the operator inspected.
 function markup(state) {
-    const { admin, config, pending, busy, error, tenant, proxies, inspection } = state;
+    const { admin, config, pending, busy, error, tenant, proxies, inspection, inventoryEnabled } = state;
     if (!tenant) return safeHtml`<p class="text-sm text-slate-500">Select a tenant to use Royal SSH.</p>`;
     return safeHtml`<details class="border border-slate-200 rounded-lg bg-white p-4">
         <summary class="font-semibold text-slate-700">Royal SSH</summary>
         <p class="text-xs text-slate-500 my-2">Use a direct HTTPS connection to Lab Manager, not an edge proxy.
             Connections require an approved gateway certificate, source network and pinned device host key.</p>
+        ${admin && config ? safeHtml`<form data-submit="saveInventory" class="border rounded p-2 mb-3">
+            <label class="text-sm"><input name="inventory_enabled" type="checkbox"
+                ${inventoryEnabled ? safeHtml`checked` : ''}>
+                Allow this tenant's Royal document inventory</label>
+            <p class="text-xs text-slate-500">Allows authorized Network Devices readers to retrieve device metadata;
+                it does not enable the SSH broker or export credentials.</p>
+            <div class="text-right"><button type="submit" title="Save the tenant's document inventory setting"
+                ${busy ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save inventory setting</button></div>
+        </form>` : ''}
         ${admin ? config ? safeHtml`<form data-submit="save" class="space-y-2">
             <label class="block text-sm"><input name="enabled" type="checkbox"
                 ${config.enabled ? safeHtml`checked` : ''}> Enable Royal SSH for this tenant</label>
@@ -101,7 +110,7 @@ function renderRoyal(root, tenant, admin) {
     root._royalAbort = controller;
     const view = createView({ el: root, state: {
         tenant, admin, config: null, pending: null, challenge: '', busy: false, error: '', proxies: null,
-        inspection: null,
+        inspection: null, inventoryEnabled: false,
     }, render: markup });
     const active = () => root.isConnected && root._royalAbort === controller
         && typeof currentView !== 'undefined' && currentView === 'nw'
@@ -112,7 +121,7 @@ function renderRoyal(root, tenant, admin) {
     async function load() {
         try {
             const data = await request(settingsUrl, undefined, controller.signal);
-            if (active()) view.setState({ config: data.config, error: '' });
+            if (active()) view.setState({ config: data.config, inventoryEnabled: data.inventory_enabled === true, error: '' });
         } catch (error) {
             if (active() && error.name !== 'AbortError') view.setState({ error: error.message });
         }
@@ -152,6 +161,17 @@ function renderRoyal(root, tenant, admin) {
     }
 
     delegate(root, {
+        // Save document export opt-in independently of the SSH proxy.
+        saveInventory(form) {
+            run(async enabled => {
+                const data = await request('/api/royal/inventory-settings?tenant=' + encodeURIComponent(tenant),
+                    { enabled }, controller.signal);
+                if (active()) {
+                    view.setState({ inventoryEnabled: data.inventory_enabled });
+                    showToast('Document inventory setting saved.', 'success');
+                }
+            }, () => form.elements.inventory_enabled.checked);
+        },
         // Inspect the exact challenge before enabling approval.
         inspect(form) {
             const challenge = form.elements.challenge.value.trim();
