@@ -138,6 +138,69 @@ def test_failed_policy_save_restores_reachable_audit_and_refresh_controls():
 
 
 @pytest.mark.parametrize("role", ["tenant", "global_admin", "read_only"])
+def test_account_row_protections_save_existing_policy(role):
+    """Row selections save with absent protections, without editing inherited protections."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    instance = {
+        "id": "instance", "name": "Workspace", "vault_name": "identity", "period_days": 90,
+        "auto_purge": True, "approval_current": True, "error": "", "counts": {}, "history": [],
+        "protected": [{"id": "own", "username": "own"}, {"id": "missing", "username": "missing"}],
+        "users": [{"id": "new", "username": "new", "status": "inactive"},
+                  {"id": "own", "username": "own", "status": "protected"},
+                  {"id": "inherited", "username": "inherited", "status": "protected"}],
+    }
+    calls = []
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        def serve(route):
+            """Serve local modules and a fake tenant-scoped hub."""
+            path = urlparse(route.request.url).path
+            if path.startswith("/tenant/"):
+                if route.request.method == "POST":
+                    calls.append(route.request.post_data_json)
+                route.fulfill(json={"vault_names": ["identity"], "instances": [instance]})
+            elif path == "/":
+                route.fulfill(content_type="text/html", body='<div id="root"></div>')
+            else:
+                route.fulfill(path=str(WEBUI / path.lstrip("/")))
+        page.route("http://lm.test/**", serve)
+        page.goto("http://lm.test/")
+        page.evaluate("""role => {
+            window.currentView='compliance'; window.currentSubView='Accounts'; window.currentTenant='t1';
+            window.lmViews={}; window.isTenantAdmin=()=>true; window.isAdmin=()=>role==='global_admin';
+            window.currentUser={permissions:{read_only:role==='read_only'}}; window.showToast=()=>{};
+        }""", role)
+        page.evaluate("""async () => {
+            await import('/js/views/compliance-accounts.js');
+            lmViews.complianceAccounts(document.getElementById('root'));
+        }""")
+        page.get_by_role("heading", name="Workspace", exact=True).wait_for()
+        new = page.get_by_role("checkbox", name="Protect new")
+        if role != "tenant":
+            assert new.count() == 0
+            assert calls == []
+            browser.close()
+            return
+        assert not new.is_checked()
+        assert page.get_by_role("checkbox", name="Protect own").is_checked()
+        inherited = page.get_by_role("checkbox", name="Protect inherited")
+        assert inherited.is_checked() and inherited.is_disabled()
+        assert page.get_by_label("missing").is_checked()
+        new.check()
+        assert page.get_by_role("button", name="Purge named batch now").is_disabled()
+        page.locator('input[name="confirm_workspace_removal"]').check()
+        with page.expect_response("**/tenant/compliance/accounts/policy"):
+            page.get_by_role("button", name="Save policy").click()
+        assert calls == [{
+            "tenant": "t1", "instance_id": "instance", "period_days": 90,
+            "protected_ids": ["new", "own", "missing"], "auto_purge": True,
+            "confirm_workspace_removal": True,
+        }]
+        browser.close()
+
+
+@pytest.mark.parametrize("role", ["tenant", "global_admin", "read_only"])
 def test_remove_instance_browser_confirmation_scope_and_unsaved_policy(role):
     """Real delegated DOM events bind consent to the selected instance and enforce read-only UI."""
     sync_api = pytest.importorskip("playwright.sync_api")
