@@ -247,7 +247,9 @@ def test_remove_instance_browser_confirmation_scope_and_unsaved_policy(role):
         consent = page.locator('form[data-submit="removeInstance"] input')
         consent.check()
         assert button.is_enabled()
+        assert page.get_by_role("button", name="<Workspace &> - Audit only", exact=True).get_attribute("aria-pressed") == "true"
         page.get_by_role("button", name="Other - Audit only", exact=True).click()
+        assert page.get_by_role("button", name="Other - Audit only", exact=True).get_attribute("aria-pressed") == "true"
         assert not consent.is_checked() and button.is_disabled()
         page.locator('input[name="period_days"]').fill("91")
         consent.check()
