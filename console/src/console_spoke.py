@@ -161,7 +161,10 @@ class ConsoleSpoke(BaseSpoke):
         self._seen_ports: set = set()                 # port_ids seen last scan (for first-seen detection)
         self._probing: set = set()
         self._owner_transition_ports: set = set()
-        self._owner_transition_errors: set = set()
+        self._owner_transition_errors: set = {
+            pid for pid, entry in self.store.all_items().items()
+            if entry.get("owner_transition") is not None
+        }
         self._owner_transition_epochs: Dict[str, str] = {}
         self._owner_transition_lock = threading.Lock()
         # port_id → last time an ALREADY-identified port was actively re-checked
@@ -1737,6 +1740,7 @@ class ConsoleSpoke(BaseSpoke):
         with self._owner_transition_lock:
             if self.sessions.has_user_sessions(port_id):
                 raise ValueError("port is in use")
+            self.store.update_durable(port_id, owner_transition={"tenant": tenant, "revision": revision})
             previous = self.store.get(port_id)
             banner = (previous.get("probe") or {}).get("banner") or ""
             if not isinstance(banner, str):
@@ -1745,7 +1749,7 @@ class ConsoleSpoke(BaseSpoke):
             def save():
                 """Persist the owner and its capture generation together."""
                 self.store.update_durable(port_id, tenant_id=tenant, owner_revision=revision,
-                                          probe={"banner": ""})
+                                          owner_transition=None, probe={"banner": ""})
 
             channel = self.sessions.channel(port_id)
             if channel is not None:
@@ -2434,6 +2438,8 @@ class ConsoleSpoke(BaseSpoke):
         # Check each port.
         for p in self._enumerate_ports_sync():
             pid = p["port_id"]
+            if pid in self._owner_transition_ports or pid in self._owner_transition_errors:
+                continue
             # A human/relay owns the handle, or an exclusive probe is mid-flight —
             # don't interfere; the live session already fans bytes into capture.
             if pid in self._probing:

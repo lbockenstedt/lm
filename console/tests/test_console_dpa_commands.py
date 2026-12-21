@@ -250,6 +250,30 @@ def test_failed_owner_transition_blocks_capture_until_retry(monkeypatch, tmp_pat
     assert [path.read_bytes() for path in (tmp_path / "history").glob("p1-*.log")] == [b"old scrollback"]
 
 
+def test_interrupted_owner_transition_remains_fenced_after_restart(monkeypatch, tmp_path):
+    """A crash after preparing an archive cannot expose the old capture."""
+    monkeypatch.setattr(cs, "PortStore", lambda: sm.PortStore(tmp_path / "ports.json"))
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    sp = _make_spoke(monkeypatch, tmp_path)
+    (tmp_path / "p1.log").write_bytes(b"old scrollback")
+    with monkeypatch.context() as patch:
+        patch.setattr(sm.CaptureLog, "archive",
+                      lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk")))
+        failed = asyncio.run(sp.handle_command(
+            "CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"}))
+    assert failed["status"] == "ERROR"
+    assert sm.PortStore(tmp_path / "ports.json").get("p1")["owner_transition"]
+
+    restarted = _make_spoke(monkeypatch, tmp_path)
+    blocked = asyncio.run(restarted.handle_command("CONSOLE_GET_CAPTURE", {"port_id": "p1"}))
+    assert blocked["status"] == "ERROR"
+    retried = asyncio.run(restarted.handle_command(
+        "CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"}))
+    assert retried["status"] == "SUCCESS"
+    assert sm.PortStore(tmp_path / "ports.json").get("p1")["owner_transition"] is None
+    assert [path.read_bytes() for path in (tmp_path / "history").glob("p1-*.log")] == [b"old scrollback"]
+
+
 def test_inflight_probe_cannot_restore_previous_owner_banner(monkeypatch, tmp_path):
     """A probe awaiting enumeration is discarded if the port changes owner."""
     sp = _make_spoke(monkeypatch, tmp_path)
