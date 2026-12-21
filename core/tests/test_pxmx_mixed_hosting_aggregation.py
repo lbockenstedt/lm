@@ -21,6 +21,8 @@ These lock in:
 * a single dead spoke never drops the reachable spoke's data.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from routes import pxmx
@@ -100,6 +102,84 @@ async def test_empty_cached_spoke_does_not_mark_other_inventory_stale(kind):
 
     assert len(out[kind]) == 1
     assert out.get("stale") is not True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("tenant,hidden,moved,expected", [
+    ("tenant-a", set(), False, True),
+    ("tenant-b", set(), False, False),
+    ("tenant-a", {"host-a"}, False, False),
+    ("tenant-a", set(), True, False),
+])
+async def test_empty_cache_warning_respects_current_owner_and_hidden_hosts(
+        kind, tenant, hidden, moved, expected):
+    """Empty cached inventory is visible only to its current, unhidden owner."""
+    hub = _Hub({"cached": {kind: [], "stale": True, "_pxmx_empty_cache_agents": [
+        {"agent_id": "agent-a", "node": "host-a"}]}})
+    hub.state = SimpleNamespace(system_state={
+        "agent_config": {"agent-a": {"client_simulation": {
+            "tenant_pinned": True, "tenant_id": "tenant-a"}}},
+        "module_metadata": {},
+    })
+    hub.get_spoke_for_agent = lambda agent, fallback_hypervisor=False: (
+        "other" if moved else "cached")
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["cached"], tenant=tenant)
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["cached"], {}, tenant=tenant)
+    out = pxmx._filter_pxmx_inventory(hub, out, tenant, ["cached"])
+    out = pxmx._pxmx_hide_empty_cache_agents(out, hidden)
+    out = pxmx._pxmx_visible_stale(out, (kind,))
+    assert (out.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in out
+    assert "_pxmx_stale_spokes" not in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,offline", [
+    ("nodes", False), ("nodes", True), ("vms", False), ("vms", True),
+])
+async def test_empty_cached_owner_does_not_badge_live_rows(kind, offline):
+    """An empty stale snapshot cannot make other visible live data look offline."""
+    hub = _Hub({
+        "cached": {kind: [], "stale": True, "_pxmx_empty_cache_agents": [
+            {"agent_id": "old", "node": "old-host"}]},
+        "live": {kind: [{"node": "live-host", "unique_id": "live-host/1",
+                          "offline": offline}]},
+    })
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["cached", "live"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["cached", "live"], {})
+    out = pxmx._pxmx_visible_stale(out, (kind,))
+    assert out.get("stale") is not True
+    assert "_pxmx_empty_cache_agents" not in out
+
+
+def test_offline_roster_row_does_not_hide_empty_cache_warning():
+    """A synthetic offline host is not evidence that inventory is live."""
+    data = {"nodes": [{"node": "host", "offline": True}], "stale": True,
+            "_pxmx_stale_spokes": ["cached"],
+            "_pxmx_empty_cache_agents": [{"agent_id": "old", "spoke_id": "cached"}]}
+    assert pxmx._pxmx_visible_stale(data, ("nodes",))["stale"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_empty_cached_agent_moved_to_another_spoke_is_not_stale_for_admin(kind):
+    """Even an unscoped reader must not inherit an old parent's empty snapshot."""
+    hub = _Hub({"cached": {kind: [], "stale": True, "_pxmx_empty_cache_agents": [
+        {"agent_id": "agent-a", "node": "host-a"}]}})
+    hub.state = SimpleNamespace(system_state={})
+    hub.get_spoke_for_agent = lambda agent, fallback_hypervisor=False: "current"
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["cached"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["cached"], {})
+    out = pxmx._pxmx_visible_stale(out, (kind,))
+    assert out.get("stale") is not True
+    assert "_pxmx_empty_cache_agents" not in out
 
 
 # ── _aggregate_pxmx_vms ──────────────────────────────────────────────────────

@@ -1290,9 +1290,9 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
     hostname (different installations reuse names), nor from subnet/tag
     attribution, which cannot override a dedicated host's tenant.
     """
-    if not tid or not isinstance(data, dict):
+    if not isinstance(data, dict):
         return data
-    ss = hub.state.system_state
+    ss = getattr(getattr(hub, "state", None), "system_state", {}) or {}
     configs = ss.get("agent_config", {}) or {}
     infos = getattr(hub, "agent_info", {}) or {}
     metadata = ss.get("module_metadata", {}) or {}
@@ -1322,7 +1322,7 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
         if isinstance(info, dict) and info.get("spoke_id"):
             parents[apk] = (float("inf"), primary(info["spoke_id"]))
 
-    def allowed(row):
+    def allowed(row, strict_source=False):
         """A known agent's pin/current parent wins over cached source metadata."""
         if not isinstance(row, dict):
             return False
@@ -1330,12 +1330,18 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
         source = row.get("spoke_id") or ""
         if not isinstance(aid, str) or not isinstance(source, str):
             return False
+        if strict_source and not aid:
+            return False
         apk = aliases.get(aid, agent_primary(aid))
         if apk is None:
             return False
         parent = parents.get(apk, (0, None))[1]
         if not parent and aid and hasattr(hub, "get_spoke_for_agent"):
             parent = hub.get_spoke_for_agent(aid, fallback_hypervisor=False)
+        if strict_source and parent and primary(source) != primary(parent):
+            return False
+        if not tid:
+            return True
         # An unknown named agent is not shared infrastructure. This is the
         # legacy-alias leak: assigning its new installation must not leave an
         # independently visible old copy on a shared bridge.
@@ -1364,9 +1370,12 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
     # Copy only the envelope/lists: the raw warm entry belongs to other
     # requests too, including the unscoped global-admin diagnostic view.
     out = dict(data)
-    for field in ("nodes", "vms"):
+    for field in ("nodes", "vms", "_pxmx_empty_cache_agents"):
+        if not tid and field != "_pxmx_empty_cache_agents":
+            continue
         if isinstance(data.get(field), list):
-            out[field] = [row for row in data[field] if allowed(row)]
+            out[field] = [row for row in data[field]
+                          if allowed(row, strict_source=field == "_pxmx_empty_cache_agents")]
             dropped = len(data[field]) - len(out[field])
             if dropped:
                 logger.debug("pxmx inventory scope tenant=%s: excluded %d unverified/foreign %s",
@@ -1377,7 +1386,7 @@ def _filter_pxmx_inventory(hub, data, tid, visible_spokes):
 def _pxmx_spoke_inventory(hub, data, sid, tid, spokes):
     """Stamp authenticated source provenance and scope rows BEFORE de-duplication."""
     out = dict(data)
-    for field in ("nodes", "vms"):
+    for field in ("nodes", "vms", "_pxmx_empty_cache_agents"):
         if isinstance(data.get(field), list):
             out[field] = [{**row, "spoke_id": sid} for row in data[field]
                           if isinstance(row, dict)]
@@ -1396,11 +1405,26 @@ def _pxmx_freshest_rows(rows, stale_spokes):
     return selected, any(row.get("spoke_id") in stale_spokes for row in selected)
 
 
+def _pxmx_hide_empty_cache_agents(data, hidden):
+    """Exclude hidden or unidentifiable hosts from empty-cache warnings."""
+    if not hidden or not isinstance(data, dict):
+        return data
+    owners = data.get("_pxmx_empty_cache_agents")
+    if not isinstance(owners, list):
+        return data
+    return {**data, "_pxmx_empty_cache_agents": [
+        row for row in owners
+        if isinstance(row, dict) and row.get("node") and row["node"] not in hidden
+    ]}
+
+
 def _pxmx_visible_stale(data, fields, pinned_stale=None):
     """Recompute visible staleness using pinned-reply overrides when present."""
     if not isinstance(data, dict):
         return data
     pinned_stale = pinned_stale or {}
+    data = dict(data)
+    empty_owners = data.pop("_pxmx_empty_cache_agents", [])
     if "_pxmx_stale_spokes" not in data:
         # Older cached envelopes have no provenance: retain their stale flag.
         if "vms" in fields and any(pinned_stale.get(_pxmx_vm_key(vm)) is True
@@ -1410,7 +1434,11 @@ def _pxmx_visible_stale(data, fields, pinned_stale=None):
 
     out = dict(data)
     stale_spokes = set(out.pop("_pxmx_stale_spokes"))
-    if any(pinned_stale.get(_pxmx_vm_key(row), row.get("spoke_id") in stale_spokes)
+    if (empty_owners and not any(
+            not (field == "nodes" and row.get("offline") and not row.get("spoke_id"))
+            for field in fields
+            for row in data.get(field, []) or [] if isinstance(row, dict))) or any(
+           pinned_stale.get(_pxmx_vm_key(row), row.get("spoke_id") in stale_spokes)
            if field == "vms" else row.get("spoke_id") in stale_spokes
            for field in fields for row in out.get(field, []) or []
            if isinstance(row, dict)):
@@ -1444,7 +1472,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     async def _one(sid):
         """Ask one spoke for its VMs (at most 8 in flight) and unwrap or raise on error."""
         async with _FANOUT_SEM:
-            res = await hub.request_response(sid, "PXMX_LIST_VMS", payload, timeout=timeout)
+            request = {**payload, "include_empty_cache_owners": True}
+            res = await hub.request_response(sid, "PXMX_LIST_VMS", request, timeout=timeout)
         return _spoke_data_or_raise(sid, "PXMX_LIST_VMS", res)
 
     # Query every spoke at once; failures come back as exception objects rather than raising.
@@ -1454,6 +1483,7 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     node_rows: list = []
     extras: dict = {}
     stale_spokes: set = set()
+    empty_owners: list = []
     any_ok = False
     last_err = None
     # Merge each spoke's answer.
@@ -1488,6 +1518,9 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
                 stale_spokes.add(sid)
             r = _pxmx_spoke_inventory(hub, r, sid, tenant, spokes)
             vms = r.get("vms")
+            owners = r.get("_pxmx_empty_cache_agents")
+            if r.get("stale") is True and vms == [] and isinstance(owners, list):
+                empty_owners.extend(owners)
             # Each VM row is (identity key, telemetry timestamp, row) so the freshest copy can win.
             if isinstance(vms, list):
                 for vm in vms:
@@ -1514,7 +1547,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
             # Preserve any other top-level scalars (e.g. proxmox_tag echo) from
             # the first spoke that set them, without letting a later spoke clobber.
             for k, v in r.items():
-                if k not in ("vms", "nodes", "spoke_connected", "stale", "_pxmx_stale_spokes"):
+                if k not in ("vms", "nodes", "spoke_connected", "stale",
+                             "_pxmx_stale_spokes", "_pxmx_empty_cache_agents"):
                     extras.setdefault(k, v)
     if not any_ok:
         # Every spoke failed → re-raise so the caller falls back to the warm cache.
@@ -1530,8 +1564,11 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     merged_nodes, stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
     if merged_nodes:
         out["nodes"] = merged_nodes
-    if stale_vms or stale_nodes:
+    if empty_owners:
+        out["_pxmx_empty_cache_agents"] = empty_owners
+    if stale_vms or stale_nodes or (empty_owners and not out["vms"] and not merged_nodes):
         out["stale"] = True
+    if stale_vms or stale_nodes or empty_owners:
         out["_pxmx_stale_spokes"] = sorted(stale_spokes)
     out["spoke_connected"] = True
     return out
@@ -1655,7 +1692,8 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     async def _one(sid):
         """Ask one spoke for its node stats (at most 8 in flight) and unwrap or raise on error."""
         async with _FANOUT_SEM:
-            res = await hub.request_response(sid, "GET_NODE_STATS", {}, timeout=timeout)
+            res = await hub.request_response(
+                sid, "GET_NODE_STATS", {"include_empty_cache_owners": True}, timeout=timeout)
         return _spoke_data_or_raise(sid, "GET_NODE_STATS", res)
 
     # Query every spoke at once; failures come back as exception objects rather than raising.
@@ -1664,6 +1702,7 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     node_rows: list = []
     extras: dict = {}
     stale_spokes: set = set()
+    empty_owners: list = []
     any_ok = False
     last_err = None
     # Merge each spoke's answer; failed spokes are logged and skipped.
@@ -1680,6 +1719,9 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
                 stale_spokes.add(sid)
             r = _pxmx_spoke_inventory(hub, r, sid, tenant, spokes)
             nodes = r.get("nodes")
+            owners = r.get("_pxmx_empty_cache_agents")
+            if r.get("stale") is True and nodes == [] and isinstance(owners, list):
+                empty_owners.extend(owners)
             if isinstance(nodes, list):
                 for node in nodes:
                     if not isinstance(node, dict):
@@ -1691,7 +1733,8 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
                     node_rows.append((key, node.get("telemetry_ts", 0) or 0, node))
             # Keep other top-level keys from the first spoke that set them.
             for k, v in r.items():
-                if k not in ("nodes", "spoke_connected", "stale", "_pxmx_stale_spokes"):
+                if k not in ("nodes", "spoke_connected", "stale",
+                             "_pxmx_stale_spokes", "_pxmx_empty_cache_agents"):
                     extras.setdefault(k, v)
     # Every spoke failed: raise so the caller falls back to the warm cache.
     if not any_ok:
@@ -1703,8 +1746,11 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     # hostname, keeping whichever spoke's report is freshest.
     out = dict(extras)
     out["nodes"], stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
-    if stale_nodes:
+    if empty_owners:
+        out["_pxmx_empty_cache_agents"] = empty_owners
+    if stale_nodes or (empty_owners and not out["nodes"]):
         out["stale"] = True
+    if stale_nodes or empty_owners:
         out["_pxmx_stale_spokes"] = sorted(stale_spokes)
     out["spoke_connected"] = True
     return out
@@ -3326,6 +3372,7 @@ def register(app, hub, ctx):
                     data = dict(data)
                     data["nodes"] = [n for n in data["nodes"]
                                      if not (isinstance(n, dict) and str(n.get("node") or "") in hset)]
+                    data = _pxmx_hide_empty_cache_agents(data, hset)
             return data
 
         async def _merge_offline_hosts(data):
@@ -3909,7 +3956,7 @@ def register(app, hub, ctx):
                         if isinstance(v, dict) else v
                         for v in vms
                     ]
-            return data
+            return _pxmx_hide_empty_cache_agents(data, _hidden_nodes)
 
         sess = _session_user(request)
         # Served from the hub data cache (see pxmx_vms_job). Spoke-level
@@ -3934,10 +3981,15 @@ def register(app, hub, ctx):
         # VMs from a tenant-dedicated spoke are that tenant's whole; the rest
         # are tag/subnet attributed.
         data = _filter_pxmx_inventory(hub, data, tid, visible_spokes)
-        out = await _filter_tenant(request, data, "hypervisor", ["ips"], tenant,
+        empty_owners = data.get("_pxmx_empty_cache_agents") if isinstance(data, dict) else None
+        filtered_data = ({k: v for k, v in data.items() if k != "_pxmx_empty_cache_agents"}
+                         if isinstance(data, dict) else data)
+        out = await _filter_tenant(request, filtered_data, "hypervisor", ["ips"], tenant,
                                    spoke_of=lambda vm: hub.get_spoke_for_agent(
                                        vm.get("agent_id"), fallback_hypervisor=False)
                                    if vm.get("agent_id") else None)
+        if empty_owners is not None:
+            out = {**out, "_pxmx_empty_cache_agents": empty_owners}
         # Add every VM from hosts pinned to this tenant.
         pinned_stale = {}
         out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes,
