@@ -2115,6 +2115,62 @@ def register(app, hub, ctx):
         _assert_dpa_owner(hub, sid, owner)
         return {"spoke_id": sid, **result}
 
+    @app.post("/api/console/dpa-scoped/pool")
+    async def console_dpa_scoped_pool(request: Request):
+        """Serialize shared-pool credential updates with tenant operations."""
+        return await _run_guarded_dpa(lambda guard: _console_dpa_scoped_pool(request, guard))
+
+    async def _console_dpa_scoped_pool(request: Request, guard):
+        """Resolve the shared pool's admin Vault password only for the spoke."""
+        sess = _session_user(request)
+        if not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="global admin only")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid request") from exc
+        if not isinstance(body, dict) or "password" in body:
+            raise HTTPException(status_code=400, detail="Select a password from the Credential Vault")
+        sid = _console_dpa_spoke(hub, body)
+        generation = body.get("generation")
+        if not sid or type(generation) is not int:
+            raise HTTPException(status_code=400, detail="Console and scoped DPA generation are required")
+        owner = hub.state.get_spoke_tenant(sid)
+        if not owner or not access.tenant_is_shared(owner) or hub.state.get_tenant(owner) is None:
+            raise HTTPException(status_code=409, detail="Console must belong to a shared tenant")
+        import cred_vault
+        ref = body.get("vault_credential")
+        if not isinstance(ref, dict) or ref.get("bucket") != cred_vault.ADMIN_BUCKET:
+            raise HTTPException(status_code=400, detail="Select a shared pool password from the admin Vault")
+        current = _console_dpa_result(await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        _assert_dpa_owner(hub, sid, owner)
+        if current.get("scoped_pool_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before configuring the pool")
+        scope = current.get("scoped")
+        if not isinstance(scope, dict) or scope.get("generation") != generation:
+            raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
+        import instance_vault
+        record = {"vault_credential": ref}
+        await instance_vault.validate_ref(hub, record, sess, is_admin=True, storage_key="console_dpa")
+        resolved = await instance_vault.overlay(hub, record, "console_dpa")
+        password = resolved.get("password")
+        if not isinstance(password, str) or len(password) < 8:
+            raise HTTPException(status_code=400, detail="Vault password must be at least 8 characters")
+        _assert_dpa_owner(hub, sid, owner)
+        guarded_sid = _dpa_guard_spoke(hub, sid)
+        guard.reserve(guarded_sid, owner)
+        try:
+            await asyncio.to_thread(guard.remember, guarded_sid, owner)
+        finally:
+            guard.release(guarded_sid, owner)
+        _assert_dpa_owner(hub, sid, owner)
+        result = _console_dpa_result(await hub.request_response(sid, "CONSOLE_CONFIGURE_SCOPED_POOL", {
+            "expected_generation": generation, "tenant_id": owner,
+            "vault_credential": ref, "password": password,
+        }, timeout=90.0))
+        _assert_dpa_owner(hub, sid, owner)
+        return {"spoke_id": sid, **result}
+
     @app.post("/api/console/dpa-scoped/unbind")
     async def console_dpa_scoped_unbind(request: Request):
         """Serialize port unbind with tenant deletion and other scoped changes."""

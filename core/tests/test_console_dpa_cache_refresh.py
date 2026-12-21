@@ -48,6 +48,7 @@ class _DpaHub(_Hub):
         self.credential = None
         self.vault_supported = True
         self.scoped_supported = False
+        self.scoped_pool_supported = False
         self.scoped = None
         self.port_tenant = ""
         self.reject_bind = False
@@ -59,7 +60,7 @@ class _DpaHub(_Hub):
             return {"payload": {"data": {"status": "SUCCESS", "config": {
                 "enabled": self.dpa_on, "vault_credential_supported": self.vault_supported,
                 "vault_credential": self.credential}, "scoped_supported": self.scoped_supported,
-                "scoped": self.scoped}}}
+                "scoped": self.scoped, "scoped_pool_supported": self.scoped_pool_supported}}}
         if cmd == "CONSOLE_SET_DPA":
             self.payloads.append(payload)
             self.dpa_on = bool(payload.get("enabled"))
@@ -78,6 +79,11 @@ class _DpaHub(_Hub):
         if cmd == "CONSOLE_UNBIND_SCOPED_DPA":
             self.payloads.append(payload)
             self.scoped = {"phase": "active", "generation": payload["expected_generation"] + 2, "bindings": {}}
+            return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
+        if cmd == "CONSOLE_CONFIGURE_SCOPED_POOL":
+            self.payloads.append(payload)
+            self.scoped = {**self.scoped, "generation": payload["expected_generation"] + 3,
+                           "pool_tenant": payload["tenant_id"], "pool_credential": payload["vault_credential"]}
             return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
         if cmd == "CONSOLE_REVOKE_SCOPED_DPA":
             self.payloads.append(payload)
@@ -172,6 +178,33 @@ def test_scoped_dpa_requires_capability_and_global_admin(monkeypatch):
     client = TestClient(app)
     assert client.post("/api/console/dpa-scoped", json=body).status_code == 403
     assert client.get("/api/console/dpa?spoke_id=c1").status_code == 403
+
+
+def test_scoped_pool_requires_shared_owner_and_admin_vault(monkeypatch):
+    """Only a shared console's admin Vault reference reaches its spoke."""
+    monkeypatch.setattr(_FakeAccess, "tenant_is_shared", staticmethod(lambda tenant: tenant == "shared"))
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "shared"}
+    hub.scoped_supported = hub.scoped_pool_supported = True
+    hub.scoped = {"phase": "active", "generation": 2, "bindings": {}}
+    client = _client(hub)
+    body = {"spoke_id": "c1", "generation": 2,
+            "vault_credential": {"bucket": "__admin__", "name": "pool"}}
+    for bad in ({**body, "password": "inline-password"},
+                {**body, "vault_credential": {"bucket": "tenant-a", "name": "dpa"}},
+                {**body, "generation": 1}):
+        assert client.post("/api/console/dpa-scoped/pool", json=bad).status_code in (400, 409)
+    assert not hub.payloads
+    response = client.post("/api/console/dpa-scoped/pool", json=body)
+    assert response.status_code == 200
+    assert hub.payloads[-1]["tenant_id"] == "shared"
+    assert hub.payloads[-1]["password"] == "test-password"
+    assert "test-password" not in response.text
+    assert hub._console_dpa_guard.tenants("c1") == ["shared"]
+    from log_redaction import _redact
+    assert "test-password" not in str(_redact("CONSOLE_CONFIGURE_SCOPED_POOL", hub.payloads[-1]))
+    hub.scoped_pool_supported = False
+    assert client.post("/api/console/dpa-scoped/pool", json={**body, "generation": 5}).status_code == 409
 
 
 def test_failed_scoped_bind_remains_registered_until_spoke_fences_it():
