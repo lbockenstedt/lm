@@ -200,6 +200,14 @@ def _maybe_delivered(message: Any) -> bool:
     return "timed out" in text or "timeout" in text or "mid-send" in text
 
 
+def _refused_before_send(exc: BaseException, target: Any) -> bool:
+    """True only for the transport's own pre-send refusal to ``target``: a ConnectionError whose
+    whole text is "Spoke <target> is not connected". Nothing was sent. Any other exception, even a
+    RuntimeError with the same words or a mid-send error that quotes them, may have reached the
+    spoke, so it stays uncertain."""
+    return isinstance(exc, ConnectionError) and str(exc) == f"Spoke {target} is not connected"
+
+
 def _maint_state_ok(r: Dict[str, Any]) -> bool:
     """True when a maintenance reply can be trusted for drain decisions: a SUCCESS that carries
     ``ha_guests`` and ``local_guests`` as lists and ``draining`` as a bool. A missing or malformed
@@ -1663,8 +1671,7 @@ class HubOsUpdatesMixin:
                     state = _REBOOT_NOT_STARTED
             else:
                 target = n.get("spoke_id") if n["kind"] == "agent" else n["id"]
-                pre_send = f"Spoke {target} is not connected"
-                if isinstance(exc, ConnectionError) and str(exc) == pre_send:
+                if _refused_before_send(exc, target):
                     state = _REBOOT_NOT_STARTED
         # Result and message.
         ok = isinstance(d, dict) and d.get("status") == "SUCCESS"
@@ -1876,9 +1883,17 @@ class HubOsUpdatesMixin:
         except Exception as exc:  # noqa: BLE001
             d = {"status": "ERROR", "message": str(exc)}
             if action == "enable" or action.startswith("enable-preflight:"):
-                # A request that raised is not proof that the enable was never sent or never ran
-                # on the agent, so the enable is marked uncertain like a timeout.
-                d["maintenance_maybe_enabled"] = True
+                # Only the exact ConnectionError type counts: a subclass (ConnectionResetError,
+                # BrokenPipeError) with the same text is not the transport's pre-send refusal.
+                if type(exc) is ConnectionError and _refused_before_send(exc, n["spoke_id"]):
+                    # The transport refused before sending, so nothing reached the agent. The
+                    # message is normalized so no word in a target's identifier (say "timeout")
+                    # reads as a possible delivery.
+                    d = {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
+                else:
+                    # A request that raised is not proof that the enable was never sent or never ran
+                    # on the agent, so the enable is marked uncertain like a timeout.
+                    d["maintenance_maybe_enabled"] = True
             return d
 
     async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]) -> str:
