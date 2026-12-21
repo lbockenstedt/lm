@@ -60,7 +60,7 @@ function markup(state) {
     return safeHtml`<details class="border border-slate-200 rounded-lg p-4">
         <summary class="font-semibold text-slate-700">Credential rotation</summary>
         <p class="text-xs text-slate-500 my-3">Tenant policy and verified target history.
-            Staging preserves previous credentials and does not change devices.
+            Staging preserves previous credentials and does not change devices. NW polling may fail until devices accept the new Current Password.
             SSH operations require a pinned host key. Explicit resets support AOS-CX accounts and named AOS-S managers
             (AOS-S requires existing include-credentials). Central-managed configuration is not supported;
             API-key rotation and automatic scheduled changes are not supported.</p>
@@ -159,8 +159,14 @@ function renderRotation(root, bucket, secrets) {
         try {
             const result = await request(path, { bucket, ...body }, controller.signal);
             if (active()) {
-                showToast(result.module_refresh?.status === 'pending'
-                    ? 'Saved; module credential refresh is pending. Device passwords are unchanged.'
+                const pending = result.module_refresh?.status === 'pending';
+                const pendingModules = Object.values(result.module_refresh?.modules || {})
+                    .filter(module => module.status === 'pending');
+                const noTarget = pendingModules.length > 0
+                    && pendingModules.every(module => module.reason_code === 'no_connected_target');
+                showToast(pending
+                    ? (noTarget ? 'Saved; no matching connected agent. Device passwords are unchanged.'
+                        : 'Saved; module credential refresh is pending. Device passwords are unchanged.')
                     : 'Rotation action completed', result.module_refresh?.status === 'pending' ? 'warning' : 'success');
                 await load();
             }
@@ -271,7 +277,11 @@ export function bindConsoleSource(root, scopeActive) {
                 if (!response.ok) throw new Error(result.detail || 'Could not save the Console source');
                 if (!root.isConnected || !scopeActive()) return;
                 const pending = result.module_refresh?.status === 'pending';
-                showToast(pending ? 'Source saved; Console credential refresh is pending'
+                const reason = result.module_refresh?.modules?.console?.reason_code
+                    || result.module_refresh?.reason_code;
+                showToast(pending ? (reason === 'no_connected_target'
+                    ? 'Source saved; no matching connected Console agent.'
+                    : 'Source saved; Console credential refresh is pending')
                     : 'Console credential source saved', pending ? 'warning' : 'success');
                 root.remove();
                 openConsoleCredentialsModal();
