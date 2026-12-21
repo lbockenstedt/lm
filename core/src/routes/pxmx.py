@@ -3980,10 +3980,15 @@ def register(app, hub, ctx):
         # VMs from a tenant-dedicated spoke are that tenant's whole; the rest
         # are tag/subnet attributed.
         data = _filter_pxmx_inventory(hub, data, tid, visible_spokes)
-        out = await _filter_tenant(request, data, "hypervisor", ["ips"], tenant,
+        empty_owners = data.get("_pxmx_empty_cache_agents") if isinstance(data, dict) else None
+        filtered_data = ({k: v for k, v in data.items() if k != "_pxmx_empty_cache_agents"}
+                         if isinstance(data, dict) else data)
+        out = await _filter_tenant(request, filtered_data, "hypervisor", ["ips"], tenant,
                                    spoke_of=lambda vm: hub.get_spoke_for_agent(
                                        vm.get("agent_id"), fallback_hypervisor=False)
                                    if vm.get("agent_id") else None)
+        if empty_owners is not None:
+            out = {**out, "_pxmx_empty_cache_agents": empty_owners}
         # Add every VM from hosts pinned to this tenant.
         pinned_stale = {}
         out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes,
