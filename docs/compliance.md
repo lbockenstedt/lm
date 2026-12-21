@@ -137,6 +137,9 @@ block removal rather than silently treating a partial list as complete.
 
 Select and save **protected accounts**, especially essential administrators,
 break-glass accounts, automation identities and the API credential owner.
+Use the **Protected** checkbox beside each account, then **Save policy**;
+the checkbox alone does not save the protection. When no operation is running,
+a checked, disabled checkbox means another instance protects that account.
 Protection matches the account ID or case-insensitive username, survives
 renames/recreation, and applies across every account-audit instance in this
 tenant. Accounts absent from a later audit retain their saved protection.
