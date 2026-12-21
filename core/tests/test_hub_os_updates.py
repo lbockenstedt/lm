@@ -1057,6 +1057,73 @@ async def test_cluster_patch_waits_for_every_agent_preflight(monkeypatch):
                           ("reboot", "pve1", "auto-reboot"), ("maint", "pve1", "disable")]
 
 
+def _many_preflight_nodes(hub, count):
+    """Make one dedicated cluster large enough to exercise queued requests."""
+    nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1",)),
+              "spoke_id": "sp", "agent_id": f"pve{i}",
+              "pve_cluster": {"name": "lab", "node": f"pve{i}", "nodes": count}}
+             for i in range(count)]
+    hub.osu_snapshot = lambda: {"nodes": nodes}
+    return nodes
+
+
+@pytest.mark.asyncio
+async def test_cluster_preflight_bounds_each_fanout(monkeypatch):
+    """Start, poll and unlock requests all respect the same concurrency bound."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 12)
+    names = sorted(n["id"] for n in nodes)
+    active = 0
+    peak = {}
+
+    async def preflight(n, action):
+        nonlocal active
+        verb = action.split(":")[0]
+        active += 1
+        peak[verb] = max(peak.get(verb, 0), active)
+        await asyncio.sleep(0)
+        active -= 1
+        return {"status": "SUCCESS", "preflight": "unlock-required" if verb == "preflight-start" else "ready",
+                "cluster": "lab", "node": n["id"], "nodes": names}
+
+    hub._osu_maintenance = preflight
+    await hub._osu_preflight_cluster(nodes[0], {})
+    assert peak == {"preflight-start": 8, "preflight-unlock": 8, "preflight-status": 8}
+
+
+@pytest.mark.asyncio
+async def test_cluster_preflight_scope_change_does_not_send_queued_requests(monkeypatch):
+    """A scope change during a batch prevents queued sends and cancels all waits."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 12)
+    names = sorted(n["id"] for n in nodes)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def preflight(n, action):
+        verb = action.split(":")[0]
+        sent.append((verb, n["id"]))
+        if verb == "preflight-start":
+            if sum(v == verb for v, _ in sent) == 8:
+                entered.set()
+            await release.wait()
+        return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
+                "node": n["id"], "nodes": names}
+
+    hub._osu_maintenance = preflight
+    task = asyncio.create_task(hub._osu_preflight_cluster(nodes[0], {}))
+    await asyncio.wait_for(entered.wait(), 5)
+    hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-b"
+    release.set()
+    with pytest.raises(RuntimeError, match="same-tenant"):
+        await task
+    assert sum(verb == "preflight-start" for verb, _ in sent) == 8
+    assert sorted(node for verb, node in sent if verb == "preflight-cancel") == names
+    assert not any(verb == "preflight-unlock" for verb, _ in sent)
+
+
 @pytest.mark.asyncio
 async def test_cluster_patch_refuses_an_outdated_peer_before_patching(monkeypatch):
     """A missing peer capability cannot silently bypass the lock check."""

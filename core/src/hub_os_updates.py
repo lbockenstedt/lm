@@ -1909,12 +1909,27 @@ class HubOsUpdatesMixin:
         expected = sorted(names)
         request_id = uuid.uuid4().hex
         completed = False
+        gate = asyncio.Semaphore(8)
 
-        async def command_all(action: str) -> List[Dict[str, Any]]:
-            """Ask every agent concurrently so the preflight leases stay fresh."""
-            if not action.startswith("preflight-cancel:"):
-                check_scope()
-            return await asyncio.gather(*(self._osu_maintenance(p, action) for p in peers))
+        async def command_peers(targets: List[Dict[str, Any]], action: str) -> List[Dict[str, Any]]:
+            """Bound concurrent requests and settle them before cancelling a failed preflight."""
+            cancel = action.startswith("preflight-cancel:")
+
+            async def command(peer: Dict[str, Any]) -> Dict[str, Any]:
+                """Recheck scope after queueing and again after the reply."""
+                async with gate:
+                    if not cancel:
+                        check_scope()
+                    reply = await self._osu_maintenance(peer, action)
+                    if not cancel:
+                        check_scope()
+                    return reply
+
+            replies = await asyncio.gather(*(command(peer) for peer in targets), return_exceptions=True)
+            for reply in replies:
+                if isinstance(reply, BaseException):
+                    raise reply
+            return replies
 
         def validate(replies: List[Dict[str, Any]]) -> bool:
             """Refuse a failed, stale, cross-cluster or malformed response."""
@@ -1932,7 +1947,7 @@ class HubOsUpdatesMixin:
             run["current"] = f"{n['label']} — waiting for VM locks and backup tasks"
             self._osu_save()
             deadline = time.monotonic() + _MAINT_PREFLIGHT_TIMEOUT_S
-            replies = await command_all(f"preflight-start:{request_id}")
+            replies = await command_peers(peers, f"preflight-start:{request_id}")
             ready = validate(replies)
             while not ready:
                 if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
@@ -1942,15 +1957,12 @@ class HubOsUpdatesMixin:
                 pending = [peer for peer, reply in zip(peers, replies)
                            if reply["preflight"] == "unlock-required"]
                 if pending:
-                    check_scope()
-                    grants = await asyncio.gather(*(
-                        self._osu_maintenance(peer, f"preflight-unlock:{request_id}")
-                        for peer in pending))
+                    grants = await command_peers(pending, f"preflight-unlock:{request_id}")
                     if any(not isinstance(grant, dict) or grant.get("status") != "SUCCESS"
                            for grant in grants):
                         raise RuntimeError("maintenance unlock authorization failed")
                 await asyncio.sleep(_MAINT_POLL_S)
-                replies = await command_all(f"preflight-status:{request_id}")
+                replies = await command_peers(peers, f"preflight-status:{request_id}")
                 ready = validate(replies)
             if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
                 raise RuntimeError("maintenance preflight cancelled or window ended")
@@ -1958,7 +1970,7 @@ class HubOsUpdatesMixin:
             return request_id
         finally:
             if not completed:
-                replies = await command_all(f"preflight-cancel:{request_id}")
+                replies = await command_peers(peers, f"preflight-cancel:{request_id}")
                 for peer, reply in zip(peers, replies):
                     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
                         logger.warning("OS-UPDATE: %s preflight cancellation unconfirmed: %s",
