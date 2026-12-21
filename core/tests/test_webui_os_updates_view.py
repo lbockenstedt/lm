@@ -605,17 +605,70 @@ def test_os_updates_a_node_whose_reboot_did_not_finish_cleanly_needs_attention(h
             attention = page.locator("#osu-s-tenant-acme-attention").text_content()
             assert "o-01" not in attention
             # Each outcome has its own badge, on its own node.
-            for node, badge in (("m-01", "left in maintenance"), ("n-01", "reboot failed"),
+            for node, badge in (("m-01", "maintenance unverified"), ("n-01", "reboot failed"),
                                 ("q-01", "reboot not confirmed"), ("p-01", "not rebooted")):
                 row = page.locator(f"#osu-node-agent\\:{node}").text_content()
                 assert badge in row, (node, row)
-            assert attention.count("left in maintenance") == 1
+            # The drained badge says the last run could not confirm, and that it needs verifying.
+            assert "needs verification" in page.locator("#osu-node-agent\\:m-01 [title*='needs verification']").first.get_attribute("title")
+            assert attention.count("maintenance unverified") == 1
             assert attention.count("reboot failed") == 1 and attention.count("not rebooted") == 1
             assert attention.count("reboot not confirmed") == 1
             assert "maintenance mode NOT cleared: pmxcfs busy" in attention
             # The clean node is still simply up to date.
             _pick(page, "State", "current")
             assert "o-01" in page.locator("#osu-s-tenant-acme-current").text_content()
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_os_updates_a_reconciled_warning_shows_the_last_failure_as_escaped_text(hub_url_and_session):  # noqa: F811
+    """Keep escaped failure history without presenting maintenance clearance as reboot proof."""
+    base, token = hub_url_and_session
+    # A reconciled item keeps the failure text it replaced. That text comes from the hub, so if it
+    # carries markup it must show as text and never run.
+    hostile = '<img src=x onerror="window.__osu_xss = 1">rebooted, but maintenance mode NOT cleared'
+    data = {
+        "totals": {"with_updates": 0, "packages": 0}, "checked_at": 1700000000,
+        "nodes": [_node("m-01", "Acme"), _node("q-01", "Acme"), _node("o-01", "Acme")],
+        "run": {"status": "finished", "done": 3, "total": 3, "current": "", "items": [
+            {"key": "agent:m-01", "status": "done", "remaining": 0, "reboot_state": "not_started",
+             "auto_reboot": "maintenance verified clear; reboot still required",
+             "previous_auto_reboot": hostile},
+            {"key": "agent:q-01", "status": "done", "remaining": 0, "reboot_state": "maintenance_cleared",
+             "auto_reboot": "maintenance verified clear; no reboot currently required",
+             "previous_auto_reboot": hostile},
+            {"key": "agent:o-01", "status": "done", "remaining": 0, "reboot_state": "ok",
+             "auto_reboot": "rebooted (cluster maintenance mode)"}]},
+    }
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.route("**/api/os-updates", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            _pick(page, "State", "attention")
+            row = page.locator("#osu-node-agent\\:m-01")
+            assert "last run: " + hostile in row.text_content()
+            assert row.locator("img").count() == 0
+            # A node with no reboot due is shown as maintenance verified off, with no reboot claimed.
+            _pick(page, "State", "current")
+            no_reboot = page.locator("#osu-node-agent\\:q-01").text_content()
+            assert "maintenance verified clear; no reboot currently required" in no_reboot
+            assert "last run: " + hostile in no_reboot
+            assert "rebooted (cluster maintenance mode)" not in no_reboot and "scheduled" not in no_reboot
+            _pick(page, "State", "attention")
+            assert page.evaluate("window.__osu_xss === undefined") is True
             assert not errors, errors
         finally:
             browser.close()
