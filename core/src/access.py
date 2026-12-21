@@ -2524,6 +2524,7 @@ def clear_prefix_cache(hub) -> None:
     if cache is not None:
         cache.clear()
         vars(hub).get("_tenant_prefix_read_at", {}).clear()
+        vars(hub).get("_tenant_prefix_unavailable", set()).clear()
 
 
 def _live_read_newer_than_feed(hub, key) -> bool:
@@ -2948,6 +2949,19 @@ def known_tenant_prefixes(hub, tenant_id):
     return [p["prefix"] for p in rows if isinstance(p, dict) and p.get("prefix")]
 
 
+def tenant_prefix_snapshot_available(hub, tenant_id) -> bool:
+    """Distinguish a known empty scope from an unusable fallback."""
+    key, _payload = _prefix_scope(hub, tenant_id)
+    if not key:
+        return False
+    try:
+        if key in vars(hub).get("_tenant_prefix_unavailable", set()):
+            return False
+    except TypeError:
+        return False
+    return known_tenant_prefixes(hub, tenant_id) is not None
+
+
 async def fetch_tenant_prefixes(hub, tenant_id) -> list:
     """NetBox prefixes for an arbitrary tenant id (by slug), no admin no-op —
     the fetch shared by ``resolve_prefixes`` (session tenant) and
@@ -2975,7 +2989,7 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
     if hit and hit[1] > time.time():
         return list(hit[0])
 
-    def _remember(prefixes, ttl, live=False):
+    def _remember(prefixes, ttl, live=False, available=True):
         """Cache ``prefixes`` for ``ttl`` seconds and return them. ``live``
         marks NetBox's own answer, whose time ``known_tenant_prefixes``
         compares with the feed's copy; a fallback to that copy clears it."""
@@ -2983,8 +2997,13 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
             cache[key] = (list(prefixes), time.time() + ttl)
         try:
             read_at = vars(hub).setdefault("_tenant_prefix_read_at", {})
+            unavailable = vars(hub).setdefault("_tenant_prefix_unavailable", set())
         except TypeError:
             return prefixes
+        if available:
+            unavailable.discard(key)
+        else:
+            unavailable.add(key)
         if live:
             read_at[key] = time.time()
         else:
@@ -3002,10 +3021,41 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
         except Exception:
             return []
 
+    def _valid_rows(rows):
+        """A missing or malformed row cannot establish complete ownership."""
+        if not isinstance(rows, list):
+            return False
+        try:
+            for row in rows:
+                if not isinstance(row["prefix"], str):
+                    return False
+                ipaddress.ip_network(row["prefix"], strict=False)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return True
+
+    def _warm_available():
+        """Check that the fallback is a complete, usable prefix snapshot."""
+        rows = _feed_prefix_rows(hub, key)
+        return (_valid_rows(rows) and not _feed_invalidated(hub, key)
+                and _read_vrfs_newer_than_feed(hub, key) is None)
+
+    def _fallback():
+        """Mark an absent or invalidated feed as unknown, not an empty scope."""
+        return _remember(_from_warm(), _PREFIX_FAIL_TTL, available=_warm_available())
+
     # No NetBox spoke: use last-known prefixes.
     spoke_id = get_netbox_spoke(hub)
     if not spoke_id:
         logger.warning("fetch_tenant_prefixes tenant=%s: no connected NetBox spoke", tenant_id)
+        try:
+            unavailable = vars(hub).setdefault("_tenant_prefix_unavailable", set())
+            if _warm_available():
+                unavailable.discard(key)
+            else:
+                unavailable.add(key)
+        except TypeError:
+            pass
         return _from_warm()
     try:
         # Ask the spoke and pull out the prefix strings.
@@ -3013,6 +3063,15 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
         data = unwrap_spoke(result)
         rows = data.get("prefixes", []) if isinstance(data, dict) else []
         out = [p["prefix"] for p in rows if p.get("prefix")]
+        valid = (isinstance(data, dict) and str(data.get("status", "")).upper() == "SUCCESS"
+                 and _valid_rows(rows))
+        if out and not valid:
+            if not data.get("status") and _valid_rows(rows):
+                if _note_prefix_vrfs(hub, key, rows):
+                    await _persist_prefix_vrfs(hub, key)
+                return _remember(out, _PREFIX_FAIL_TTL, available=False)
+            logger.warning("fetch_tenant_prefixes tenant=%s: invalid prefix response", tenant_id)
+            return _fallback()
         # Save the VRFs only when this read named some: rows from an older
         # spoke would otherwise re-stamp what the hub knew from an older read
         # (or the feed's copy) as this read's answer.
@@ -3024,7 +3083,7 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
             # envelope, malformed reply) stays a WARNING.
             ok_empty = (isinstance(data, dict)
                         and str(data.get("status", "")).upper() == "SUCCESS"
-                        and isinstance(data.get("prefixes"), list))
+                        and data.get("prefixes") == [])
             (logger.info if ok_empty else logger.warning)(
                 "fetch_tenant_prefixes tenant=%s payload=%s spoke=%s returned none (resp=%s)",
                 tenant_id, payload, spoke_id, str(data)[:200])
@@ -3037,12 +3096,12 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
                 # gets here and forgets nothing.
                 await _forget_prefix_vrfs(hub, key)
                 return _remember([], _PREFIX_CACHE_TTL, live=True)
-            return _remember(_from_warm(), _PREFIX_FAIL_TTL)
+            return _fallback()
         return _remember(out, _PREFIX_CACHE_TTL, live=True)
     # Request failed: last-known prefixes, retried sooner.
     except Exception as e:
         logger.warning(f"Failed to fetch prefixes for tenant '{tenant_id}': {e}")
-        return _remember(_from_warm(), _PREFIX_FAIL_TTL)
+        return _fallback()
 
 
 def _scope_tenant_ids(hub) -> List[str]:
@@ -3064,7 +3123,11 @@ def _scope_tenant_ids(hub) -> List[str]:
     return tids
 
 
-async def _tenant_networks(hub) -> Dict[str, List[Any]]:
+class PrefixSnapshotUnavailable(Exception):
+    """A complete tenant-prefix snapshot could not be obtained."""
+
+
+async def _tenant_networks(hub, require_complete: bool = False) -> Dict[str, List[Any]]:
     """{tenant_id: [ip_network]} from each tenant's NetBox prefixes (tenant
     groups excluded; the built-in Admin tenant always included)."""
     tids = _scope_tenant_ids(hub)
@@ -3078,14 +3141,19 @@ async def _tenant_networks(hub) -> Dict[str, List[Any]]:
             async with sem:
                 try:
                     prefs = await fetch_tenant_prefixes(hub, tid)
-                except Exception:
+                except Exception as exc:
+                    if require_complete:
+                        raise PrefixSnapshotUnavailable(f"prefix fetch failed for {tid}") from exc
                     prefs = []
+                if require_complete and not tenant_prefix_snapshot_available(hub, tid):
+                    raise PrefixSnapshotUnavailable(f"prefix snapshot unavailable for {tid}")
                 nets: List[Any] = []
                 for p in prefs or []:
                     try:
                         nets.append(ipaddress.ip_network(str(p), strict=False))
-                    except Exception:
-                        pass
+                    except ValueError as exc:
+                        if require_complete:
+                            raise PrefixSnapshotUnavailable(f"invalid prefix for {tid}") from exc
                 return tid, nets
 
         # Collect the results.
@@ -3118,7 +3186,7 @@ def _prefix_owner(addr, nets_by_tid: Dict[str, List[Any]], hint: str = "") -> Op
     return hint_tid if hint_tid in best else best[0]
 
 
-async def attribute_by_prefix(hub, records: List[Dict[str, Any]]
+async def attribute_by_prefix(hub, records: List[Dict[str, Any]], require_complete: bool = False
                              ) -> Tuple[Dict[str, List[Dict[str, Any]]], int]:
     """Bucket records by tenant via IP prefix containment.
 
@@ -3142,7 +3210,8 @@ async def attribute_by_prefix(hub, records: List[Dict[str, Any]]
     helper); the caller normalizes MACs etc.
     """
     # Build the tenant->networks map once.
-    nets_by_tid = await _tenant_networks(hub)
+    nets_by_tid = (await _tenant_networks(hub, require_complete=True) if require_complete
+                   else await _tenant_networks(hub))
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     dropped = 0
     # Bucket each record by owner; count the ones without a valid IP or an owner.
