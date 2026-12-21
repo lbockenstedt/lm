@@ -113,6 +113,7 @@ def test_both_nw_scan_actions_render_partial_discovery_without_success_toasts(te
         const element = {{value: '', checked: false, innerHTML: ''}};
         globalThis.document = {{getElementById: () => element}};
         globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
         globalThis._nwtSelectedCreds = globalThis._nwtSources = globalThis._nwtParseList =
             globalThis._nwScanSources = globalThis._nwScanParseList = () => [];
         globalThis._nwActiveTenant = () => 't1';
