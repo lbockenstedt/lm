@@ -1342,6 +1342,8 @@ class ConsoleSpoke(BaseSpoke):
             await self.control_plane.send_to_hub("CONSOLE_PROBE_RESULT", {
                 "spoke_id": self.spoke_id, "port_id": port_id,
                 "tenant_id": self.store.get(port_id).get("tenant_id", ""),  # per-port override
+                "owner_revision": expected_revision if expected_revision is not None
+                else self._owner_revision(port_id),
                 "vendor": probe["vendor"], "identity": probe["identity"],
                 "banner": probe["banner"][-500:], "logged_in": probe["logged_in"],
                 "method": method, "product": self._port_product(port_id),

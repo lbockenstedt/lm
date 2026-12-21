@@ -303,6 +303,22 @@ def test_inflight_probe_cannot_restore_previous_owner_banner(monkeypatch, tmp_pa
     assert not (sp.store.get("p1").get("probe") or {}).get("banner")
 
 
+def test_probe_event_carries_owner_revision(monkeypatch, tmp_path):
+    """The hub can fence automatic identification from a delayed event."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    sp.store.update("p1", owner_revision="revision-1")
+    sent = []
+
+    async def send(command, payload):
+        sent.append((command, payload))
+
+    sp.control_plane = types.SimpleNamespace(send_to_hub=send)
+    asyncio.run(sp._emit_probe_result(
+        "p1", {"banner": "test", "identity": {"hostname": "device"}},
+        expected_revision="revision-1"))
+    assert sent[0][1]["owner_revision"] == "revision-1"
+
+
 def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp_path):
     """A queued device operation must not execute for a different tenant."""
     sp = _make_spoke(monkeypatch, tmp_path)

@@ -55,8 +55,9 @@ def _stub_llm(monkeypatch):
     monkeypatch.setattr(llm, "hub_llm_identify_enabled", lambda hub: True)
     monkeypatch.setattr(llm, "find_ab", lambda hub: "ab-1")
 
-    async def _fake_orchestrate(hub, agent, sid, port_id):
+    async def _fake_orchestrate(hub, agent, sid, port_id, **kwargs):
         hub.orchestrated.append((agent, sid, port_id))
+        hub.expected_revision = kwargs.get("expected_revision")
         return {"identified": False}
 
     monkeypatch.setattr(llm, "orchestrate", _fake_orchestrate)
@@ -70,6 +71,16 @@ def test_unidentified_port_escalates_to_llm_and_skips_sync():
     }))
     assert hub.orchestrated == [("ab-1", "console-1", "usb-067b:2303@6-2.4")]
     assert hub.synced == []  # placeholder device NOT created
+
+
+def test_auto_escalation_keeps_probe_owner_revision():
+    """A delayed probe cannot initiate capture under a later port owner."""
+    hub = _Hub()
+    _run(hub._handle_console_probe("console-1", {
+        "port_id": "usb-1", "vendor": None, "identity": {},
+        "banner": "unknown", "method": "login", "owner_revision": "revision-1",
+    }))
+    assert hub.expected_revision == "revision-1"
 
 
 def test_gleaned_hostname_without_vendor_still_escalates():

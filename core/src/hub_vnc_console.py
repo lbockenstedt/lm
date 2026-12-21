@@ -463,7 +463,8 @@ class HubVncConsoleMixin:
             return False
         # Run the identify flow; any failure is logged and reported as "not run".
         try:
-            await llm.orchestrate(self, agent, spoke_id, port_id)
+            await llm.orchestrate(self, agent, spoke_id, port_id,
+                                  expected_revision=data.get("owner_revision"))
             logger.info("console: auto-escalated %s to AI identify "
                         "(local fingerprint found nothing)", port_id)
             return True
