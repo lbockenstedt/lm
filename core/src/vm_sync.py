@@ -9,10 +9,9 @@ resolve via inheritance once ``VmSyncMixin`` is added to ``LabManagerHub`` bases
 The method bodies take ``self`` and use the same state/spoke helpers as the
 endpoint sync, so there is no rename and no churn.
 
-The hypervisor source (pxmx / Proxmox) is the source of truth for the VM
-inventory; each sync is authoritative for the tenant (payload carries
-``replace=True`` → the netbox spoke overwrites that tenant's NetBox VM set to
-match, deleting stale records). The netbox spoke's write handler
+The hypervisor source (pxmx / Proxmox) supplies VM inventory. Syncs upsert
+reported VMs without deleting missing records because completeness cannot yet
+be verified. The netbox spoke's write handler
 (``NETBOX_SYNC_VMS`` / ``sync_vms``) lives in the external netbox spoke repo
 (not in this tree); the hub only schedules + relays + records per-tenant
 last-sync status. The hypervisor source is selectable via the ``source`` config
@@ -83,9 +82,8 @@ class VmSyncMixin:
     with vCPUs/disk/cluster/primary_ip4 populated. The hypervisor source is
     selectable via the ``source`` config field (default "proxmox"); adding a
     product is a one-entry addition to ``HYPERVISOR_SOURCES`` below + a spoke
-    that implements the list-vms command. The hypervisor source is the source
-    of truth: each sync is authoritative for the tenant (payload carries
-    replace=True → the spoke overwrites that tenant's NetBox VM set to match).
+    that implements the list-vms command. Inventory is upserted without
+    deleting absent records while completeness cannot be verified.
     The netbox write handler lives in the external netbox spoke repo (not in
     this tree); the hub only schedules + relays + records per-tenant last-sync
     status.
@@ -258,13 +256,12 @@ class VmSyncMixin:
         """Pull ALL VMs from the configured hypervisor source once, attribute
         each to a tenant by matching its Proxmox ``tags`` against tenants'
         ``proxmox_tag`` (first match wins; no match → unassigned), and push the
-        full set to NetBox in one ``NETBOX_SYNC_VMS`` call with ``replace=True``.
+        reported rows to NetBox in one ``NETBOX_SYNC_VMS`` call without deletion.
 
-        NetBox becomes a complete mirror of the cluster: tagged VMs → their
+        Tagged VMs go to their
         NetBox tenant; untagged VMs (or a tag matching no tenant) → created with
         no NetBox tenant (a global/unassigned record). Every VM carries all
-        attributes every sync. Replace-delete removes NetBox VMs destroyed in
-        Proxmox (cluster-wide, proxmox-sourced only).
+        attributes every sync. Missing VMs remain in NetBox.
 
         Returns ``{status, pushed, errors, skipped, deleted, vms_total,
         per_tenant, results, message}`` where ``results`` is a per-tenant
@@ -326,12 +323,12 @@ class VmSyncMixin:
                     "results": [], "message": f"{label}: {e}"}
         # One row per cluster VM.
         raw_vms = _dedupe_by_cluster_vmid(raw_vms)
-        # A partial or empty poll cannot authorize cluster-wide deletion.
-        replace = bool(raw_vms) and not failed and not agent_id
-        if not replace:
-            logger.warning("vm sync ALL: %s inventory is empty, incomplete or agent-scoped "
-                           "(%d of %d spokes incomplete: %s) — upserting only",
-                           label, len(failed), len(spokes), ", ".join(failed))
+        # Connected spokes can omit disconnected agents or other offline spokes.
+        # Their replies cannot establish the completeness needed for deletion.
+        replace = False
+        logger.warning("vm sync ALL: %s inventory completeness cannot be verified "
+                       "(%d of %d spokes incomplete: %s) — upserting only",
+                       label, len(failed), len(spokes), ", ".join(failed))
 
         # Attribute + normalize each VM. tagged → that tenant's netbox slug;
         # untagged/no-match → tenant_slug None (NetBox creates it unassigned).
@@ -490,7 +487,7 @@ class VmSyncMixin:
                         "deleted=%d errors=%d rows=%d",
                         overall, len(vms), pushed, skipped, deleted, errors,
                         len(results))
-        # The sync just upserted hypervisor VMs into NetBox (replace=True) — drop
+        # The sync just upserted hypervisor VMs into NetBox — drop
         # + re-fetch the netbox_devices tenant cache so a non-admin viewer sees
         # new/removed/re-tagged VM-backed devices immediately. Only when the
         # sync actually touched NetBox (pushed or deleted > 0). Best-effort.

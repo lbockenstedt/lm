@@ -69,12 +69,21 @@ def _run(hub):
     return asyncio.new_event_loop().run_until_complete(hub.sync_all_vms())
 
 
-def test_lists_every_hypervisor_spoke_and_replaces():
+def test_lists_every_hypervisor_spoke_without_unverified_deletion():
     hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")],
                 "pxmx-b": [_vm("B", "n1", 200, "b1"), _vm("B", "n2", 201, "b2")]})
     _run(hub)
     assert sorted(v["name"] for v in hub.pushed["vms"]) == ["a1", "b1", "b2"]
-    assert hub.pushed["replace"] is True
+    assert hub.pushed["replace"] is False
+
+
+def test_nonempty_reply_cannot_prove_disconnected_agents_are_included():
+    """A live agent's rows cannot authorize deletion of an unreported agent's VMs."""
+    hub = _Hub({"pxmx-a": {"status": "SUCCESS", "agent_count": 1,
+                            "vms": [_vm("A", "n1", 100, "live")]}})
+    _run(hub)
+    assert [vm["name"] for vm in hub.pushed["vms"]] == ["live"]
+    assert hub.pushed["replace"] is False
 
 
 def test_failed_spoke_disables_replace_delete():
