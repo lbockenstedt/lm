@@ -15,8 +15,8 @@ function markup(state) {
     const selected = data.instances.find(i => i.id === state.selected) || data.instances[0];
     const own = selected?.protected || [];
     const users = selected?.users || [];
-    const choices = users.concat(own.filter(e => !users.some(
-        u => u.id === e.id || u.username.toLowerCase() === e.username.toLowerCase())));
+    const absent = own.filter(e => !users.some(
+        u => u.id === e.id || u.username.toLowerCase() === e.username.toLowerCase()));
     const candidates = users.filter(u => u.status === 'inactive').slice(0, 100);
     return safeHtml`<div class="space-y-4">
         <h2 class="text-xl font-bold text-slate-800">Compliance - Accounts</h2>
@@ -54,22 +54,29 @@ function markup(state) {
             ${canEdit ? safeHtml`<button data-action="audit" data-id="${selected.id}"
                 title="Read all account pages and last-login evidence; never remove a user"
                 ${busy ? safeHtml`disabled` : ''} class="border rounded px-3 py-1">Audit now</button>` : ''}
+            ${canEdit ? safeHtml`<form data-submit="policy" data-id="${selected.id}" class="space-y-3">` : ''}
             <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                <thead><tr class="text-left border-b"><th>Account</th><th>Last login</th><th>Status</th></tr></thead>
-                <tbody>${users.map(u => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${u.username}</td>
-                    <td class="pr-3">${date(u.lastLogin)}</td><td>${u.status}</td></tr>`)}</tbody></table></div>
-            ${canEdit ? safeHtml`<form data-submit="policy" data-id="${selected.id}" class="space-y-3 border rounded p-3">
+                <thead><tr class="text-left border-b"><th>Account</th>${canEdit ? safeHtml`<th>Protected</th>` : ''}
+                    <th>Last login</th><th>Status</th></tr></thead>
+                <tbody>${users.map(u => {
+                    const checked = own.some(e => e.id === u.id || e.username.toLowerCase() === u.username.toLowerCase());
+                    const inherited = u.status === 'protected' && !checked;
+                    return safeHtml`<tr class="border-b"><td class="py-2 pr-3">${u.username}</td>
+                        ${canEdit ? safeHtml`<td class="pr-3"><input type="checkbox" name="protected" value="${u.id}"
+                            data-input="policyInput" aria-label="Protect ${u.username}"
+                            title="${inherited ? 'Protected by another instance' : 'Save policy to protect this account from removal'}"
+                            ${checked || inherited ? safeHtml`checked` : ''} ${busy || inherited ? safeHtml`disabled` : ''}></td>` : ''}
+                        <td class="pr-3">${date(u.lastLogin)}</td><td>${u.status}</td></tr>`;
+                })}</tbody></table></div>
+            ${canEdit ? safeHtml`
                 <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-3">
                 <h4 class="font-semibold">Protected accounts and removal policy</h4>
                 <p class="text-xs text-slate-500">Select essential administrators, break-glass accounts, automation accounts and the API credential owner.
                     Save protections before purging. Previously selected accounts remain protected even when absent from the current list.</p>
-                <div class="flex flex-wrap gap-3">${choices.map(u => {
-                    const checked = own.some(e => e.id === u.id || e.username.toLowerCase() === u.username.toLowerCase());
-                    const inherited = u.status === 'protected' && !checked;
-                    return safeHtml`<label class="text-sm"><input type="checkbox" name="protected" value="${u.id}"
-                        data-input="policyInput" ${checked ? safeHtml`checked` : ''} ${inherited ? safeHtml`disabled` : ''}>
-                        ${u.username}${inherited ? ' (protected by another instance)' : ''}</label>`;
-                })}</div>
+                ${absent.length ? safeHtml`<p class="text-xs">Protected accounts absent from this audit:</p>
+                    <div class="flex flex-wrap gap-3">${absent.map(u => safeHtml`
+                        <label class="text-sm"><input type="checkbox" name="protected" value="${u.id}"
+                            data-input="policyInput" checked title="Save policy to retain or remove this protection"> ${u.username}</label>`)}</div>` : ''}
                 <label class="text-sm">Inactivity period (days) <input type="number" name="period_days"
                     data-input="policyInput" min="1" max="3650" required value="${selected.period_days}"
                     class="border rounded px-2 py-1 w-24"></label>
