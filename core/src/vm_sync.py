@@ -326,9 +326,11 @@ class VmSyncMixin:
         # Connected spokes can omit disconnected agents or other offline spokes.
         # Their replies cannot establish the completeness needed for deletion.
         replace = False
-        logger.warning("vm sync ALL: %s inventory completeness cannot be verified "
-                       "(%d of %d spokes incomplete: %s) — upserting only",
-                       label, len(failed), len(spokes), ", ".join(failed))
+        # Warn when a spoke failed; otherwise the upsert-only mode is routine.
+        logger.log(logging.WARNING if failed else logging.INFO,
+                   "vm sync ALL: %s inventory completeness cannot be verified "
+                   "(%d of %d spokes incomplete: %s) — upserting only",
+                   label, len(failed), len(spokes), ", ".join(failed))
 
         # Attribute + normalize each VM. tagged → that tenant's netbox slug;
         # untagged/no-match → tenant_slug None (NetBox creates it unassigned).
