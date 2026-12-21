@@ -1197,7 +1197,7 @@ async function csRenderSimHardware() {
         }
         return `<details class="hpe-card rounded-lg p-0 shadow-sm overflow-hidden">
           <summary class="flex items-center justify-between px-5 py-3 cursor-pointer hover:bg-slate-50">
-            <span class="font-bold text-slate-700">${csEscape(s.spoke_name || s.spoke_id)}</span>${csOnlineBadge(s.spoke_online)}${csThrottleBadge(s.spoke_id)}
+            <span class="font-bold text-slate-700">${csEscape(String(s.spoke_name || s.spoke_id || '').toUpperCase())}</span>${csOnlineBadge(s.spoke_online)}${csThrottleBadge(s.spoke_id)}
           </summary>
           <div class="px-5 pb-5 border-t border-slate-100">${html}</div>
         </details>`;
@@ -1240,7 +1240,7 @@ async function csRenderSimClientCount() {
         }
         return `<details class="hpe-card rounded-lg p-0 shadow-sm overflow-hidden">
           <summary class="flex items-center justify-between px-5 py-3 cursor-pointer hover:bg-slate-50">
-            <span class="font-bold text-slate-700">${csEscape(s.spoke_name || s.spoke_id)}</span>${csOnlineBadge(s.spoke_online)}${csThrottleBadge(s.spoke_id)}
+            <span class="font-bold text-slate-700">${csEscape(String(s.spoke_name || s.spoke_id || '').toUpperCase())}</span>${csOnlineBadge(s.spoke_online)}${csThrottleBadge(s.spoke_id)}
           </summary>
           <div class="px-5 pb-5 border-t border-slate-100">${html}</div>
         </details>`;
@@ -4194,7 +4194,7 @@ async function csRenderConfig() {
         const px = await csFetch(`/aggregate/proxmox?tenant_id=${csTenant()}`);
         const hosts = (px && px.hosts) || [];
         const rows = hosts.map(h => `<tr>
-          <td class="px-3 py-2 text-sm">${csEscape(h.spoke_name || h.spoke_id)}</td>
+          <td class="px-3 py-2 text-sm">${csEscape(String(h.spoke_name || h.spoke_id || '').toUpperCase())}</td>
           <td class="px-3 py-2">${csOnlineBadge(h.spoke_online)}</td>
           <td class="px-3 py-2 font-mono text-xs text-slate-500">${csEscape(h.sim_conf_read_error || '—')}</td>
           <td class="px-3 py-2 text-xs text-slate-500">${csEscape(h.hub_last_checkin ? new Date(h.hub_last_checkin * 1000).toLocaleString() : '—')}</td>
@@ -6247,7 +6247,7 @@ window.csRenderSimTagHealth = async function () {
             : 'all tags in sync')
         + ` · ${spokes.length} spoke(s)`);
     el.innerHTML = spokes.map(sp => {
-        const title = esc(sp.spoke_name || sp.spoke_id || 'spoke');
+        const title = esc(String(sp.spoke_name || sp.spoke_id || 'spoke').toUpperCase());
         if (sp.unreachable) {
             return `<div class="border border-slate-200 rounded-md p-3 mb-2">
                 <div class="text-xs font-bold text-slate-600">${title}</div>
@@ -6428,7 +6428,7 @@ function _csDhcpWho(s) {
     const id = String(s.spoke_id || '');
     const nm = String(s.spoke_name || '').trim();
     return nm
-        ? `<span class="text-xs font-bold text-slate-700">${escapeHtml(nm)}</span>`
+        ? `<span class="text-xs font-bold text-slate-700">${escapeHtml(nm.toUpperCase())}</span>`
           + `<span class="text-xs font-mono text-slate-500 ml-1.5">${escapeHtml(id.slice(0, 8))}</span>`
         : `<span class="font-mono text-xs text-slate-700">${escapeHtml(id)}</span>`;
 }
@@ -8250,7 +8250,7 @@ window.csTestCentral = async function () {
     const out = csEl('cs-csc-test');
     try {
         const r = await csFetch(`/${csTenant()}/test-central?tenant_id=${csTenant()}`, { method: 'POST', body: JSON.stringify({}) });
-        const rows = (r.spokes || []).map(s => `<div>${csEscape(s.spoke_name)}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
+        const rows = (r.spokes || []).map(s => `<div>${csEscape(String(s.spoke_name || '').toUpperCase())}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
         if (out) out.innerHTML = rows || '<i>No spokes reporting central state.</i>';
     } catch (e) { console.error('csTestCentral: test-central failed', e); if (out) out.textContent = 'Test failed: ' + (e.message || e); }
 };
@@ -8586,7 +8586,7 @@ window.csTestCentralOnPrem = async function () {
     const out = csEl('cs-cop-csc-test');
     try {
         const r = await csFetch(`/${csTenant()}/test-central-on-prem?tenant_id=${csTenant()}`, { method: 'POST', body: JSON.stringify({}) });
-        const rows = (r.spokes || []).map(s => `<div>${csEscape(s.spoke_name)}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
+        const rows = (r.spokes || []).map(s => `<div>${csEscape(String(s.spoke_name || '').toUpperCase())}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
         if (out) out.innerHTML = rows || '<i>No spokes reporting central state.</i>';
     } catch (e) { console.error('csTestCentralOnPrem: test-central-on-prem failed', e); if (out) out.textContent = 'Test failed: ' + (e.message || e); }
 };
@@ -8843,7 +8843,7 @@ window.csTestMist = async function () {
     const out = csEl('cs-msc-test');
     try {
         const r = await csFetch(`/${csTenant()}/test-mist?tenant_id=${csTenant()}`, { method: 'POST', body: JSON.stringify({}) });
-        const rows = (r.spokes || []).map(s => `<div>${csEscape(s.spoke_name)}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
+        const rows = (r.spokes || []).map(s => `<div>${csEscape(String(s.spoke_name || '').toUpperCase())}: token=${csEscape(s.token_state || '—')} valid=${csEscape(s.token_valid)} status=${csEscape(s.status || '—')}</div>`).join('');
         if (out) out.innerHTML = rows || '<i>No spokes reporting mist state.</i>';
     } catch (e) { console.error('csTestMist: test-mist failed', e); if (out) out.textContent = 'Test failed: ' + (e.message || e); }
 };
@@ -9502,7 +9502,7 @@ function csFleetRecloneProgress() {
         const total = Number(rs.total || 0);
         const done = Number(rs.completed || 0) + Number(rs.failed || 0);
         const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-        const host = csEscape(h.spoke_name || h.spoke_hostname || h.spoke_id || '');
+        const host = csEscape(String(h.spoke_name || h.spoke_hostname || h.spoke_id || '').toUpperCase());
         const cur = rs.current_vm ? ` · recloning VM ${csEscape(String(rs.current_vm))}` : '';
         const ph = rs.phase ? ` (${csEscape(rs.phase)})` : '';
         const bar = total
@@ -9534,7 +9534,7 @@ function csAutoProvLivePanel() {
     // delete and reclone, not just the USB-driven flow.
     const flight = [];
     (csVmHosts || []).forEach(h => {
-        const host = h.spoke_name || h.spoke_hostname || h.spoke_id || '';
+        const host = String(h.spoke_name || h.spoke_hostname || h.spoke_id || '').toUpperCase();
         const px = (h && h.proxmox) || {};
         const vms = csHostVms(h);
         csAutoProvRunState(px, vms).items
@@ -10298,7 +10298,7 @@ async function csRenderVmServerVms() {
             const vv = Object.assign({}, v);
             vv._spoke = hh.spoke_id;
             vv._host = hn;
-            vv._hostlabel = hh.spoke_name || hn;
+            vv._hostlabel = String(hh.spoke_name || hn).toUpperCase();
             vv._shed_at = shed[String(v.vmid)] || null;
             vv._reboot_at = reboot[String(v.vmid)] || null;
             vv._key = csVmKey(vv);
@@ -10330,7 +10330,7 @@ async function csRenderVmServerVms() {
             const pv = {
                 vmid: it.vmid, name: it.vm_name || '', prov_status: 'provisioning', status: '',
                 _placeholder: true, _spoke: hh.spoke_id, _host: hn,
-                _hostlabel: hh.spoke_name || hn, _vidpid: it.vidpid || it.bus || '',
+                _hostlabel: String(hh.spoke_name || hn).toUpperCase(), _vidpid: it.vidpid || it.bus || '',
             };
             pv._key = csVmKey(pv);
             vms.push(pv);
@@ -12467,7 +12467,7 @@ function csLinkApprovalCard(h) {
     // Show the readable spoke NAME (not the bare UUID); keep a short id hint for
     // correlation when a display name exists.
     const _sid = String(h.spoke_id || '');
-    const via = ` · via ${csEscape(spokeName)}${(spokeName !== _sid && _sid) ? ' (' + csEscape(_sid.slice(0, 8)) + ')' : ''}`;
+    const via = ` · via ${csEscape(String(spokeName || '').toUpperCase())}${(spokeName !== _sid && _sid) ? ' (' + csEscape(_sid.slice(0, 8)) + ')' : ''}`;
     let src;
     if (h.host_online) src = `<span class="text-green-600 font-bold">Live</span>${via}`;
     else if (h.host_stale) src = `<span class="text-amber-600 font-bold">Stale (${csEscape(csAgeShort(h.host_age_s))})</span>${via}`;
@@ -12482,7 +12482,7 @@ function csLinkApprovalCard(h) {
     return `<div class="hpe-card rounded-lg p-4 shadow-sm mb-4">
       <p class="text-xs font-bold text-slate-500 mb-2">Link &amp; Approval</p>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-sm text-slate-700">
-        <div><span class="text-slate-500">Spoke:</span> ${csEscape(String(spokeName))} ${spokeDot}</div>
+        <div><span class="text-slate-500">Spoke:</span> ${csEscape(String(spokeName || '').toUpperCase())} ${spokeDot}</div>
         <div id="cs-link-agent"><span class="text-slate-500">Agent link:</span> <span class="text-slate-500">checking…</span></div>
         <div class="sm:col-span-2"><span class="text-slate-500">Source:</span> ${src}</div>
         <div class="sm:col-span-2"><span class="text-slate-500">Reconnects:</span> ${rc}${drop}</div>
@@ -13098,9 +13098,9 @@ async function csRenderSetupDiagnostics() {
                          (a.decision || '').startsWith('SKIP') ? 'text-amber-600' : 'text-slate-500';
         return `<tr class="border-b border-slate-100 hover:bg-slate-50 align-top">
       <td class="px-4 py-2">
-        <div class="text-xs font-medium text-slate-700" title="${csEscape(a.agent_id || '')}">${csEscape(a.hostname || _spokeLabelFor(a.agent_id || '') || '—')}</div>
+        <div class="text-xs font-medium text-slate-700" title="${csEscape(a.agent_id || '')}">${csEscape(String(a.hostname || _spokeLabelFor(a.agent_id || '') || '—').toUpperCase())}</div>
       </td>
-      <td class="px-4 py-2 text-xs text-slate-500" title="${csEscape(a.host_spoke || '')}">${csEscape(a.host_spoke ? _spokeLabelFor(a.host_spoke) : '—')}</td>
+      <td class="px-4 py-2 text-xs text-slate-500" title="${csEscape(a.host_spoke || '')}">${csEscape(String(a.host_spoke ? _spokeLabelFor(a.host_spoke) : '—').toUpperCase())}</td>
       <td class="px-4 py-2 text-xs ${_decClass}">${csEscape(a.decision || '—')}</td>
       <td class="px-4 py-2 font-mono text-xs whitespace-nowrap" title="inbox · accepted · re-queued · gave up · completed · failed">
         ${_n(a.last_inbox_count, 'text-slate-600')}<span class="text-slate-500">·</span>${_n(a.accepted, 'text-emerald-600')}<span class="text-slate-500">·</span>${_n(a.requeued, 'text-amber-600')}<span class="text-slate-500">·</span>${_n(a.gave_up, 'text-red-600')}<span class="text-slate-500">·</span>${_n(a.completed, 'text-slate-600')}<span class="text-slate-500">·</span>${_n(a.failed, 'text-red-600')}
@@ -13197,7 +13197,7 @@ const _CS_CAUSE_STYLE = {
 function _csDongleDiagHost(h) {
     const px = h.proxmox || {};
     const d = px.usb_diagnostics;
-    const name = csEscape(h.spoke_name || h.spoke_hostname || h.spoke_id || '?');
+    const name = csEscape(String(h.spoke_name || h.spoke_hostname || h.spoke_id || '?').toUpperCase());
     if (!d || !d.generated_at) {
         return `<div class="border border-slate-200 rounded-lg p-3 mb-3">
           <div class="flex items-center justify-between mb-1">
