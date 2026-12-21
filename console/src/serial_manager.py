@@ -988,6 +988,7 @@ class PortChannel:
             CaptureLog(port_id, _capture_max_bytes()) if _capture_max_bytes() else None)
         self.capture = bytearray()
         self._capture_lock = threading.RLock()
+        self._capture_generation = 0
         # Seeded from the persisted telemetry so a restart doesn't report a
         # long-known device as "never seen" / 0 bytes until it next speaks.
         # Activity counters, seeded from the saved telemetry.
@@ -1060,6 +1061,8 @@ class PortChannel:
         # Read until stopped.
         while not self._stop.is_set():
             try:
+                with self._capture_lock:
+                    generation = self._capture_generation
                 data = self.ser.read(1024)
             # Read error: exit quietly if we are stopping; otherwise mark the reader dead
             # and send each session an empty chunk.
@@ -1077,8 +1080,12 @@ class PortChannel:
                 return
             # Record the data and pass it to each session.
             if data:
-                self._record(data)  # always capture, even with no attached user
-                for sid in list(self.sessions):
+                with self._capture_lock:
+                    if generation != self._capture_generation:
+                        continue
+                    self._record(data)  # always capture, even with no attached user
+                    recipients = tuple(self.sessions)
+                for sid in recipients:
                     self.on_data(sid, data)
         # Loop ended.
         self._reader_alive = False
@@ -1264,6 +1271,7 @@ class PortChannel:
                 log.archive(banner.encode("utf-8"))
             self.capture.clear()
             change_owner()
+            self._capture_generation += 1
 
     def snapshot(self) -> Dict[str, Any]:
         """Live telemetry for the port listing. ``last_activity``/``capture_bytes``

@@ -455,6 +455,37 @@ def test_capture_owner_change_archives_old_bytes_before_accepting_new_ones(monke
     assert archives[0].read_bytes() == b"previous tenant"
 
 
+def test_capture_discards_read_in_flight_during_owner_change(monkeypatch, tmp_path):
+    """A read begun under the old owner cannot reach a new session."""
+    import threading
+
+    _use_fake_serial(monkeypatch)
+    monkeypatch.setattr(m, "_capture_dir", lambda: tmp_path)
+    delivered = []
+    chan = m.PortChannel("p1", "/dev/ttyUSB0", {}, lambda sid, data: delivered.append((sid, data)))
+    entered, release = threading.Event(), threading.Event()
+
+    def read(_size):
+        entered.set()
+        assert release.wait(5)
+        return b"previous tenant"
+
+    chan.ser.read = read
+    thread = threading.Thread(target=chan._read_loop)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        chan.archive_capture(lambda: None)
+        chan.sessions.add("new-session")
+    finally:
+        chan._stop.set()
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert chan.capture_tail() == b""
+    assert delivered == []
+
+
 def test_capture_archive_failure_does_not_change_owner(monkeypatch, tmp_path):
     """A failed archive must not run the owner change."""
     _use_fake_serial(monkeypatch)
