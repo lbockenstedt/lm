@@ -1412,9 +1412,13 @@ def _pxmx_hide_empty_cache_agents(data, hidden):
     owners = data.get("_pxmx_empty_cache_agents")
     if not isinstance(owners, list):
         return data
+    hidden_names = {str(name).strip().lower() for name in hidden}
+    # Disk cache substitutes the agent ID when the hostname was not reported.
     return {**data, "_pxmx_empty_cache_agents": [
         row for row in owners
-        if isinstance(row, dict) and row.get("node") and row["node"] not in hidden
+        if isinstance(row, dict) and row.get("node") and str(row["node"]).strip()
+        and str(row["node"]).strip().lower() not in hidden_names
+        and str(row["node"]).strip().lower() != str(row.get("agent_id") or "").strip().lower()
     ]}
 
 

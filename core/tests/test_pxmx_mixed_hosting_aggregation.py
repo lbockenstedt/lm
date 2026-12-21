@@ -165,6 +165,13 @@ def test_offline_roster_row_does_not_hide_empty_cache_warning():
     assert pxmx._pxmx_visible_stale(data, ("nodes",))["stale"] is True
 
 
+@pytest.mark.parametrize("hostname", ["HOST-A", "agent-a", ""])
+def test_hidden_host_warning_excludes_unverifiable_cache_names(hostname):
+    """Case variants and agent-id hostname fallbacks cannot bypass hiding."""
+    data = {"_pxmx_empty_cache_agents": [{"agent_id": "agent-a", "node": hostname}]}
+    assert pxmx._pxmx_hide_empty_cache_agents(data, {"host-a"})["_pxmx_empty_cache_agents"] == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["nodes", "vms"])
 async def test_empty_cached_agent_moved_to_another_spoke_is_not_stale_for_admin(kind):
