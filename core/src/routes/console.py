@@ -538,29 +538,48 @@ def register(app, hub, ctx):
         identify, config get/push). A non-admin may only act on a port it can see
         in the listing (see :func:`_console_tenant_ok`): dedicated to one of its
         tenants, or a SHARED-tenant device whose IP is in its prefixes. Admin
-        bypasses. The port's effective tenant + device IP are resolved from
-        CONSOLE_LIST_PORTS (best-effort: a fetch failure falls back to the
-        agent's whole-agent tenant, fail-closed if that isn't accessible)."""
+        bypasses. Resolve the port's effective tenant and device IP from
+        CONSOLE_LIST_PORTS; inherit the agent's tenant only for a live port
+        without an override."""
         # Must be logged in; admins can act on any port.
         sess = _session_user(request)
         if not sess:
             raise HTTPException(status_code=401, detail="Authentication required")
         if _is_admin(sess):
             return
-        # Look up the port's tenant override and device IP from the agent (best effort).
+        # A failed or ambiguous lookup cannot prove that the port has no override.
         pid = str(port_id or "").strip()
-        override, device_ip = "", None
-        if pid:
-            try:
-                lr = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
-                match = next((x for x in (_console_unwrap(lr).get("ports") or [])
-                              if str(x.get("port_id", "")) == pid), None)
-                override = (match or {}).get("tenant_id") or ""
-                device_ip = ((match or {}).get("probe") or {}).get("identity", {}).get("ip")
-            except Exception:  # noqa: BLE001
-                pass
+        if not pid:
+            raise HTTPException(status_code=400, detail="port_id is required")
+        try:
+            lr = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
+        except Exception as exc:
+            logger.warning("console: cannot verify port tenant for %s: %s", sid, type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Cannot verify console port tenant") from exc
+        try:
+            data = _console_unwrap(lr)
+        except (AttributeError, TypeError) as exc:
+            raise HTTPException(status_code=502, detail="Invalid console port response") from exc
+        ports = data.get("ports") if isinstance(data, dict) else None
+        if (not isinstance(ports, list) or any(not isinstance(p, dict) for p in ports)
+                or data.get("status") not in (None, "SUCCESS")):
+            raise HTTPException(status_code=502, detail="Invalid console port response")
+        matches = [p for p in ports if str(p.get("port_id", "")) == pid]
+        if not matches:
+            raise HTTPException(status_code=404, detail="Console port not found")
+        if len(matches) != 1:
+            raise HTTPException(status_code=502, detail="Ambiguous console port response")
+        match = matches[0]
+        probe = match.get("probe") or {}
+        identity = (probe.get("identity") or {}) if isinstance(probe, dict) else None
+        if not isinstance(identity, dict):
+            raise HTTPException(status_code=502, detail="Invalid console port response")
+        override = match.get("tenant_id")
+        if override is not None and (isinstance(override, bool) or not isinstance(override, (str, int))):
+            raise HTTPException(status_code=502, detail="Invalid console port response")
+        device_ip = identity.get("ip")
         # The port's tenant (override, else the agent's) must pass the tenant check.
-        eff = override or (hub.state.get_spoke_tenant(sid) or "")
+        eff = override if override is not None and override != "" else (hub.state.get_spoke_tenant(sid) or "")
         if not await _console_tenant_ok(sess, sid, eff, device_ip):
             raise HTTPException(status_code=403,
                                 detail="not authorized for this console port's tenant")
