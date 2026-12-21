@@ -1384,6 +1384,11 @@ def _pxmx_spoke_inventory(hub, data, sid, tid, spokes):
     return _filter_pxmx_inventory(hub, out, tid, spokes)
 
 
+def _pxmx_vm_key(vm):
+    """Return the identity used to merge VM inventory."""
+    return vm.get("unique_id") or (vm.get("node"), vm.get("vmid"))
+
+
 def _pxmx_freshest_rows(rows, stale_spokes):
     """Prefer live rows on timestamp ties and report retained cached rows."""
     ordered = sorted(rows, key=lambda row: row[2].get("spoke_id") in stale_spokes)
@@ -1391,13 +1396,22 @@ def _pxmx_freshest_rows(rows, stale_spokes):
     return selected, any(row.get("spoke_id") in stale_spokes for row in selected)
 
 
-def _pxmx_visible_stale(data, fields):
-    """Recompute upstream stale status after visibility filtering."""
-    if not isinstance(data, dict) or "_pxmx_stale_spokes" not in data:
+def _pxmx_visible_stale(data, fields, pinned_stale=None):
+    """Recompute visible staleness using pinned-reply overrides when present."""
+    if not isinstance(data, dict):
         return data
+    pinned_stale = pinned_stale or {}
+    if "_pxmx_stale_spokes" not in data:
+        # Older cached envelopes have no provenance: retain their stale flag.
+        if "vms" in fields and any(pinned_stale.get(_pxmx_vm_key(vm)) is True
+               for vm in data.get("vms", []) or [] if isinstance(vm, dict)):
+            return {**data, "stale": True}
+        return data
+
     out = dict(data)
     stale_spokes = set(out.pop("_pxmx_stale_spokes"))
-    if any(row.get("spoke_id") in stale_spokes
+    if any(pinned_stale.get(_pxmx_vm_key(row), row.get("spoke_id") in stale_spokes)
+           if field == "vms" else row.get("spoke_id") in stale_spokes
            for field in fields for row in out.get(field, []) or []
            if isinstance(row, dict)):
         out["stale"] = True
@@ -1469,7 +1483,7 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
                     # (node, vmid) key collides every VM missing BOTH fields
                     # (e.g. minimal test/mock payloads) into one, silently
                     # dropping genuinely distinct VMs from different hosts.
-                    key = vm.get("unique_id") or (vm.get("node"), vm.get("vmid"))
+                    key = _pxmx_vm_key(vm)
                     vm_rows.append((key, vm.get("telemetry_ts", 0) or 0, vm))
             # Node rows likewise, keyed by hostname.
             nodes = r.get("nodes")
@@ -1508,7 +1522,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     return out
 
 
-async def _merge_pinned_agent_vms(hub, data, tid, visible_spokes, timeout=10.0, agent_id=None):
+async def _merge_pinned_agent_vms(hub, data, tid, visible_spokes, timeout=10.0,
+                                  agent_id=None, pinned_stale=None):
     """Union in VMs from Proxmox hosts explicitly PINNED to ``tid``
     (``agent_config[agent].client_simulation.tenant_id == tid``) even when
     they dial an otherwise-SHARED spoke — mirrors the Dashboard's whole-host
@@ -1531,6 +1546,9 @@ async def _merge_pinned_agent_vms(hub, data, tid, visible_spokes, timeout=10.0, 
     always unioned every agent pinned to ``tid``, so a single-agent request
     could return VMs from other agents pinned to the same tenant, violating
     the endpoint's documented single-agent contract.
+
+    ``pinned_stale``, when supplied, receives the freshness of each winning
+    pinned reply without persisting or exposing that per-request metadata.
     """
     # Nothing to merge without a tenant or a usable dict.
     if not tid or not isinstance(data, dict):
@@ -1586,18 +1604,22 @@ async def _merge_pinned_agent_vms(hub, data, tid, visible_spokes, timeout=10.0, 
     # Fetch all pinned agents' VMs in parallel and index them by VM identity.
     envs = await asyncio.gather(*(_one(apk, sp) for apk, sp in reqs))
     owned: dict = {}
+    owned_stale: dict = {}
     for (apk, sp), env in zip(reqs, envs):
         for vm in (env.get("vms") or []) if isinstance(env, dict) else []:
             if isinstance(vm, dict):
-                key = vm.get("unique_id") or (vm.get("node"), vm.get("vmid"))
+                key = _pxmx_vm_key(vm)
                 owned[key] = {**vm, "agent_id": hub._agent_relay_name(apk), "spoke_id": sp}
+                owned_stale[key] = env.get("stale") is True
     # Nothing came back: keep the original data.
     if not owned:
         return data
     # Index the existing VMs the same way, then let the pinned agents' copies win.
-    merged = {(v.get("unique_id") or (v.get("node"), v.get("vmid"))): v
+    merged = {_pxmx_vm_key(v): v
              for v in (data.get("vms") or []) if isinstance(v, dict)}
     merged.update(owned)
+    if pinned_stale is not None:
+        pinned_stale.update(owned_stale)
     # Return a copy with the merged VM list.
     out = dict(data)
     out["vms"] = list(merged.values())
@@ -3902,11 +3924,13 @@ def register(app, hub, ctx):
                                        vm.get("agent_id"), fallback_hypervisor=False)
                                    if vm.get("agent_id") else None)
         # Add every VM from hosts pinned to this tenant.
-        out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes, agent_id=agent_id)
+        pinned_stale = {}
+        out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes,
+                                            agent_id=agent_id, pinned_stale=pinned_stale)
         out = _filter_pxmx_inventory(hub, out, tid, visible_spokes)
         # Hidden-node VMs are removed first so their stale flags cannot badge the
         # list; hub-cache age/refresh failure is annotated last so it still shows.
-        return hub.cache_annotate(_pxmx_visible_stale(_with_tpl(out), ("vms",)),
+        return hub.cache_annotate(_pxmx_visible_stale(_with_tpl(out), ("vms",), pinned_stale),
                                   job.ns, job.key)
 
     @app.post("/api/pxmx/shell")
