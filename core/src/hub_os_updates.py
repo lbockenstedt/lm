@@ -201,10 +201,9 @@ def _maybe_delivered(message: Any) -> bool:
 
 
 def _refused_before_send(exc: BaseException, target: Any) -> bool:
-    """True only for the transport's own pre-send refusal to ``target``: a ConnectionError whose
-    whole text is "Spoke <target> is not connected". Nothing was sent. Any other exception, even a
-    RuntimeError with the same words or a mid-send error that quotes them, may have reached the
-    spoke, so it stays uncertain."""
+    """Match the reboot path's historical disconnected-spoke check, including subclasses.
+
+    Callers that need the exact transport exception type must check it separately."""
     return isinstance(exc, ConnectionError) and str(exc) == f"Spoke {target} is not connected"
 
 
