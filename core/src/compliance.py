@@ -95,6 +95,14 @@ def _project_evidence(evidence):
                                if key in ("collected", "lines", "sha256")
                                and isinstance(value, (str, int, bool))}
                          for kind in ("filter", "nat") if isinstance(runtime.get(kind), dict)}
+    reasons = {"command_failed", "timeout", "connection_lost", "channel_unavailable",
+               "ssh_error", "skipped_after_disconnect"}
+    for kind, projected in result["runtime"].items():
+        row = runtime[kind]
+        if isinstance(row.get("attempted"), bool):
+            projected["attempted"] = row["attempted"]
+        if isinstance(row.get("reason"), str) and row["reason"] in reasons:
+            projected["reason"] = row["reason"]
     if (not isinstance(result.get("limitations", []), list)
             or any(not isinstance(v, str) for v in result.get("limitations", []))
             or len(json.dumps(result).encode()) > 3 * 1024 * 1024):
