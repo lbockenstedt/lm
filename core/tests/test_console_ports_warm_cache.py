@@ -150,6 +150,15 @@ def _port(pid, alias="", hostname=""):
             "probe": {"identity": {"hostname": hostname}}}
 
 
+def test_console_diagnostics_admin_scope():
+    """Diagnostics remains available to an unscoped administrator."""
+    hub = _Hub()
+    hub.state.system_state = {"global_config": {}}
+    response = _build(hub).get("/api/console/diagnostics")
+    assert response.status_code == 200
+    assert response.json()["consoles"] == []
+
+
 @pytest.mark.parametrize("reply", [
     "error", "missing", "malformed", "duplicate", "bad-envelope", "bad-tenant", "spoke-error",
 ])
