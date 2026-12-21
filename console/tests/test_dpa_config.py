@@ -24,7 +24,8 @@ def test_legacy_role_config_still_means_telnet_on(tmp_path):
 def test_update_persists_and_survives_restart_over_role_config(tmp_path):
     path = tmp_path / "dpa.json"
     st = dc.DpaConfigStore(path, {"console_dpa_enabled": False})
-    ok, err = st.update({"enabled": True, "advertise_host": "con01.lab", "allow": "10.1.0.0/16"})
+    ok, err = st.update({"enabled": True, "advertise_host": "con01.lab", "allow": "10.1.0.0/16",
+                         "password": "correct horse", "vault_credential": {"bucket": "site", "name": "dpa"}})
     assert ok, err
     again = dc.DpaConfigStore(path, {"console_dpa_enabled": False}).effective()
     assert again["enabled"] is True  # persisted knob beats load-time role config
@@ -34,7 +35,8 @@ def test_update_persists_and_survives_restart_over_role_config(tmp_path):
 
 def test_password_is_hashed_and_never_public(tmp_path):
     st = dc.DpaConfigStore(tmp_path / "dpa.json")
-    assert st.update({"password": "correct horse"})[0]
+    assert st.update({"password": "correct horse",
+                      "vault_credential": {"bucket": "site", "name": "dpa"}})[0]
     raw = json.loads((tmp_path / "dpa.json").read_text())
     assert "correct horse" not in json.dumps(raw)
     assert dpa_ssh.verify_password("correct horse", raw["password_hash"])
@@ -58,6 +60,19 @@ def test_validation_errors(tmp_path):
     assert st.update({"telnet_enabled": True, "telnet_bind": "0.0.0.0", "allow": ["10.0.0.0/8"]})[0]
     # overlapping windows rejected
     assert not st.update({"ssh_base": 2250})[0]
+
+
+def test_enable_requires_vault_password_and_disable_preserves_it(tmp_path):
+    st = dc.DpaConfigStore(tmp_path / "dpa.json")
+    assert not st.update({"enabled": True})[0]
+    assert not st.update({"enabled": True, "password": "correct horse"})[0]
+    ref = {"bucket": "site", "name": "dpa"}
+    assert st.update({"enabled": True, "password": "correct horse", "vault_credential": ref})[0]
+    assert not st.update({"clear_password": True})[0]
+    assert not st.update({"vault_credential": {"bucket": "site", "name": "other"}})[0]
+    assert st.public()["vault_credential"] == ref
+    assert st.update({"enabled": False})[0]
+    assert st.update({"enabled": True})[0]
 
 
 def test_blank_bind_falls_back_to_default(tmp_path):

@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 # client_id, url, user, address, port, …) always stay inline on the record and
 # are never sourced from the vault. Keyed by the ``global_config`` list name.
 SECRET_FIELDS = {
+    "console_dpa": {"password": ("password",)},
     "compliance_account_instances": {
         "access_token": ("access_token", "api_key", "apikey", "token", "key"),
         "client_secret": ("client_secret", "api_secret", "secret"),
@@ -135,7 +136,7 @@ VAULT_REQUIRED = {"firewalls", "truenas_appliances", "ad_connections"}
 # Products whose secret may ONLY come from the vault, with or without a cloud
 # vault: they are new (fleet rule 5.1, vault from day one), and the generic
 # /setup CRUD would otherwise store an inline secret in clear and list it.
-VAULT_ONLY = {"ad_connections", "llm_cloud_profiles", "compliance_account_instances"}
+VAULT_ONLY = {"ad_connections", "llm_cloud_profiles", "compliance_account_instances", "console_dpa"}
 
 
 NONSECRET_VAULT_FIELDS = {

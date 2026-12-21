@@ -143,6 +143,25 @@ def test_hub_mode_automation_readable(hub):
         run(cv.reveal_secret(hub, cv.ADMIN_BUCKET, "he-dns", psk="wrongpass"))
 
 
+def test_dpa_enable_resolves_a_real_vault_secret(hub):
+    """The DPA route resolves the vault entry without returning its password."""
+    from test_console_dpa_cache_refresh import _DpaHub, _client
+
+    run(cv.set_bucket_psk(hub, cv.ADMIN_BUCKET, "adminpass1"))
+    run(cv.put_secret(hub, cv.ADMIN_BUCKET, "dpa-test", {"password": "dpa-test-password"},
+                      mode="hub", psk="adminpass1"))
+    spoke = _DpaHub()
+    spoke.state = hub.state
+    response = _client(spoke).post("/api/console/dpa", json={
+        "spoke_id": "c1", "enabled": True,
+        "vault_credential": {"bucket": cv.ADMIN_BUCKET, "name": "dpa-test"}})
+    assert response.status_code == 200
+    assert spoke.payloads[-1]["password"] == "dpa-test-password"
+    assert "dpa-test-password" not in response.text
+    assert "dpa-test-password" not in str(hub.state.system_state)
+    assert "dpa-test-password" not in str(hub._kv_store)
+
+
 def test_automation_list_by_type_multi_type(hub):
     """The console resolver now passes a tuple of types so ordinary ``login``
     secrets work as device-console logins alongside the dedicated ``console``

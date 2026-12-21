@@ -251,7 +251,8 @@ def make_server_class(asyncssh_mod):
         the CURRENT ``{"password_hash", "authorized_keys"}`` so a credential
         change applies to the next login without restarting listeners."""
 
-        def __init__(self, auth: Callable[[], dict], ip_allowed: Callable[[str], bool]):
+        def __init__(self, auth: Callable[[], dict], ip_allowed: Callable[[str], bool],
+                     connections=None, accepting=None):
             """Store the auth/allow-list callbacks; nothing is allowed until the connection is
             checked.
             """
@@ -259,17 +260,29 @@ def make_server_class(asyncssh_mod):
             self._ip_allowed = ip_allowed
             self._allowed = False
             self._conn = None
+            self._connections = connections
+            self._accepting = accepting
 
         def connection_made(self, conn):
             """Check the client's IP against the allow-list as soon as it connects."""
             # Keep the connection so begin_auth can install authorized keys on it.
             self._conn = conn
+            if self._accepting is not None and not self._accepting():
+                conn.close()
+                return
+            if self._connections is not None:
+                self._connections.add(conn)
             # Remote address; peername is (ip, port) or missing.
             peer = conn.get_extra_info("peername") or ("",)
             self._allowed = bool(self._ip_allowed(peer[0] if peer else ""))
             # Refused clients are offered no auth methods, so they cannot log in.
             if not self._allowed:
                 logger.warning("DPA ssh: refused %s (not in allow-list)", peer[0] if peer else "?")
+
+        def connection_lost(self, exc):
+            """Forget authenticated and pre-authentication connections when closed."""
+            if self._connections is not None:
+                self._connections.discard(self._conn)
 
         def begin_auth(self, username):
             """Load the current authorized keys onto the connection; always require authentication.
@@ -312,7 +325,7 @@ def make_server_class(asyncssh_mod):
 
 
 def make_listen(manager, asyncssh_mod, host_key, auth: Callable[[], dict],
-                send_break: Optional[Callable[[str], Any]] = None):
+                send_break: Optional[Callable[[str], Any]] = None, connections=None):
     """Build the ``DpaManager.listen`` hook: one SSH server per serial port."""
     # Build the server class once and reuse it for every port.
     server_cls = make_server_class(asyncssh_mod)
@@ -335,7 +348,8 @@ def make_listen(manager, asyncssh_mod, host_key, auth: Callable[[], dict],
         # One server per port: new auth object per connection, raw bytes (encoding=None), no line
         # editing, 30 s to log in, and keepalives every minute to detect dead clients.
         return await asyncssh_mod.create_server(
-            lambda: server_cls(auth, manager.peer_ip_allowed),
+            lambda: server_cls(auth, manager.peer_ip_allowed, connections,
+                               lambda: not manager._stopped),
             host or None, port,
             server_host_keys=[host_key],
             process_factory=_process,
