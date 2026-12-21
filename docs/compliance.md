@@ -157,7 +157,9 @@ at least one protected account, and explicit approval for future workspace
 removals. Credential changes invalidate removal approval; a new audit and
 approval are required. Adding protections without widening an already approved
 policy is allowed without another fresh audit. Disabling purge remains possible
-even if its vault credential is unavailable.
+even if its vault credential is unavailable. The approval checkbox reflects
+the saved, current approval; changing the policy clears it and requires the
+tenant administrator to confirm again before saving an enabled policy.
 
 **Removal affects membership in the selected GreenLake workspace and all its
 applications, not just Central. It does not delete the global HPE identity.**
@@ -206,7 +208,9 @@ Invalid retry metadata is ignored safely: inventory/background validation
 diagnoses it, but repeated report reads neither repeat warnings nor change state.
 
 The connection needs GreenLake **Workspace View** permission for inventory and
-**Workspace Delete** for deletion. To permit deletion, every Accounts connection
+**Workspace Delete** for deletion. A GreenLake 403 during inventory is reported
+as a provider denial; check the client's workspace scope and permissions.
+To permit deletion, every Accounts connection
 in this tenant must have available, identifiable workspace OAuth credentials
 (`client_id`, `client_secret`, `workspace_id`). Opaque bearer tokens support
 read-only inventory but cannot identify the automation clients that must be
