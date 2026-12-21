@@ -1295,18 +1295,20 @@ class SessionManager:
 
     def close(self, session_id: str) -> None:
         """Detach a session; close the channel when it is empty and not monitored."""
-        # Forget the session and detach it.
-        port_id = self._session_port.pop(session_id, None)
+        # Retain the mapping until detach succeeds so a failed close can be retried.
+        port_id = self._session_port.get(session_id)
         chan = self._channels.get(port_id) if port_id else None
         if chan and chan.detach(session_id):
             # Empty of users — but keep the handle open if a passive monitor
             # still wants it (so capture continues after the user leaves).
             # Monitored channels stay open.
             if chan.monitored:
+                self._session_port.pop(session_id, None)
                 return
             # Otherwise close and drop it.
             chan.close()
             self._channels.pop(port_id, None)
+        self._session_port.pop(session_id, None)
 
     # ── passive monitor (keep-alive capture with no attached user) ────────────
     def ensure_monitor(self, port_id: str, dev: str,

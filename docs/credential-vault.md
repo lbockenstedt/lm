@@ -403,3 +403,11 @@ are `hub`-mode:
 4. If the credential was meant for scanning, build an `nw` scan-credential set
    referencing it so the tenant's agent can finally use it.
 LLM cloud overflow profiles are Vault-only. In **LLM → Settings**, select an automation-readable API credential from the profile's tenant or Shared bucket. Lab Manager stores the reference and resolves the key only when dispatching an eligible public PR summary.
+
+# Console Direct Port Access
+
+Enabling DPA requires an automation-readable vault secret with a `password` of at
+least eight characters. Select a secret in the console server's tenant bucket
+(the Global Admin bucket for shared or unassigned servers). The console stores
+only a password hash; saving DPA settings reapplies the current vault password.
+Telnet DPA remains unauthenticated.

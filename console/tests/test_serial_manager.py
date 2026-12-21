@@ -6,6 +6,8 @@ stable port_id derivation, baud-detect scoring, and the port settings store.
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import serial_manager as m  # noqa: E402
@@ -483,6 +485,31 @@ def test_session_manager_monitor_keepalive_and_handoff(monkeypatch):
     # Dropping the monitor with no users finally closes it.
     sm.stop_monitor("p1")
     assert not sm.is_open("p1")
+
+
+def test_session_close_can_retry_failed_detach(monkeypatch):
+    """Keep the session mapping when a detach fails partway through."""
+    _use_fake_serial(monkeypatch)
+    sm = m.SessionManager(on_data=lambda sid, d: None)
+    sm.open("u1", "p1", "/dev/ttyUSB0", {"baud": 9600}, writable=True)
+    chan = sm._channels["p1"]
+    detach = chan.detach
+    attempts = 0
+
+    def fail_once(sid):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("detach failed")
+        return detach(sid)
+
+    monkeypatch.setattr(chan, "detach", fail_once)
+    with pytest.raises(OSError):
+        sm.close("u1")
+    assert sm._session_port["u1"] == "p1"
+    sm.close("u1")
+    assert not sm.has_user_sessions("p1")
+    assert "u1" not in sm._session_port
 
 
 def test_ensure_monitor_reopens_on_baud_change(monkeypatch):

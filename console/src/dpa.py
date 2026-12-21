@@ -32,6 +32,25 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 # Module-level logger.
 logger = logging.getLogger(__name__)
 
+
+class DpaCleanupError(RuntimeError):
+    """A DPA serial session could not be fully detached."""
+
+    def __init__(self, sid, unregister_sink, close_session):
+        """Retain the idempotent cleanup operations for an explicit retry."""
+        super().__init__("DPA serial session cleanup failed")
+        self.sid = sid
+        self.unregister_sink = unregister_sink
+        self.close_session = close_session
+
+    def retry(self):
+        """Retry both sink removal and serial session detach."""
+        try:
+            self.unregister_sink(self.sid)
+        finally:
+            self.close_session(self.sid)
+
+
 # Default TCP port window for Telnet DPA listeners. The example an operator gives
 # ("SSH/telnet to port 2201") lands the first port at the window base.
 DEFAULT_TELNET_BASE = 2200
@@ -190,7 +209,8 @@ class DpaManager:
                  loop: Optional[asyncio.AbstractEventLoop] = None,
                  proto: str = "telnet",
                  store_key: str = "dpa_port",
-                 listen: Optional[Callable[..., Awaitable[Any]]] = None):
+                 listen: Optional[Callable[..., Awaitable[Any]]] = None,
+                 active_bridges: Optional[set[asyncio.Task]] = None):
         # Persistent per-port store (settings and port assignments) and the injected callables.
         self.store = store
         self.enumerate_ports = enumerate_ports
@@ -224,6 +244,7 @@ class DpaManager:
         self._assigned: Dict[str, int] = {}                    # port_id → tcp port
         self._pinned: set = set()                              # listening on an override
         self._stopped = False  # stop() is final: a stale caller can't resurrect listeners
+        self._active_bridges = active_bridges if active_bridges is not None else set()
 
     def assignment(self, port_id: str) -> Optional[int]:
         """The TCP port currently listening for ``port_id`` (None if not up)."""
@@ -371,16 +392,22 @@ class DpaManager:
         if server is not None:
             server.close()
             try:
-                await server.wait_closed()
+                await asyncio.wait_for(server.wait_closed(), timeout=1)
+            except asyncio.TimeoutError:
+                logger.warning("DPA %s listener %s did not close promptly", self.proto, port_id)
             except Exception:  # noqa: BLE001
-                pass
+                logger.exception("DPA %s listener %s failed to close", self.proto, port_id)
+
+    def begin_stop(self) -> None:
+        """Stop accepting new connections before any asynchronous shutdown."""
+        self._stopped = True
+        for server in self._servers.values():
+            server.close()
 
     async def stop(self) -> None:
         """Stop every listener permanently."""
-        # Block future reconciles, then tear down every listener.
-        self._stopped = True
-        for pid in list(self._servers):
-            await self._stop_listener(pid)
+        self.begin_stop()
+        await asyncio.gather(*(self._stop_listener(pid) for pid in list(self._servers)))
 
     def peer_ip_allowed(self, ip: str) -> bool:
         """Return True if ip may connect under the current allow-list (used by the SSH server)."""
@@ -423,6 +450,25 @@ class DpaManager:
         stripping; SSH carries raw bytes. ``on_break(sid)`` is wired to a
         reader exposing ``set_break_handler`` (SSH ``~B`` → serial BREAK).
         """
+        if self._stopped:
+            _safe_close(writer)
+            return
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("DPA bridge requires an asyncio task")
+        self._active_bridges.add(task)
+        cleanup_failed = False
+        try:
+            await self._bridge(reader, writer, port_id, telnet, on_break)
+        except DpaCleanupError:
+            cleanup_failed = True
+            raise
+        finally:
+            if not cleanup_failed:
+                self._active_bridges.discard(task)
+
+    async def _bridge(self, reader, writer, port_id, telnet, on_break) -> None:
+        """Attach and bridge one client; cleanup covers every asynchronous step."""
         # Default to telnet negotiation only for the telnet transport.
         if telnet is None:
             telnet = self.proto == "telnet"
@@ -459,27 +505,6 @@ class DpaManager:
             except RuntimeError:  # loop closed
                 pass
 
-        # Start receiving device output for this session.
-        self.register_sink(sid, _sink)
-        # SSH readers can forward a break request to the serial port.
-        if on_break is not None and hasattr(reader, "set_break_handler"):
-            reader.set_break_handler(lambda: on_break(sid))
-
-        # Display name, whether we got the single writer slot, and a label for the banner.
-        name = self.port_name(port_id) or port_id
-        writable = bool(info.get("writer"))
-        role = "read-write" if writable else "read-only (another session holds the writer)"
-        # Telnet clients are switched into raw character mode first.
-        if telnet:
-            _write(writer, TELNET_INIT)
-        # Banner telling the operator which port and access mode they have.
-        _write(writer, f"\r\n*** DPA connected to {name} [{dev}] — {role} ***\r\n".encode())
-        # Flush the banner; a client that already left is handled by the pumps.
-        try:
-            await writer.drain()
-        except Exception:  # noqa: BLE001
-            pass
-
         async def _pump_out() -> None:
             """Copy device output from the queue to the client until serial EOF or client error."""
             # Wait for the next chunk of device output.
@@ -513,26 +538,41 @@ class DpaManager:
                 else:
                     clean = chunk
                 # Only the writer session may send to the device; observers' keys are discarded.
-                if clean and writable:
+                if clean and info.get("writer"):
                     self.write_session(sid, clean)
 
-        # Run both directions at once.
-        out_task = asyncio.ensure_future(_pump_out())
-        in_task = asyncio.ensure_future(_pump_in())
-        # Stop as soon as either direction ends.
+        pumps = []
         try:
-            await asyncio.wait({out_task, in_task}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            # Always clean up: stop both pumps, detach from the serial port, close the session
-            # and the client connection.
-            for t in (out_task, in_task):
-                t.cancel()
-            self.unregister_sink(sid)
+            self.register_sink(sid, _sink)
+            if on_break is not None and hasattr(reader, "set_break_handler"):
+                reader.set_break_handler(lambda: on_break(sid))
+            name = self.port_name(port_id) or port_id
+            role = "read-write" if info.get("writer") else "read-only (another session holds the writer)"
+            if telnet:
+                _write(writer, TELNET_INIT)
+            _write(writer, f"\r\n*** DPA connected to {name} [{dev}] — {role} ***\r\n".encode())
             try:
-                self.close_session(sid)
+                await writer.drain()
             except Exception:  # noqa: BLE001
                 pass
-            _safe_close(writer)
+            pumps = [asyncio.create_task(_pump_out()), asyncio.create_task(_pump_in())]
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            try:
+                if pumps:
+                    await asyncio.gather(*pumps, return_exceptions=True)
+            finally:
+                try:
+                    try:
+                        self.unregister_sink(sid)
+                    finally:
+                        self.close_session(sid)
+                except Exception as exc:  # noqa: BLE001
+                    raise DpaCleanupError(sid, self.unregister_sink, self.close_session) from exc
+                finally:
+                    _safe_close(writer)
 
 
 def _write(writer, data: bytes) -> None:
