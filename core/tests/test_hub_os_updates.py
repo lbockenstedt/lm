@@ -989,7 +989,7 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     import hub_os_updates as hou
     for name in ("_MAINT_POLL_S", "_REBOOT_GRACE_S"):
         monkeypatch.setattr(hou, name, 0)
-    feats = ("reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v1")
+    feats = ("reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v2")
     nodes = [{**_node("agent", a, features=feats), "spoke_id": "sp", "agent_id": a,
               "pve_cluster": {"name": "lab", "node": a, "nodes": 2}} for a in ("pve1", "pve2")]
     hub, events = _autoreboot_hub({"pve1": 1, "pve2": 1})
@@ -1010,13 +1010,14 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     async def _maint(n, action):
         if action.startswith("preflight-"):
             return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
-                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+                    "node": n["id"], "nodes": ["pve1", "pve2"], "maintenance_safety_v2": True}
         if action.startswith("enable-preflight:"):
             action = "enable"
         events.append(("maint", n["id"], action))
         guests = polls.pop(0) if action != "disable" and polls else []
         return {"status": "SUCCESS", "maintenance": action != "disable",
-                "ha_guests": guests, "local_guests": [], "draining": False, "busy": False}
+                "ha_guests": guests, "local_guests": [], "draining": False, "busy": False,
+                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
     hub._osu_maintenance = _maint
     checks = {"n": 0}
 
@@ -1040,7 +1041,8 @@ async def test_cluster_patch_waits_for_every_agent_preflight(monkeypatch):
         if action.startswith("preflight-"):
             events.append(("preflight", n["id"], action.split(":")[0]))
             return {"status": "SUCCESS", "preflight": "ready" if release.is_set() else "running",
-                    "cluster": "lab", "node": n["id"], "nodes": ["pve1", "pve2"]}
+                    "cluster": "lab", "node": n["id"], "nodes": ["pve1", "pve2"],
+                    "maintenance_safety_v2": True}
         return await maint(n, action)
 
     hub._osu_maintenance = preflight
@@ -1059,7 +1061,7 @@ async def test_cluster_patch_waits_for_every_agent_preflight(monkeypatch):
 
 def _many_preflight_nodes(hub, count):
     """Make one dedicated cluster large enough to exercise queued requests."""
-    nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1", "maintenance-safety-v1")),
+    nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1", "maintenance-safety-v2")),
               "spoke_id": "sp", "agent_id": f"pve{i}",
               "pve_cluster": {"name": "lab", "node": f"pve{i}", "nodes": count}}
              for i in range(count)]
@@ -1085,7 +1087,7 @@ async def test_cluster_preflight_bounds_each_fanout(monkeypatch):
         await asyncio.sleep(0)
         active -= 1
         return {"status": "SUCCESS", "preflight": "unlock-required" if verb == "preflight-start" else "ready",
-                "cluster": "lab", "node": n["id"], "nodes": names}
+                "cluster": "lab", "node": n["id"], "nodes": names, "maintenance_safety_v2": True}
 
     hub._osu_maintenance = preflight
     await hub._osu_preflight_cluster(nodes[0], {})
@@ -1110,7 +1112,7 @@ async def test_cluster_preflight_scope_change_does_not_send_queued_requests(monk
                 entered.set()
             await release.wait()
         return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
-                "node": n["id"], "nodes": names}
+                "node": n["id"], "nodes": names, "maintenance_safety_v2": True}
 
     hub._osu_maintenance = preflight
     task = asyncio.create_task(hub._osu_preflight_cluster(nodes[0], {}))
@@ -1203,7 +1205,7 @@ async def test_cluster_preflight_peer_error_cancels_waits_without_patching(monke
         if n["id"] == "pve2":
             return {"status": "ERROR", "message": "lock read failed"}
         return {"status": "SUCCESS", "preflight": "running", "cluster": "lab",
-                "node": n["id"], "nodes": ["pve1", "pve2"]}
+                "node": n["id"], "nodes": ["pve1", "pve2"], "maintenance_safety_v2": True}
 
     hub._osu_maintenance = preflight
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
@@ -1234,7 +1236,7 @@ async def test_expired_lock_grant_rechecks_tenant_ownership(monkeypatch, tenant_
                     "pve1": {"client_simulation": {"tenant_id": "tenant-b"}}}
             status = "unlock-required" if n["id"] == "pve1" and not granted else "ready"
             return {"status": "SUCCESS", "preflight": status, "cluster": "lab",
-                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+                    "node": n["id"], "nodes": ["pve1", "pve2"], "maintenance_safety_v2": True}
         return await maint(n, action)
 
     hub._osu_maintenance = preflight
@@ -1604,7 +1606,8 @@ async def test_reboot_failure_cleanup_stops_the_run_only_when_the_hand_back_fail
         if action == "disable" and disable_fails:
             return {"status": "ERROR", "message": "pmxcfs busy"}
         return {"status": "SUCCESS", "ha_guests": [], "local_guests": [], "draining": False,
-                "maintenance": action != "disable", "busy": False}
+                "maintenance": action != "disable", "busy": False,
+                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
 
     async def _bad_reboot(n, actor):
         return {"status": "ERROR", "message": "ssh refused"}
@@ -2359,7 +2362,9 @@ def _real_requests_hub(monkeypatch, reboot=None, enable_error=None):
             raise enable_error
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
                                      "draining": False, "busy": False,
-                                     "maintenance": data.get("action", "") != "disable"}}}
+                                     "maintenance": data.get("action", "") != "disable",
+                                     "maintenance_safety_v2": True,
+                                     "maintenance_intent_pending": False}}}
     hub.request_response = _request
     return hub, sent
 
@@ -2513,6 +2518,102 @@ async def test_enable_refused_before_send_is_normalized_for_each_enable_wire_act
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cluster, private_id, action, expect_marker, expect_wire", [
+    # Only a prepared clustered enable, holding its own private preflight ID, is marked guarded.
+    (True, "pf1", "enable", True, "enable-preflight:pf1"),
+    # A standalone host is never marked, even with a private preflight ID.
+    (False, "pf1", "enable", False, "enable-preflight:pf1"),
+    # A direct plain enable, with no prepared ID, is never marked.
+    (True, "", "enable", False, "enable"),
+    # A foreign enable-preflight ID that does not match the private ID is never marked.
+    (True, "pf1", "enable-preflight:other", False, "enable-preflight:other"),
+    # Status and disable are never marked, even while a prepared ID is held.
+    (True, "pf1", "status", False, "status"),
+    (True, "pf1", "disable", False, "disable"),
+])
+async def test_core_payload_marks_only_the_prepared_clustered_enable(monkeypatch, cluster, private_id,
+                                                                    action, expect_marker, expect_wire):
+    """``_osu_maintenance`` sends ``_maintenance_guarded: True`` only for the clustered enable-preflight
+    that carries its own private preflight ID. Every other request reaches the spoke unmarked."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_maintenance")
+    sent = []
+
+    async def _request(target, cmd, data, timeout=None):
+        """Record the payload the core sends to the owning spoke."""
+        sent.append(dict(data))
+        return {"payload": {"data": {"status": "SUCCESS"}}}
+    hub.request_response = _request
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "sp", "agent_id": "pve1",
+         "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 2} if cluster else {}}
+    if private_id:
+        n["_preflight_id"] = private_id
+    await hub._osu_maintenance(n, action)
+    assert len(sent) == 1
+    assert sent[0]["action"] == expect_wire
+    assert ("_maintenance_guarded" in sent[0]) is expect_marker
+    if expect_marker:
+        assert sent[0]["_maintenance_guarded"] is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_false_enable_failure_trumps_timeout_text_and_sends_nothing_more(monkeypatch):
+    """The sender's explicit ``maintenance_maybe_enabled: False`` proves the enable never ran, so a
+    timeout-worded failure is NOT an unknown outcome: the step stops with no disable, reboot or apply."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Fail the enable with timeout text and an explicit False from the sender."""
+        events.append(("maint", n["id"], action))
+        return {"status": "ERROR", "message": "Timed out waiting for spoke response",
+                "maintenance_maybe_enabled": False}
+
+    async def _reboot(n, actor):
+        """Record any reboot attempt; there must be none."""
+        events.append(("reboot", n["id"], actor))
+        return {"status": "SUCCESS"}
+    hub._osu_maintenance = _maint
+    hub._osu_reboot = _reboot
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    reached = {"reboot": False}
+    text, stop, state = await hub._osu_cluster_reboot_steps(n, {"current": ""}, "auto-reboot", reached)
+    assert events == [("maint", "pve1", "enable")]
+    assert reached["reboot"] is False
+    assert text.startswith("failed: maintenance mode:")
+    assert "outcome unknown" not in text
+    assert stop is False
+    assert state == "not_started"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["no", None, 0, "false"])
+async def test_malformed_explicit_maybe_enabled_flag_stays_unknown_and_stops(monkeypatch, flag):
+    """Anything other than an explicit boolean False leaves the enable outcome unknown: the node is
+    neither rebooted nor handed back, the run stops, and no disable or reboot is sent."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Fail the enable with a malformed maybe-enabled value from the sender."""
+        events.append(("maint", n["id"], action))
+        return {"status": "ERROR", "message": "Connection reset", "maintenance_maybe_enabled": flag}
+
+    async def _reboot(n, actor):
+        """Record any reboot attempt; there must be none."""
+        events.append(("reboot", n["id"], actor))
+        return {"status": "SUCCESS"}
+    hub._osu_maintenance = _maint
+    hub._osu_reboot = _reboot
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    reached = {"reboot": False}
+    text, stop, state = await hub._osu_cluster_reboot_steps(n, {"current": ""}, "auto-reboot", reached)
+    assert events == [("maint", "pve1", "enable")]
+    assert reached["reboot"] is False
+    assert "enable outcome unknown" in text
+    assert stop is True
+    assert state == "drained"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exc", [
     ConnectionError("Spoke other is not connected"),
     RuntimeError("Spoke sp is not connected"),
@@ -2608,7 +2709,9 @@ async def test_a_request_skipped_for_an_updating_spoke_reads_as_not_sent(monkeyp
                     "updating": True, "draining": True}
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
                                      "draining": False, "busy": False,
-                                     "maintenance": action != "disable"}}}
+                                     "maintenance": action != "disable",
+                                     "maintenance_safety_v2": True,
+                                     "maintenance_intent_pending": False}}}
     hub.request_response = _request
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
     for _ in range(8):
@@ -2680,11 +2783,11 @@ async def test_disable_reply_that_does_not_prove_clear_stops_the_roll(monkeypatc
 
 @pytest.mark.asyncio
 async def test_old_peer_without_the_safety_feature_blocks_every_enable(monkeypatch):
-    """A cluster peer that lacks maintenance-safety-v1 refuses the run before any node is drained."""
+    """A cluster peer that lacks maintenance-safety-v2 refuses the run before any node is drained."""
     hub, events = _cluster_hub(monkeypatch, [[]])
     delattr(hub, "_osu_preflight_cluster")
     peer = hub.osu_snapshot()["nodes"][1]
-    peer["features"] = [f for f in peer["features"] if f != "maintenance-safety-v1"]
+    peer["features"] = [f for f in peer["features"] if f != "maintenance-safety-v2"]
     await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
     for _ in range(5):
         await _drain()
@@ -2692,6 +2795,43 @@ async def test_old_peer_without_the_safety_feature_blocks_every_enable(monkeypat
     item = hub._osu_state()["run"]["items"][0]
     assert item["status"] == "failed"
     assert "connected, updated Proxmox agent" in item["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_v1_only_cluster_peer_blocks_every_enable_before_any_mutation(monkeypatch, manual):
+    """A cluster peer that advertises maintenance-safety-v1 but not v2 refuses the run before any
+    request that mutates a node is sent. Its every reply is a complete SUCCESS with maintenance,
+    draining and busy all clear, so only the missing v2 capability stops it. The patch roll and the
+    Reboot button both refuse."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    peer = hub.osu_snapshot()["nodes"][1]
+    peer["features"] = [f if f != "maintenance-safety-v2" else "maintenance-safety-v1"
+                        for f in peer["features"]]
+    assert "maintenance-safety-v1" in peer["features"]
+    assert "maintenance-safety-v2" not in peer["features"]
+    calls = []
+
+    async def _maint(n, action):
+        """Record every request sent to an agent and answer each one as a complete clear SUCCESS."""
+        calls.append((n["id"], action))
+        return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab", "node": n["id"],
+                "nodes": ["pve1", "pve2"], "maintenance": False, "draining": False, "busy": False}
+    hub._osu_maintenance = _maint
+    if manual:
+        hub._osu_state()["run"] = None
+        assert (await hub.osu_reboot_node("agent:pve1", actor="alice"))["status"] == "SUCCESS"
+    else:
+        await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(6):
+        await _drain()
+    assert calls == []  # no preflight, enable, patch, reboot or disable was ever sent
+    assert events == []
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["status"] == "failed"
+    # The patch roll reports the refusal in message; the Reboot button reports it in auto_reboot.
+    assert "connected, updated Proxmox agent" in (item.get("message") or item["auto_reboot"])
 
 
 @pytest.mark.asyncio
@@ -2710,7 +2850,7 @@ async def test_peer_left_draining_by_an_earlier_run_blocks_every_enable(monkeypa
             if n["id"] == "pve2" and not action.startswith("preflight-cancel"):
                 return {"status": "ERROR", "message": "HA drain from an earlier run is still active"}
             return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
-                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+                    "node": n["id"], "nodes": ["pve1", "pve2"], "maintenance_safety_v2": True}
         return await maint(n, action)
     hub._osu_maintenance = _maint
     if manual:
@@ -2735,7 +2875,7 @@ async def test_manual_cluster_reboot_preflights_every_agent_before_maintenance(m
         if action.startswith("preflight-"):
             events.append(("preflight", n["id"]))
             return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
-                    "node": n["id"], "nodes": ["pve1", "pve2"]}
+                    "node": n["id"], "nodes": ["pve1", "pve2"], "maintenance_safety_v2": True}
         return await maint(n, action)
     hub._osu_maintenance = _maint
     hub._osu_state()["run"] = None
@@ -2749,8 +2889,45 @@ async def test_manual_cluster_reboot_preflights_every_agent_before_maintenance(m
     assert ("maint", "pve1", "disable") in events[first_op:]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["missing", False, "true"])
+@pytest.mark.parametrize("manual", [False, True])
+async def test_cached_v2_with_a_v1_only_live_preflight_refuses_before_any_mutation(monkeypatch, marker,
+                                                                                  manual):
+    """The snapshot still advertises maintenance-safety-v2 from an earlier check, but the live preflight
+    reply lacks a true maintenance_safety_v2 marker (a v1 agent, or a malformed value). The real
+    preflight refuses before any enable, apply, reboot or disable, on both the patch roll and the
+    Reboot button, even though every other field of the reply is a complete clear SUCCESS."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    calls = []
+
+    async def _maint(n, action):
+        """Record each request and answer with a clear reply that has only the marker varied."""
+        calls.append((n["id"], action))
+        reply = {"status": "SUCCESS", "preflight": "ready", "cluster": "lab", "node": n["id"],
+                 "nodes": ["pve1", "pve2"], "maintenance": False, "draining": False, "busy": False}
+        if marker != "missing":
+            reply["maintenance_safety_v2"] = marker
+        return reply
+    hub._osu_maintenance = _maint
+    if manual:
+        hub._osu_state()["run"] = None
+        assert (await hub.osu_reboot_node("agent:pve1", actor="alice"))["status"] == "SUCCESS"
+    else:
+        await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(6):
+        await _drain()
+    assert calls and all(action.startswith("preflight-") for _, action in calls)
+    assert events == []  # no apply, reboot or _osu_maintenance enable/disable was reached
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["status"] == "failed"
+    assert "maintenance preflight failed on" in (item.get("message") or item["auto_reboot"])
+
+
 _LEGACY_STANDALONE = ("reboot", "maintenance")
-_SAFETY_STANDALONE = ("reboot", "maintenance", "maintenance-safety-v1")
+_SAFETY_V1_STANDALONE = ("reboot", "maintenance", "maintenance-safety-v1")
+_SAFETY_STANDALONE = ("reboot", "maintenance", "maintenance-safety-v2")
 _STANDALONE_CLEAR = {"status": "SUCCESS", "maintenance": False, "draining": False,
                      "ha_guests": [], "local_guests": []}
 
@@ -2761,20 +2938,25 @@ _STANDALONE_CLEAR = {"status": "SUCCESS", "maintenance": False, "draining": Fals
     (_LEGACY_STANDALONE, _STANDALONE_CLEAR, True),                      # legacy clear, busy absent
     (_LEGACY_STANDALONE, {**_STANDALONE_CLEAR, "busy": None}, False),
     (_LEGACY_STANDALONE, {**_STANDALONE_CLEAR, "busy": True}, False),
-    (_SAFETY_STANDALONE, {**_STANDALONE_CLEAR, "busy": False}, True),   # good modern clear
-    (_SAFETY_STANDALONE, _STANDALONE_CLEAR, False),                     # modern clear, busy absent
+    (_SAFETY_V1_STANDALONE, {**_STANDALONE_CLEAR, "busy": False}, True),  # v1 clear with busy False
+    (_SAFETY_V1_STANDALONE, _STANDALONE_CLEAR, False),                  # v1: busy absent is refused
+    (_SAFETY_V1_STANDALONE, {**_STANDALONE_CLEAR, "busy": None}, False),
+    (_SAFETY_V1_STANDALONE, {**_STANDALONE_CLEAR, "busy": True}, False),
+    (_SAFETY_STANDALONE, {**_STANDALONE_CLEAR, "busy": False}, True),   # v2 good modern clear
+    (_SAFETY_STANDALONE, _STANDALONE_CLEAR, False),                     # v2 clear, busy absent
     (_SAFETY_STANDALONE, {**_STANDALONE_CLEAR, "busy": None}, False),
     (_SAFETY_STANDALONE, {**_STANDALONE_CLEAR, "busy": True}, False),
     (_LEGACY_STANDALONE, {"status": "SUCCESS"}, False),                 # bare SUCCESS: not verified
+    (_SAFETY_V1_STANDALONE, {"status": "SUCCESS"}, False),
     (_SAFETY_STANDALONE, {"status": "SUCCESS"}, False),
 ])
 async def test_standalone_manual_reboot_is_guarded_and_never_automatic(monkeypatch, features,
                                                                        disable, cleared):
     """A standalone Proxmox host has no cluster, so its Reboot button runs no cluster preflight. It
-    keeps the guarded route: maintenance on, reboot, then a verified disable. A legacy standalone
-    agent (no maintenance-safety-v1) may omit busy from its clear reply; a safety-capable one must
-    prove busy False. A disable that does not prove clear leaves the node drained. Nothing reboots
-    on its own."""
+    keeps the guarded route: maintenance on, reboot, then a verified disable. Only a legacy
+    standalone agent (no maintenance-safety-v1 or v2) may omit busy from its clear reply; a host that
+    advertises v1 or v2 must prove busy False. A disable that does not prove clear leaves the node
+    drained. Nothing reboots on its own."""
     hub, events = _cluster_hub(monkeypatch, [[]])
     standalone = {**_node("agent", "pve1", features=features),
                   "spoke_id": "sp", "agent_id": "pve1", "pve_cluster": {}}
@@ -2826,8 +3008,74 @@ async def test_failed_final_refresh_is_logged_as_an_error(caplog):
     assert [r for r in caplog.records if r.levelno == logging.ERROR and "refresh broke" in r.getMessage()]
 
 
-_OK_CHECK = {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+# A clustered disable reply with every old boolean clear; each _HANDBACK_GAPS row removes or breaks one
+# of the two v2 fields, and only that gap may block the hand-back.
+_HANDBACK_BASE = {"status": "SUCCESS", "maintenance": False, "draining": False, "busy": False,
+                  "ha_guests": [], "local_guests": [], "maintenance_safety_v2": True,
+                  "maintenance_intent_pending": False}
+_HANDBACK_GAPS = [
+    {k: v for k, v in _HANDBACK_BASE.items() if k != "maintenance_safety_v2"},   # marker missing
+    {**_HANDBACK_BASE, "maintenance_safety_v2": False},
+    {**_HANDBACK_BASE, "maintenance_safety_v2": "true"},
+    {**_HANDBACK_BASE, "maintenance_safety_v2": None},
+    {**_HANDBACK_BASE, "maintenance_intent_pending": True},
+    {**_HANDBACK_BASE, "maintenance_intent_pending": None},
+    {k: v for k, v in _HANDBACK_BASE.items() if k != "maintenance_intent_pending"},  # pending missing
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", _HANDBACK_GAPS)
+async def test_cluster_handback_needs_a_fresh_v2_marker_and_no_pending_intent(monkeypatch, reply):
+    """A clustered node is handed back only on a disable reply whose v2 marker is a true bool and whose
+    pending intent is a false bool. Every old boolean is clear here, so only the marker gap blocks it."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Answer the disable with the gap reply."""
+        return dict(reply)
+    hub._osu_maintenance = _maint
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    cleared, text = await hub._osu_leave_maintenance(n)
+    assert cleared is False
+    assert text.startswith("maintenance mode NOT cleared")
+
+
+@pytest.mark.asyncio
+async def test_cluster_handback_clears_on_the_complete_v2_reading(monkeypatch):
+    """The control for the gap rows: the complete v2 reading is handed back."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Answer the disable with the complete reading."""
+        return dict(_HANDBACK_BASE)
+    hub._osu_maintenance = _maint
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"}}
+    assert await hub._osu_leave_maintenance(n) == (True, "maintenance mode cleared")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", [_LEGACY_STANDALONE, _SAFETY_V1_STANDALONE, _SAFETY_STANDALONE])
+async def test_standalone_handback_never_requires_the_v2_marker(monkeypatch, features):
+    """A standalone Proxmox host (no pve_cluster) keeps its busy rules and never needs the cluster
+    marker: a clear reply without maintenance_safety_v2 or maintenance_intent_pending is handed back."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """Answer the disable with a clear standalone reply that has no marker fields."""
+        return {**_STANDALONE_CLEAR, "busy": False}
+    hub._osu_maintenance = _maint
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {}, "features": list(features)}
+    assert await hub._osu_leave_maintenance(n) == (True, "maintenance mode cleared")
+
+
+_V2_FEATURES = ["packages", "reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v2"]
+_V1_FEATURES = ["packages", "reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v1"]
+_OK_CHECK = {"status": "SUCCESS", "eligible": True, "reboot_required": False,
+             "features": _V2_FEATURES}
 _CLEAR_MS = {"status": "SUCCESS", "maintenance": False, "draining": False, "busy": False}
+# A modern clustered reading: the old booleans plus the v2 marker and no pending intent.
+_CLEAR_V2_MS = {**_CLEAR_MS, "maintenance_safety_v2": True, "maintenance_intent_pending": False}
 _OLD_FAILURE = "rebooted, but maintenance mode NOT cleared: pmxcfs busy"
 
 
@@ -2861,8 +3109,8 @@ def _drained_check_hub(monkeypatch, raw):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw, verified, reboot_pending", [
-    ({**_OK_CHECK, "maintenance_status": _CLEAR_MS}, True, False),
-    ({**_OK_CHECK, "reboot_required": True, "maintenance_status": _CLEAR_MS}, True, True),
+    ({**_OK_CHECK, "maintenance_status": _CLEAR_V2_MS}, True, False),
+    ({**_OK_CHECK, "reboot_required": True, "maintenance_status": _CLEAR_V2_MS}, True, True),
     ({**_OK_CHECK, "maintenance_status": {**_CLEAR_MS, "maintenance": True}}, False, None),
     ({**_OK_CHECK, "maintenance_status": {**_CLEAR_MS, "draining": True}}, False, None),
     ({**_OK_CHECK, "maintenance_status": {**_CLEAR_MS, "busy": True}}, False, None),
@@ -2873,11 +3121,26 @@ def _drained_check_hub(monkeypatch, raw):
     ({**_OK_CHECK, "maintenance_status": True}, False, None),
     ({"status": "ERROR", "maintenance_status": _CLEAR_MS}, False, None),  # unreachable
     ({**_OK_CHECK, "reboot_required": "no", "maintenance_status": _CLEAR_MS}, False, None),  # not strict
+    ({**_OK_CHECK, "features": _V1_FEATURES, "maintenance_status": _CLEAR_V2_MS}, False, None),  # v1 only
+    ({**{k: v for k, v in _OK_CHECK.items() if k != "features"},
+      "maintenance_status": _CLEAR_V2_MS}, False, None),  # otherwise clear, no feature list
+    # The v2 marker and pending intent are required on every clustered reading, even with all the
+    # old booleans clear. Each gap leaves the old warning in place.
+    ({**_OK_CHECK, "maintenance_status": {k: v for k, v in _CLEAR_V2_MS.items()
+                                          if k != "maintenance_safety_v2"}}, False, None),  # marker missing
+    ({**_OK_CHECK, "maintenance_status": {**_CLEAR_V2_MS, "maintenance_safety_v2": False}}, False, None),
+    ({**_OK_CHECK, "maintenance_status": {**_CLEAR_V2_MS, "maintenance_safety_v2": "true"}}, False, None),
+    ({**_OK_CHECK, "maintenance_status": {**_CLEAR_V2_MS, "maintenance_safety_v2": None}}, False, None),
+    ({**_OK_CHECK, "maintenance_status": {**_CLEAR_V2_MS, "maintenance_intent_pending": True}}, False, None),
+    ({**_OK_CHECK, "maintenance_status": {**_CLEAR_V2_MS, "maintenance_intent_pending": None}}, False, None),
+    ({**_OK_CHECK, "maintenance_status": {k: v for k, v in _CLEAR_V2_MS.items()
+                                          if k != "maintenance_intent_pending"}}, False, None),  # pending missing
 ])
 async def test_fresh_check_settles_a_drained_warning_only_when_verified_clear(monkeypatch, raw,
                                                                               verified, reboot_pending):
-    """Only a strict clean OS check with a fully explicit, verified-clear maintenance_status settles
-    the old warning. The failed patch stays as it was; the reboot is never reported as done."""
+    """Only a strict clean OS check from a peer that advertises maintenance-safety-v2, with a fully
+    explicit verified-clear maintenance_status, settles the old warning. A v1-only peer cannot. The
+    failed patch stays as it was; the reboot is never reported as done."""
     hub = _drained_check_hub(monkeypatch, raw)
     await HubOsUpdatesMixin.osu_check_fleet(hub, refresh=False)  # the real check; the fixture stubs it
     item = hub._osu_state()["run"]["items"][0]

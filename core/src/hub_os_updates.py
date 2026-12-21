@@ -155,7 +155,7 @@ _MAINT_PREFLIGHT_TIMEOUT_S = 2 * 60 * 60.0
 _MAINT_PREFLIGHT_FEATURE = "maintenance-preflight-v1"
 # A PXMX agent that advertises this feature reports ``maintenance_status`` in its update check and
 # proves a disable with a live HA reply. Every peer must have it before any clustered node is drained.
-_MAINT_SAFETY_FEATURE = "maintenance-safety-v1"
+_MAINT_SAFETY_FEATURE = "maintenance-safety-v2"
 _REBOOT_GRACE_S = 90.0          # shutdown -r +1, plus time to go down
 _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 # How a run item's automatic reboot ended (``reboot_state``; ``auto_reboot`` is the text). They
@@ -223,7 +223,8 @@ def _maint_state_ok(r: Dict[str, Any]) -> bool:
                     for guest in r["ha_guests"] + r["local_guests"]))
 
 
-def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False) -> bool:
+def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False,
+                   require_safety_v2: bool = False) -> bool:
     """True only when a maintenance reply proves the node is out of maintenance mode: a trusted
     reply (``_maint_state_ok``), ``maintenance`` strictly False, ``draining`` strictly False, and
     ``busy`` strictly False (a mutation still underway is not clear). A bare SUCCESS is not proof,
@@ -232,14 +233,17 @@ def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False) -> bo
     reply with no ``busy`` field at all. A present ``busy`` is always checked strictly, never coerced."""
     busy_ok = r.get("busy") is False or (allow_missing_busy and "busy" not in r)
     return (_maint_state_ok(r) and r.get("maintenance") is False and r.get("draining") is False
-            and busy_ok)
+            and busy_ok and (not require_safety_v2 or (
+                r.get("maintenance_safety_v2") is True
+                and r.get("maintenance_intent_pending") is False)))
 
 
-def _maint_disable_outcome(r: Dict[str, Any], *, allow_missing_busy: bool = False) -> "tuple[bool, str]":
+def _maint_disable_outcome(r: Dict[str, Any], *, allow_missing_busy: bool = False,
+                           require_safety_v2: bool = False) -> "tuple[bool, str]":
     """``(cleared, text)`` for a maintenance disable reply. Only ``_maint_cleared`` (with the same
     ``allow_missing_busy`` choice) is cleared; a SUCCESS that does not prove it is named as
     unverified, never reported as cleared."""
-    if _maint_cleared(r, allow_missing_busy=allow_missing_busy):
+    if _maint_cleared(r, allow_missing_busy=allow_missing_busy, require_safety_v2=require_safety_v2):
         return True, "maintenance mode cleared"
     if r.get("status") == "SUCCESS":
         msg = "the reply did not prove maintenance mode is off"
@@ -258,7 +262,8 @@ def _maint_status_of(d: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(ms, dict):
         return {}
     return {"maintenance_status": {k: ms[k] for k in
-                                   ("status", "maintenance", "draining", "busy", "message") if k in ms}}
+                                   ("status", "maintenance", "draining", "busy", "message",
+                                    "maintenance_safety_v2", "maintenance_intent_pending") if k in ms}}
 
 
 def _maint_verified_clear(ms: Any) -> bool:
@@ -266,7 +271,9 @@ def _maint_verified_clear(ms: Any) -> bool:
     maintenance and draining strictly False and busy present and strictly False. A missing or
     non-bool field is not proof."""
     return (isinstance(ms, dict) and ms.get("status") == "SUCCESS" and ms.get("maintenance") is False
-            and ms.get("draining") is False and ms.get("busy") is False)
+            and ms.get("draining") is False and ms.get("busy") is False
+            and ms.get("maintenance_safety_v2") is True
+            and ms.get("maintenance_intent_pending") is False)
 
 
 def _legacy_reboot_state(text: str) -> str:
@@ -695,6 +702,7 @@ class HubOsUpdatesMixin:
             key = item.get("key")
             node = fresh.get(key)
             if node is None or not strict_ok.get(key) or type(node.get("reboot_required")) is not bool \
+                    or _MAINT_SAFETY_FEATURE not in (node.get("features") or []) \
                     or not _maint_verified_clear(node.get("maintenance_status")):
                 continue
             # Keep the old failure text; the new text says what is verified and what is still open.
@@ -1933,10 +1941,14 @@ class HubOsUpdatesMixin:
         """HA maintenance mode on a Proxmox host agent: enable/disable/status."""
         wire_action = (f"enable-preflight:{n['_preflight_id']}"
                        if action == "enable" and n.get("_preflight_id") else action)
+        payload = {"agent_id": n.get("agent_id") or n["id"], "action": wire_action}
+        if (n.get("pve_cluster") and n.get("_preflight_id")
+                and wire_action == f"enable-preflight:{n['_preflight_id']}"):
+            payload["_maintenance_guarded"] = True
         try:
             return _unwrap(await self.request_response(
                 n["spoke_id"], "AGENT_OS_MAINTENANCE",
-                {"agent_id": n.get("agent_id") or n["id"], "action": wire_action},
+                payload,
                 timeout=_REBOOT_TIMEOUT_S))
         except Exception as exc:  # noqa: BLE001
             d = {"status": "ERROR", "message": str(exc)}
@@ -2005,6 +2017,7 @@ class HubOsUpdatesMixin:
             """Refuse a failed, stale, cross-cluster or malformed response."""
             for peer, reply in zip(peers, replies):
                 if (not isinstance(reply, dict) or reply.get("status") != "SUCCESS"
+                        or reply.get("maintenance_safety_v2") is not True
                         or reply.get("preflight") not in ("running", "ready", "unlock-required")
                         or reply.get("cluster") != cluster
                         or reply.get("node") != (peer.get("pve_cluster") or {}).get("node")
@@ -2052,14 +2065,16 @@ class HubOsUpdatesMixin:
     async def _osu_leave_maintenance(self, n: Dict[str, Any]) -> "tuple[bool, str]":
         """Turn maintenance mode off and return ``(cleared, text)``. The disable can fail too,
         which leaves the node drained and must not be reported as cleared. Only a legacy standalone
-        Proxmox target (no ``pve_cluster`` and no maintenance-safety-v1 feature) may omit ``busy``
+        Proxmox target (no ``pve_cluster`` and no maintenance-safety-v1/v2 feature) may omit ``busy``
         from its clear reply; every other target, and every present ``busy`` value, must be strictly
         False. Every path that hands a node back uses this one policy."""
         # Why: old standalone agents never sent busy; clustered and safety-capable ones must prove it.
         legacy_standalone = (not n.get("pve_cluster")
-                             and _MAINT_SAFETY_FEATURE not in (n.get("features") or []))
+                             and not any(f in (n.get("features") or [])
+                                         for f in ("maintenance-safety-v1", _MAINT_SAFETY_FEATURE)))
         r = await self._osu_maintenance(n, "disable")
-        return _maint_disable_outcome(r, allow_missing_busy=legacy_standalone)
+        return _maint_disable_outcome(r, allow_missing_busy=legacy_standalone,
+                                      require_safety_v2=bool(n.get("pve_cluster")))
 
     async def _osu_cluster_reboot(self, n: Dict[str, Any], run: Dict[str, Any],
                                   actor: str = _AUTOREBOOT_ACTOR, *,
@@ -2148,7 +2163,8 @@ class HubOsUpdatesMixin:
                              label, msg)
                 return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
             msg = r.get("message", "")
-            if r.get("maintenance_maybe_enabled") or _maybe_delivered(msg):
+            if (r.get("maintenance_maybe_enabled") is not False
+                    and ("maintenance_maybe_enabled" in r or _maybe_delivered(msg))):
                 logger.error("OS-UPDATE: %s maintenance enable outcome unknown (%s), not rebooted, "
                              "not handed back; operator reconciliation required", label, msg)
                 return (f"failed: maintenance mode: {msg} — enable outcome unknown, the node may "
