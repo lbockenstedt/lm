@@ -240,6 +240,19 @@ def test_get_node_stats_reports_total_agent_query_failure():
     assert "incomplete" in result["message"]
 
 
+def test_get_node_stats_payload_error_with_data_is_not_empty_success():
+    """A payload-level ERROR beside an empty ``data`` dict is still a failure,
+    not a successful empty node roster."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"payload": {"status": "ERROR", "message": "agent unavailable",
+                                   "data": {}}}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
 def test_get_node_stats_uses_saved_rows_when_live_agent_fails():
     """A failed live query may serve its saved inventory, but only as stale."""
     cp = _ScriptedCP(
@@ -331,6 +344,19 @@ def test_list_vms_reports_total_agent_query_failure():
     """Failed agent replies are not counted as successful zero-VM inventories."""
     cp = _ScriptedCP(
         {"agent-1": [{"status": "ERROR", "message": "agent unavailable"}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
+def test_list_vms_payload_error_with_data_is_not_empty_success():
+    """A payload-level ERROR beside an empty ``data`` dict is still a failure,
+    not a successful zero-VM inventory."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"payload": {"status": "ERROR", "message": "agent unavailable",
+                                   "data": {}}}]},
         {"agent-1": {"cluster_name": "clusterA"}},
     )
     result = _run(agg.list_vms(cp, {}))

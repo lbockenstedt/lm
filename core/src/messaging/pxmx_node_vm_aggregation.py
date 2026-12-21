@@ -40,7 +40,12 @@ def _agent_response_error(response: Any) -> Optional[str]:
     if isinstance(response, dict):
         payload = response.get("payload")
         if isinstance(payload, dict):
-            envelopes.append(payload.get("data", payload))
+            # Check the payload wrapper itself too: a payload-level ERROR must
+            # not be hidden just because a sibling ``data`` dict is present.
+            envelopes.append(payload)
+            payload_data = payload.get("data")
+            if isinstance(payload_data, dict):
+                envelopes.append(payload_data)
         data = response.get("data")
         if isinstance(data, dict):
             envelopes.append(data)
