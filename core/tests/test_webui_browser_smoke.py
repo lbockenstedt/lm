@@ -145,7 +145,7 @@ def test_account_protection_controls_and_named_purge(hub_url_and_session):
                 lmViews.complianceAccounts(root);
             }""")
             root = page.locator("#account-test-root")
-            root.get_by_label("old@example.invalid", exact=True).check()
+            root.get_by_label("Protect old@example.invalid", exact=True).check()
             assert root.get_by_role("button", name="Audit now", exact=True).is_disabled()
             root.get_by_label("Enable automatic purge", exact=True).check()
             assert root.get_by_role("button", name="Save policy", exact=True).is_disabled()
