@@ -535,7 +535,8 @@ class ConsoleSpoke(BaseSpoke):
         if cmd == "CONSOLE_SET_DPA":
             # Runtime DPA knob (Console page → Direct Port Access). Persisted on
             # this host so it survives agent restarts; applied immediately.
-            ok, err = self._dpa_cfg.update(data or {})
+            async with self._dpa_lock():
+                ok, err = await asyncio.to_thread(self._dpa_cfg.update, data or {})
             if not ok:
                 return {"status": "ERROR", "message": err}
             logger.info("console: DPA config updated (enabled=%s)", self._dpa_cfg.effective()["enabled"])

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import access
+import cred_vault
 from routes import console
 from test_console_ports_warm_cache import _FakeAccess, _Hub, _ctx
 
@@ -17,7 +18,11 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _stub_access(monkeypatch):
+    _FakeAccess.same_tenant = staticmethod(access.same_tenant)
     monkeypatch.setattr(console, "access", _FakeAccess)
+    async def get_secret(hub, bucket, name):
+        return {"password": "test-password"}
+    monkeypatch.setattr(cred_vault, "automation_get", get_secret)
 
 
 class _DpaHub(_Hub):
@@ -25,11 +30,20 @@ class _DpaHub(_Hub):
         super().__init__(connected=["c1"])
         self.dpa_on = False
         self.refreshed = []
+        self.payloads = []
+        self.credential = None
+        self.vault_supported = True
 
     async def request_response(self, sid, cmd, payload, timeout=15.0, signing_secret=None):
         self._rr_calls.append((sid, cmd))
+        if cmd == "CONSOLE_GET_DPA":
+            return {"payload": {"data": {"status": "SUCCESS", "config": {
+                "enabled": self.dpa_on, "vault_credential_supported": self.vault_supported,
+                "vault_credential": self.credential}}}}
         if cmd == "CONSOLE_SET_DPA":
+            self.payloads.append(payload)
             self.dpa_on = bool(payload.get("enabled"))
+            self.credential = payload.get("vault_credential", self.credential)
             return {"payload": {"data": {"status": "SUCCESS", "config": {}, "runtime": {}}}}
         if cmd == "CONSOLE_SET_DPA_PORT":
             return {"payload": {"data": {"status": "SUCCESS", "port": payload.get("port")}}}
@@ -58,8 +72,13 @@ def test_enabling_dpa_shows_badge_on_next_page_load():
     first = c.get("/api/console/ports").json()["ports"]
     assert first[0]["dpa"] is None                      # warm cache now holds "off"
 
-    assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True}).status_code == 200
+    ref = {"bucket": "__admin__", "name": "dpa"}
+    assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True,
+                                            "vault_credential": ref}).status_code == 200
     assert hub.refreshed == [["c1"]]
+    assert hub.payloads[-1]["password"] == "test-password"
+    from log_redaction import _redact
+    assert "test-password" not in str(_redact("CONSOLE_SET_DPA", hub.payloads[-1]))
 
     after = c.get("/api/console/ports").json()["ports"]
     assert after[0]["dpa"] == {"host": "10.0.0.5", "ssh_port": 3002, "proto": "ssh"}
@@ -79,6 +98,7 @@ class _TaAccess(_FakeAccess):
         return t == "shared"
 
     tenant_among = staticmethod(access.tenant_among)
+    same_tenant = staticmethod(access.same_tenant)
 
 
 def test_tenant_admin_gets_dpa_on_own_console_servers_only(monkeypatch):
@@ -105,7 +125,57 @@ def test_tenant_admin_gets_dpa_on_own_console_servers_only(monkeypatch):
     assert [d["spoke_id"] for d in body["dpa_consoles"]] == ["c1", "c4"]
     for sid in ("c1", "c4"):
         assert c.get(f"/api/console/dpa?spoke_id={sid}").status_code == 200
-        assert c.post("/api/console/dpa", json={"spoke_id": sid, "enabled": True}).status_code == 200
+        ref = {"bucket": "dxp", "name": "dpa"}
+        assert c.post("/api/console/dpa", json={"spoke_id": sid, "enabled": True,
+                                                "vault_credential": ref}).status_code == 200
     for sid in ("c2", "c3"):
         assert c.get(f"/api/console/dpa?spoke_id={sid}").status_code == 403
         assert c.post("/api/console/dpa", json={"spoke_id": sid, "enabled": True}).status_code == 403
+
+
+def test_enabling_requires_reachable_vault_password():
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "dxp"}
+    c = _client(hub)
+    for body in ({"enabled": True}, {"enabled": True, "password": "test-password"},
+                 {"enabled": True, "vault_credential": {"bucket": "other", "name": "dpa"}}):
+        assert c.post("/api/console/dpa", json={"spoke_id": "c1", **body}).status_code == 400
+    assert not hub.payloads
+
+
+def test_unreadable_or_short_vault_password_is_not_sent(monkeypatch):
+    hub = _DpaHub()
+    c = _client(hub)
+    ref = {"bucket": "__admin__", "name": "dpa"}
+
+    async def get_secret(hub, bucket, name):
+        return {"password": "short"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", get_secret)
+    assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True,
+                                            "vault_credential": ref}).status_code == 400
+    assert not hub.payloads
+
+    async def unavailable(hub, bucket, name):
+        raise cred_vault.CredVaultError("unavailable")
+
+    monkeypatch.setattr(cred_vault, "automation_get", unavailable)
+    assert c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True,
+                                            "vault_credential": ref}).status_code == 404
+    assert not hub.payloads
+
+
+def test_existing_reference_is_reused_and_old_spokes_fail_closed():
+    hub = _DpaHub()
+    hub.dpa_on = True
+    hub.credential = {"bucket": "__admin__", "name": "dpa"}
+    c = _client(hub)
+    r = c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True})
+    assert r.status_code == 200
+    assert hub.payloads[-1]["vault_credential"] == hub.credential
+    assert "test-password" not in r.text
+    hub.payloads.clear()
+    hub.vault_supported = False
+    r = c.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": True})
+    assert r.status_code == 409
+    assert not hub.payloads

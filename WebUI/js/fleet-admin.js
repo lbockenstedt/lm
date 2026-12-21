@@ -3638,16 +3638,8 @@ async function showLoadRoleModal(spokeId) {
                 <div id="ldap-server-cfg" class="hidden p-3 bg-slate-50 border border-slate-200 rounded-md">
                     <p class="text-xs text-slate-600">No settings needed here. This server joins the directory set in <strong>Setup → Directory (LDAP)</strong>: it gets that domain and admin account, and replication with the other LDAP servers is set up automatically. If the directory isn't set up yet, the server installs on its own; Apply in Setup → Directory then includes it.</p>
                 </div>
-                <div id="console-dpa-cfg" class="hidden p-3 bg-slate-50 border border-slate-200 rounded-md space-y-2">
-                    <label class="flex items-center gap-2 text-xs font-semibold text-slate-700">
-                        <input type="checkbox" id="crole-dpa-enabled" class="rounded border-slate-300" onchange="syncNetboxCreds()" title="Turn on per-port telnet listeners for this console role. Off by default; when enabled the DPA endpoint appears in the Console port list."> Enable Direct Port Access (telnet terminal server)
-                    </label>
-                    <p class="text-xs text-slate-500">Exposes each detected serial port over a per-port telnet listener (auto-assigned from 2200) so you can attach a terminal straight to the line. The endpoint then shows in the Console port list. <strong>Off by default</strong>; telnet is unauthenticated/unencrypted, so it binds localhost unless you widen it.</p>
-                    <div id="crole-dpa-detail" class="hidden grid grid-cols-2 gap-2">
-                        <input id="crole-dpa-bind" type="text" value="127.0.0.1" placeholder="bind address (127.0.0.1 = localhost only)" autocomplete="off" oninput="syncNetboxCreds()" title="Address the telnet listeners bind to. Keep 127.0.0.1 (localhost) so the port is only reachable via an SSH tunnel; widen it only with an allow-list set." class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md focus:ring-1 focus:ring-green-500 focus:border-green-500">
-                        <input id="crole-dpa-allow" type="text" placeholder="source-IP allow-list, comma-separated (required if not localhost)" autocomplete="off" title="Comma-separated source IPs/CIDRs allowed to connect. Required when the bind address is not localhost, since telnet is unauthenticated." class="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-md focus:ring-1 focus:ring-green-500 focus:border-green-500">
-                        <p id="crole-dpa-warn" class="hidden col-span-2 text-xs text-amber-700 font-semibold">⚠ Binding beyond 127.0.0.1 exposes an unauthenticated, unencrypted telnet console on the network. Set a source-IP allow-list, and prefer SSH-tunnelling to localhost instead.</p>
-                    </div>
+                <div id="console-dpa-cfg" class="hidden p-3 bg-slate-50 border border-slate-200 rounded-md">
+                    <p class="text-xs text-slate-600">After loading the console role, enable Direct Port Access on the Console page with a Credential Vault password.</p>
                 </div>
                 <p id="role-desc" class="text-xs text-slate-500 italic min-h-[1.5rem]"></p>
                 <div id="role-note" class="p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-800">
@@ -3755,18 +3747,10 @@ function syncNetboxCreds() {
     const lcb = document.querySelector('.role-check[value="ldap-server"]');
     const lcfg = document.getElementById('ldap-server-cfg');
     if (lcfg) lcfg.classList.toggle('hidden', !(lcb && lcb.checked));
-    // Console role → reveal the optional Direct Port Access (DPA) config, and
-    // reveal the bind/allow-list detail (with a network-exposure warning) only
-    // once DPA itself is enabled.
+    // Console role → show where Direct Port Access is configured.
     const ccb = document.querySelector('.role-check[value="console"]');
     const ccfg = document.getElementById('console-dpa-cfg');
     if (ccfg) ccfg.classList.toggle('hidden', !(ccb && ccb.checked));
-    const dpaOn = document.getElementById('crole-dpa-enabled');
-    const dpaDetail = document.getElementById('crole-dpa-detail');
-    if (dpaDetail) dpaDetail.classList.toggle('hidden', !(dpaOn && dpaOn.checked));
-    const dpaBind = document.getElementById('crole-dpa-bind');
-    const dpaWarn = document.getElementById('crole-dpa-warn');
-    if (dpaWarn) dpaWarn.classList.toggle('hidden', !(dpaBind && dpaBind.value.trim() && dpaBind.value.trim() !== '127.0.0.1'));
 }
 
 // Two roles that bind the same host port can't be selected together either.
@@ -3832,19 +3816,6 @@ async function loadRole(spokeId) {
     // (core/src/ldap_cluster.py join_config), so the modal sends nothing.
     const ldapSrvCfg = checked.includes('ldap-server') ? {} : null;
 
-    // console role: optional Direct Port Access (DPA). Off by default; only sent
-    // when the operator ticks it. Bind stays 127.0.0.1 unless widened, and a
-    // widened bind carries the source-IP allow-list.
-    let consoleCfg = null;
-    if (checked.includes('console') && document.getElementById('crole-dpa-enabled')?.checked) {
-        consoleCfg = { console_dpa_enabled: true };
-        const bind = document.getElementById('crole-dpa-bind')?.value.trim();
-        if (bind) consoleCfg.console_dpa_bind = bind;
-        const allow = (document.getElementById('crole-dpa-allow')?.value || '')
-            .split(',').map(s => s.trim()).filter(Boolean);
-        if (allow.length) consoleCfg.console_dpa_allow = allow;
-    }
-
     // One batched request — the backend loads the roles SEQUENTIALLY on the agent
     // (each is a git clone + package install, can't run concurrently) and returns
     // a per-role results[]. Replaces the old one-POST-per-role loop.
@@ -3852,7 +3823,6 @@ async function loadRole(spokeId) {
         const r = { role: roleId };
         if (roleId === 'netbox-server' && netboxCfg && Object.keys(netboxCfg).length) r.config = netboxCfg;
         if (roleId === 'ldap-server' && ldapSrvCfg) r.config = ldapSrvCfg;
-        if (roleId === 'console' && consoleCfg) r.config = consoleCfg;
         return r;
     });
     const results = [];

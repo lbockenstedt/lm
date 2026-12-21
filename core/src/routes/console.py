@@ -1820,11 +1820,13 @@ def register(app, hub, ctx):
     def _console_dpa_result(r):
         """Unwrap a DPA command reply, turning a spoke-side validation ERROR
         into an HTTP 400 so the WebUI shows the reason."""
-        # A spoke-side ERROR becomes a 400; non-dict replies become {}.
+        # A spoke-side ERROR becomes a 400; missing or unexpected replies fail closed.
         data = _console_unwrap(r)
         if isinstance(data, dict) and data.get("status") == "ERROR":
             raise HTTPException(status_code=400, detail=data.get("message") or "DPA request failed")
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict) or data.get("status") != "SUCCESS":
+            raise HTTPException(status_code=502, detail="Invalid DPA response from console spoke")
+        return data
 
     async def _console_dpa_refresh_ports(hub, sid):
         """Re-cache the spoke's port list right after a DPA change. The Console
@@ -1862,9 +1864,8 @@ def register(app, hub, ctx):
     @app.post("/api/console/dpa")
     async def console_dpa_set(request: Request):
         """Update the persisted DPA knob on a console spoke (admin, or a tenant
-        admin on a server dedicated to its tenant); applied
-        live. The SSH password is forwarded once to the spoke (stored there only
-        as a hash) and never logged or echoed."""
+        admin on a server dedicated to its tenant). Resolve the selected vault
+        password only for the spoke command; never return it to the browser."""
         # Who is asking; read the JSON body (a bad or non-dict body becomes {}).
         sess = _session_user(request)
         hub = app.state.hub
@@ -1880,13 +1881,41 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=503, detail="No spoke connected")
         if not _dpa_manageable(sess, sid):
             raise HTTPException(status_code=403, detail="admin only")
+        if "password" in body or body.get("clear_password"):
+            raise HTTPException(status_code=400, detail="Select a password from the Credential Vault")
+        current = _console_dpa_result(
+            await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        config = current.get("config")
+        if not isinstance(config, dict):
+            raise HTTPException(status_code=502, detail="Could not read the console's DPA configuration")
         # Forward only the known DPA fields.
         payload = {
             k: v for k, v in body.items()
             if k in ("enabled", "ssh_enabled", "telnet_enabled", "ssh_bind", "ssh_base",
                      "telnet_bind", "telnet_base", "allow", "advertise_host",
-                     "authorized_keys", "password", "clear_password")
+                     "authorized_keys")
         }
+        if payload.get("enabled", config.get("enabled")):
+            if not config.get("vault_credential_supported"):
+                raise HTTPException(status_code=409, detail="Update the console spoke before enabling DPA")
+            import cred_vault
+            import instance_vault
+            ref = body.get("vault_credential", config.get("vault_credential"))
+            tenant = hub.state.get_spoke_tenant(sid) or ""
+            bucket = ref.get("bucket") if isinstance(ref, dict) else None
+            shared = not tenant or access.tenant_is_shared(tenant)
+            if (not isinstance(bucket, str)
+                    or (shared and bucket != cred_vault.ADMIN_BUCKET)
+                    or (not shared and not access.same_tenant(bucket, tenant))):
+                raise HTTPException(status_code=400, detail="Select a vault password belonging to the console's tenant")
+            record = {"vault_credential": ref}
+            await instance_vault.validate_ref(hub, record, sess, is_admin=_is_admin(sess),
+                                              storage_key="console_dpa")
+            resolved = await instance_vault.overlay(hub, record, "console_dpa")
+            password = resolved.get("password")
+            if not isinstance(password, str) or len(password) < 8:
+                raise HTTPException(status_code=400, detail="Vault password must be at least 8 characters")
+            payload.update(vault_credential=ref, password=password)
         # Apply it, then refresh the cached port list so the change shows straight away.
         r = await hub.request_response(sid, "CONSOLE_SET_DPA", payload, timeout=60.0)
         result = {"spoke_id": sid, **_console_dpa_result(r)}

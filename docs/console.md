@@ -296,8 +296,10 @@ picks the console server, and sets:
 - **Enable Direct Port Access**: the master knob. It is persisted on the console host in
   `<state>/dpa.json`, so it survives agent restarts, and it applies live, with no role reload.
 - **SSH** (recommended), with bind (default `0.0.0.0`) and base port (default 3001).
-  You must set a **password** (≥ 8 chars, stored scrypt- or PBKDF2-hashed, never returned
-  to the UI), **authorized public keys**, or both. With neither, no one can log in.
+  Select an automation-readable **Credential Vault** secret containing a `password`
+  of at least 8 characters. The console host stores only its hash, never the password.
+  Vault changes take effect on the console host when DPA settings are saved again.
+  Authorized public keys may also be used.
   The SSH username is ignored. The host key is generated once (`<state>/dpa_ssh_host_key`),
   and its fingerprint is shown in the modal.
 - **Telnet** (legacy, unauthenticated), with bind (default `127.0.0.1`) and base 2200.
@@ -318,9 +320,9 @@ SSH needs `asyncssh` (in `console/requirements.txt`). On a console host where th
 was loaded before this existed, it is installed automatically the first time SSH DPA is
 enabled.
 
-The older Load Role checkbox (`console_dpa_enabled` / `console_dpa_bind` /
-`console_dpa_allow`) still works as an initial default that means "telnet on". Once
-the Console-page knob is saved, `dpa.json` takes precedence.
+Existing legacy Load Role DPA settings continue to run; new role loads must enable
+DPA on the Console page instead. Telnet remains unauthenticated even when a DPA
+password is configured.
 
 Hub API (admin): `GET/POST /api/console/dpa?spoke_id=` → spoke `CONSOLE_GET_DPA` /
 `CONSOLE_SET_DPA`. Per-port (tenant-scoped): `POST /api/console/dpa-port`

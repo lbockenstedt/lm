@@ -126,3 +126,22 @@ def test_load_requires_role():
     c = _client(hub, _sess("tenant_admin", ["acme"]))
     r = c.post("/tenant/agent/spoke-1/load-role", json={})
     assert r.status_code == 400
+
+
+def test_role_load_rejects_legacy_dpa_for_single_and_batch():
+    hub = _Hub(spoke_tenant="acme")
+    c = _client(hub, _sess("tenant_admin", ["acme"]))
+    role = {"role": "console", "config": {"console_dpa_enabled": True}}
+    for body in (role, {"roles": [role]}):
+        assert c.post("/tenant/agent/spoke-1/load-role", json=body).status_code == 400
+    assert not hub.relayed
+
+
+def test_arbitrary_agent_command_cannot_enable_legacy_dpa():
+    hub = _Hub(spoke_tenant="acme")
+    c = _client(hub, _sess("admin", []))
+    r = c.post("/api/agent/spoke-1/command", json={
+        "command": "LOAD_ROLE", "data": {
+            "role": "console", "config": {"console_dpa_enabled": True}}})
+    assert r.status_code == 400
+    assert not hub.relayed

@@ -35,7 +35,7 @@ def _free_base(span=4):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             base = s.getsockname()[1]
-        if 1024 <= base <= 60000:
+        if 1024 <= base <= 65335:
             return base
     pytest.skip("no usable free port")
 
@@ -73,7 +73,8 @@ def test_enable_ssh_shows_host_port_and_override_rebinds(monkeypatch, tmp_path):
     async def run():
         r = await sp.handle_command("CONSOLE_SET_DPA", {
             "enabled": True, "ssh_bind": "127.0.0.1", "ssh_base": base,
-            "advertise_host": "con01.lab", "password": "s3cret-pass", "spoke_id": "x"})
+            "advertise_host": "con01.lab", "password": "s3cret-pass", "spoke_id": "x",
+            "vault_credential": {"bucket": "site", "name": "dpa"}})
         assert r["status"] == "SUCCESS", r
         assert r["config"]["has_password"] and "password_hash" not in r["config"]
         assert r["runtime"]["host_key_fingerprint"].startswith("SHA256:")
