@@ -21,7 +21,7 @@ SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from routes.pxmx import _merge_pinned_agent_vms  # noqa: E402
+from routes.pxmx import _merge_pinned_agent_vms, _pxmx_visible_stale  # noqa: E402
 
 
 def _run(coro):
@@ -160,6 +160,26 @@ def test_pinned_agent_request_prefers_telemetry_cache():
     hub.request_response = _record
     _run(_merge_pinned_agent_vms(hub, {"vms": []}, "central", {"cs-spoke"}))
     assert sent == [{"agent_id": "ag1", "prefer_cache": True}]
+
+
+def test_pinned_agents_on_one_spoke_keep_independent_freshness():
+    """One fresh pinned response must not clear a different stale response."""
+    config = {agent: {"client_simulation": {"tenant_id": "tenant", "tenant_pinned": True}}
+              for agent in ("fresh-agent", "stale-agent")}
+    hub = _FakeHub(
+        agent_config=config,
+        agent_spokes={"fresh-agent": "shared", "stale-agent": "shared"},
+        responses={
+            ("shared", "PXMX_LIST_VMS", "fresh-agent"): {"vms": [_vm(1)]},
+            ("shared", "PXMX_LIST_VMS", "stale-agent"): {"vms": [_vm(2)], "stale": True},
+        },
+    )
+    statuses = {}
+    data = _run(_merge_pinned_agent_vms(hub, {"vms": []}, "tenant", {"shared"},
+                                       pinned_stale=statuses))
+    assert _pxmx_visible_stale(data, ("vms",), statuses)["stale"] is True
+    data["vms"] = [vm for vm in data["vms"] if vm["vmid"] == 1]
+    assert _pxmx_visible_stale(data, ("vms",), statuses).get("stale") is not True
 
 
 def test_a_blank_scope_merges_no_unpinned_host():
