@@ -1913,16 +1913,12 @@ class HubOsUpdatesMixin:
 
         async def command_peers(targets: List[Dict[str, Any]], action: str) -> List[Dict[str, Any]]:
             """Bound concurrent requests and settle them before cancelling a failed preflight."""
-            cancel = action.startswith("preflight-cancel:")
-
             async def command(peer: Dict[str, Any]) -> Dict[str, Any]:
                 """Recheck scope after queueing and again after the reply."""
                 async with gate:
-                    if not cancel:
-                        check_scope()
+                    check_scope()
                     reply = await self._osu_maintenance(peer, action)
-                    if not cancel:
-                        check_scope()
+                    check_scope()
                     return reply
 
             replies = await asyncio.gather(*(command(peer) for peer in targets), return_exceptions=True)
@@ -1970,11 +1966,14 @@ class HubOsUpdatesMixin:
             return request_id
         finally:
             if not completed:
-                replies = await command_peers(peers, f"preflight-cancel:{request_id}")
-                for peer, reply in zip(peers, replies):
-                    if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
-                        logger.warning("OS-UPDATE: %s preflight cancellation unconfirmed: %s",
-                                       peer.get("label"), reply)
+                try:
+                    replies = await command_peers(peers, f"preflight-cancel:{request_id}")
+                    for peer, reply in zip(peers, replies):
+                        if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
+                            logger.warning("OS-UPDATE: %s preflight cancellation unconfirmed: %s",
+                                           peer.get("label"), reply)
+                except Exception as exc:  # noqa: BLE001 - preserve the original failure
+                    logger.warning("OS-UPDATE: preflight cancellation unconfirmed: %s", exc)
 
     async def _osu_leave_maintenance(self, n: Dict[str, Any]) -> "tuple[bool, str]":
         """Turn maintenance mode off after a failed cluster reboot. Returns

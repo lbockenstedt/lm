@@ -1094,7 +1094,7 @@ async def test_cluster_preflight_bounds_each_fanout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cluster_preflight_scope_change_does_not_send_queued_requests(monkeypatch):
-    """A scope change during a batch prevents queued sends and cancels all waits."""
+    """A scope change prevents queued sends and cross-tenant cancellation."""
     hub, _ = _cluster_hub(monkeypatch, [[]])
     delattr(hub, "_osu_preflight_cluster")
     nodes = _many_preflight_nodes(hub, 12)
@@ -1120,8 +1120,37 @@ async def test_cluster_preflight_scope_change_does_not_send_queued_requests(monk
     with pytest.raises(RuntimeError, match="same-tenant"):
         await task
     assert sum(verb == "preflight-start" for verb, _ in sent) == 8
-    assert sorted(node for verb, node in sent if verb == "preflight-cancel") == names
+    assert not any(verb == "preflight-cancel" for verb, _ in sent)
     assert not any(verb == "preflight-unlock" for verb, _ in sent)
+
+
+@pytest.mark.asyncio
+async def test_cluster_preflight_scope_change_during_cancel_stops_queued_sends(monkeypatch, caplog):
+    """Cancellation rechecks queued peers and retains the original preflight error."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 12)
+    entered, release = asyncio.Event(), asyncio.Event()
+    cancelled = []
+
+    async def preflight(n, action):
+        if action.startswith("preflight-start:"):
+            return {"status": "ERROR", "message": "lock read failed"}
+        cancelled.append(n["id"])
+        if len(cancelled) == 8:
+            entered.set()
+        await release.wait()
+        return {"status": "SUCCESS"}
+
+    hub._osu_maintenance = preflight
+    task = asyncio.create_task(hub._osu_preflight_cluster(nodes[0], {}))
+    await asyncio.wait_for(entered.wait(), 5)
+    hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-b"
+    release.set()
+    with pytest.raises(RuntimeError, match="lock read failed"):
+        await task
+    assert len(cancelled) == 8
+    assert "preflight cancellation unconfirmed" in caplog.text
 
 
 @pytest.mark.asyncio
