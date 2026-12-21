@@ -239,6 +239,28 @@ def test_inflight_probe_cannot_restore_previous_owner_banner(monkeypatch, tmp_pa
     assert not (sp.store.get("p1").get("probe") or {}).get("banner")
 
 
+def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp_path):
+    """A queued device operation must not execute for a different tenant."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    called = []
+
+    async def run():
+        lock = asyncio.Lock()
+        sp._probe_locks = {"p1": lock}
+        await lock.acquire()
+        task = asyncio.create_task(sp._exclusive_probe("p1", lambda: called.append(True)))
+        await asyncio.sleep(0)
+        changed = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        lock.release()
+        with pytest.raises(RuntimeError, match="ownership is changing"):
+            await task
+        return changed
+
+    assert asyncio.run(run())["status"] == "SUCCESS"
+    assert called == []
+
+
 def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
     """Only each port's tenant password works; global credentials never apply."""
     sp = _make_spoke(monkeypatch, tmp_path)

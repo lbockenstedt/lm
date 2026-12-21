@@ -1617,6 +1617,7 @@ class ConsoleSpoke(BaseSpoke):
         detect-baud, config get/push). Pauses the passive monitor to release the
         OS handle and marks the port ``probing`` so the monitor loop won't grab
         it back mid-op; the monitor loop re-establishes capture afterward."""
+        revision = self._owner_revision(pid)
         # One lock per port.
         locks = self.__dict__.setdefault("_probe_locks", {})
         lock = locks.get(pid)
@@ -1626,7 +1627,8 @@ class ConsoleSpoke(BaseSpoke):
         # instead of opening the device twice.
         # Under the lock, stop the monitor and run the op in a thread.
         async with lock:
-            if pid in self._owner_transition_ports or pid in self._owner_transition_errors:
+            if (revision != self._owner_revision(pid)
+                    or pid in self._owner_transition_ports or pid in self._owner_transition_errors):
                 raise RuntimeError("port ownership is changing")
             self._probing.add(pid)
             self.sessions.stop_monitor(pid)
