@@ -1,5 +1,6 @@
 """Network-devices routes + multi-instance product CRUD (_instance_crud)."""
 import asyncio
+import copy
 import hashlib
 import ipaddress
 import json
@@ -4278,7 +4279,10 @@ def register(app, hub, ctx):
                                sid, type(error).__name__)
         covered = set().union(*(slices[sid] for sid in queued))
         complete = covered == device_ids and len(queued) == len(slices)
-        return {"status": "queued" if complete else "pending", "spokes": len(queued)}
+        result = {"status": "queued" if complete else "pending", "spokes": len(queued)}
+        if not complete:
+            result["reason_code"] = "delivery_incomplete" if slices else "no_connected_target"
+        return result
 
     hub.nw_refresh_current_credentials = _nw_refresh_current_credentials
     hub.nw_scan_schedule_for_tenant = lambda tid: _nw_scan_schedule(hub, tid)
@@ -4400,12 +4404,20 @@ def register(app, hub, ctx):
                               else devices[idx].get("address"))
             _validate_nw_address(effective_addr)
 
-            # Apply the changes, check the vault reference, and strip any inline secrets.
-            devices[idx].update(update_data)
+            # Validate an isolated snapshot without overwriting a concurrent edit.
+            original = devices[idx]
+            snapshot = copy.deepcopy(original)
+            updated = {**copy.deepcopy(snapshot), **update_data}
             await instance_vault.validate_ref(
-                hub, devices[idx], _session_user(request),
+                hub, updated, _session_user(request),
                 is_admin=_is_admin(_session_user(request)), storage_key="nw_devices")
-            instance_vault.strip_inline_secrets(devices[idx], "nw_devices")
+            instance_vault.strip_inline_secrets(updated, "nw_devices")
+            if (hub.state.system_state.get("global_config") is not global_config
+                    or global_config.get("nw_devices") is not devices
+                    or idx >= len(devices) or devices[idx] is not original
+                    or devices[idx] != snapshot):
+                raise HTTPException(status_code=409, detail="Network device changed; retry the edit")
+            devices[idx] = updated
             # Save.
             hub.state.system_state["global_config"] = global_config
             hub.state._mark_dirty()

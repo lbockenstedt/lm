@@ -167,9 +167,9 @@ def targets(hub, tenant, name):
         for record in records:
             if not isinstance(record, dict) or not record.get("id"):
                 continue
-            ref = record.get("vault_credential", {})
+            ref = instance_vault._normalize_ref(record)
             if (access.same_tenant(record.get("tenant_id"), tenant)
-                    and isinstance(ref, dict) and ref.get("bucket") == tenant
+                    and ref is not None and ref["bucket"] == tenant
                     and (ref.get("name") in names
                          or ref.get("source") == "current_password"
                          and _state(hub, tenant).get("current_password") == name)):

@@ -66,6 +66,19 @@ def test_current_source_follows_latest_version_without_reselection(current_conso
         "t1": "current_password"}
 
 
+def test_current_source_reports_no_connected_console(current_console):
+    """A saved source without an eligible connection remains pending, not delivered."""
+    hub, client, _value, _calls = current_console
+    hub.get_all_spokes_by_type = lambda _kind: ["foreign"]
+    response = client.post("/api/console/credentials/selection",
+                           json={"tenant": "t1", "source": "current_password"})
+    assert response.status_code == 200
+    refresh = response.json()["module_refresh"]
+    assert refresh["status"] == "pending"
+    assert refresh["modules"]["console"]["reason_code"] == "no_connected_target"
+    assert not hub.sent
+
+
 @pytest.mark.parametrize("start_current", [False, True])
 def test_blank_named_password_keeps_named_value_even_in_current_mode(
         current_console, monkeypatch, start_current):

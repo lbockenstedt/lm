@@ -135,7 +135,7 @@ async function _instanceVaultCredOptions(currentPassword = false) {
         if (currentPassword) {
             opts.unshift(...(v.current_passwords || []).map(s => ({
                 bucket: s.bucket, source: 'current_password', disabled: !s.available,
-                label: `Current Password — ${s.label}${s.available ? '' : ' (not selected in vault)'}`,
+                label: `Current Password (device/scan tenant only) — ${s.label}${s.available ? '' : ' (not selected in vault)'}`,
             })));
         }
         opts.vaultAvailable = !!(v && v.vault_available);

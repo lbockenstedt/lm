@@ -107,19 +107,25 @@ selected group; keep separately rotating API/SNMP credentials in named entries.
 Console uses the current vault login's username and password, ignores the named/shared account sweep in
 this mode, and requires a nonempty username. Neither mode renames a device account
 or resets its password.
+In Console's account list, **Use all** and **Save selection** switch back to
+named-account mode.
 
 Saving a source or staging a new version refreshes the affected tenant's modules.
 Saved-but-pending delivery is reported separately; disconnected agents resolve
 the latest source on reconnect or their next seed. Agents can retain previously
 delivered configuration while delivery is pending. An unavailable current source
 never resolves to a retained, named, shared or inline credential instead.
+Pending results distinguish no matching connected agent from incomplete delivery;
+neither means that a device accepted the password.
 Configuration delivery is not evidence that a device password changed: use the
 verified rotation report and current-password scan evidence described above.
+NW polling may fail after staging until the affected devices accept the new password.
 
 API: POST `/api/console/credentials/selection` accepts
 `{"source":"current_password","tenant":"<tenant>"}`. Explicit `"source":"named"`
 without `selected` preserves the named selection; `selected: null` clears it.
 Legacy requests without `source` retain their existing selection semantics.
+Malformed JSON and non-object bodies return HTTP 400 without clearing the selection.
 The NW vault reference is
 `{"bucket":"<tenant>","source":"current_password"}`. Source/report responses
 contain no password values. Description edits use
