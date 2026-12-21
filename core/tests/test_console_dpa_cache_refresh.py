@@ -85,6 +85,14 @@ class _DpaHub(_Hub):
             self.scoped = {**self.scoped, "generation": payload["expected_generation"] + 3,
                            "pool_tenant": payload["tenant_id"], "pool_credential": payload["vault_credential"]}
             return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
+        if cmd == "CONSOLE_CLEAR_SCOPED_POOL":
+            self.payloads.append(payload)
+            if self.scoped.get("bindings"):
+                return {"payload": {"data": {"status": "ERROR", "message": "bindings remain"}}}
+            self.scoped = {**self.scoped, "phase": "quarantined", "pool_tenant": "",
+                           "generation": payload["expected_generation"] + 2}
+            return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped,
+                                          "config": {"enabled": False}}}}
         if cmd == "CONSOLE_REVOKE_SCOPED_DPA":
             self.payloads.append(payload)
             if self.reject_revoke:
@@ -205,6 +213,25 @@ def test_scoped_pool_requires_shared_owner_and_admin_vault(monkeypatch):
     assert "test-password" not in str(_redact("CONSOLE_CONFIGURE_SCOPED_POOL", hub.payloads[-1]))
     hub.scoped_pool_supported = False
     assert client.post("/api/console/dpa-scoped/pool", json={**body, "generation": 5}).status_code == 409
+
+
+def test_scoped_pool_guard_is_forgotten_only_after_safe_retirement(monkeypatch):
+    """A failed pool clear cannot allow the parent console to move."""
+    monkeypatch.setattr(_FakeAccess, "tenant_is_shared", staticmethod(lambda tenant: tenant == "shared"))
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "shared"}
+    hub.scoped_pool_supported = True
+    hub.scoped = {"phase": "active", "generation": 5, "pool_tenant": "shared",
+                  "bindings": {"p1": {"tenant_id": "tenant-a"}}}
+    guard = console.console_dpa_guard.guard_for(hub)
+    guard.remember("c1", "shared")
+    client = _client(hub)
+    body = {"spoke_id": "c1", "generation": 5}
+    assert client.post("/api/console/dpa-scoped/pool/clear", json=body).status_code == 400
+    assert guard.tenants("c1") == ["shared"]
+    hub.scoped["bindings"] = {}
+    assert client.post("/api/console/dpa-scoped/pool/clear", json=body).status_code == 200
+    assert guard.tenants("c1") == []
 
 
 def test_failed_scoped_bind_remains_registered_until_spoke_fences_it():

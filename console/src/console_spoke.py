@@ -610,6 +610,12 @@ class ConsoleSpoke(BaseSpoke):
             task.add_done_callback(self._dpa_update_done)
             return await asyncio.shield(task)
 
+        if cmd == "CONSOLE_CLEAR_SCOPED_POOL":
+            task = asyncio.create_task(self._dpa_clear_pool(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
+
         # Run an identify now on a free port.
         if cmd == "CONSOLE_AUTOPROBE":
             # Port must exist and be free.
@@ -2067,6 +2073,26 @@ class ConsoleSpoke(BaseSpoke):
                 await self._dpa_apply_locked()
             except (ScopedDpaError, DpaShutdownError, OSError) as exc:
                 logger.warning("console: scoped DPA pool update failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_clear_pool(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Retire an unused pool and disable DPA before allowing an owner move."""
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if not state or "generation" not in state or data.get("expected_generation") != state["generation"]:
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            if state["bindings"]:
+                return {"status": "ERROR", "message": "Remove all scoped DPA bindings before clearing the pool"}
+            try:
+                generation = await self._dpa_quarantine_locked(state["generation"])
+                await asyncio.to_thread(self._dpa_scope_store.clear_pool, generation)
+                ok, error = await asyncio.to_thread(self._dpa_cfg.update, {"enabled": False}, scoped=True)
+                if not ok:
+                    raise ScopedDpaError(error)
+                await self._dpa_apply_locked()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: scoped DPA pool removal failed: %s", exc)
                 return {"status": "ERROR", "message": str(exc)}
             return {"status": "SUCCESS", **self._dpa_describe()}
 

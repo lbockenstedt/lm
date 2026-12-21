@@ -264,6 +264,23 @@ class ScopedDpaStore:
         self._write(state)
         return state["generation"]
 
+    def clear_pool(self, expected_generation):
+        """Retire the pool credential only once every port binding is gone."""
+        current = self._state
+        if (not current or current["phase"] != "quarantined"
+                or current["generation"] != expected_generation):
+            raise ScopedDpaError("Scoped DPA state changed; retry")
+        pool = current.get("pool_tenant")
+        if current["bindings"] or any(tenant != pool for tenant in current["credentials"]):
+            raise ScopedDpaError("Remove all scoped DPA bindings before clearing the pool")
+        state = copy.deepcopy(current)
+        if pool:
+            state["retired"].append(state["credentials"].pop(pool)["password_hash"])
+        state["pool_tenant"] = ""
+        state["generation"] += 1
+        self._write(state)
+        return state["generation"]
+
     def unbind(self, expected_generation, port):
         """Remove a port and discard a tenant credential no longer in use."""
         current = self._state

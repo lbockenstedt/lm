@@ -304,6 +304,35 @@ def test_configure_shared_pool_quarantines_and_never_returns_password(monkeypatc
     assert dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json").snapshot()["phase"] == "active"
 
 
+def test_clear_shared_pool_disables_dpa_only_after_bindings_are_removed(monkeypatch, tmp_path):
+    """A pool can be retired safely without stranding a tenant's binding."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "__admin__", "name": "pool"},
+                                      "pool-password")
+    generation = store.bind(generation, "p1", "hardware", "tenant",
+                            {"bucket": "tenant", "name": "dpa"}, "tenant-password")
+    sp._dpa_scope_store = store
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+
+    async def run():
+        denied = await sp.handle_command("CONSOLE_CLEAR_SCOPED_POOL", {"expected_generation": generation})
+        assert denied["status"] == "ERROR" and store.snapshot()["phase"] == "active"
+        rev = store.quarantine(generation)
+        rev = store.unbind(rev, "p1")
+        return await sp.handle_command("CONSOLE_CLEAR_SCOPED_POOL", {"expected_generation": rev})
+
+    result = asyncio.run(run())
+    assert result["status"] == "SUCCESS"
+    assert result["scoped"]["pool_tenant"] == "" and result["scoped"]["phase"] == "quarantined"
+    assert sp._dpa_cfg.effective()["enabled"] is False
+
+
 def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
     """Only each port's tenant password works; global credentials never apply."""
     sp = _make_spoke(monkeypatch, tmp_path)

@@ -160,6 +160,28 @@ def test_scoped_return_to_pool_retires_tenant_and_stays_quarantined(tmp_path):
         store.return_to_pool(generation, "shared")
 
 
+def test_scoped_pool_cannot_be_cleared_until_all_bindings_are_removed(tmp_path):
+    """Pool removal never orphans an active tenant binding."""
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "__admin__", "name": "pool"},
+                                      "pool-password")
+    generation = store.bind(generation, "p1", "hardware", "tenant",
+                            {"bucket": "tenant", "name": "dpa"}, "tenant-password")
+    generation = store.quarantine(generation)
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="Remove all"):
+        store.clear_pool(generation)
+    generation = store.unbind(generation, "p1")
+    generation = store.quarantine(generation)
+    generation = store.clear_pool(generation)
+    state = store.snapshot()
+    assert state["pool_tenant"] == "" and state["phase"] == "quarantined"
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="not previously used"):
+        store.validate_binding("p1", "hardware", "tenant-b",
+                               {"bucket": "tenant-b", "name": "dpa"}, "pool-password")
+    assert store.clear_pool(generation) == generation + 1
+
+
 def test_scoped_quarantine_and_generation_survive_restart(tmp_path):
     """A crash during a change cannot reactivate the previous binding."""
     path = tmp_path / "scoped.json"

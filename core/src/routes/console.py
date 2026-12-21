@@ -2171,6 +2171,51 @@ def register(app, hub, ctx):
         _assert_dpa_owner(hub, sid, owner)
         return {"spoke_id": sid, **result}
 
+    @app.post("/api/console/dpa-scoped/pool/clear")
+    async def console_dpa_scoped_pool_clear(request: Request):
+        """Serialize shared-pool retirement with console and tenant changes."""
+        return await _run_guarded_dpa(lambda guard: _console_dpa_scoped_pool_clear(request, guard))
+
+    async def _console_dpa_scoped_pool_clear(request: Request, guard):
+        """Forget the parent only after the spoke confirms pool access is disabled."""
+        if not _is_admin(_session_user(request)):
+            raise HTTPException(status_code=403, detail="global admin only")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid request") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        sid = _console_dpa_spoke(hub, body)
+        generation = body.get("generation")
+        if not sid or type(generation) is not int:
+            raise HTTPException(status_code=400, detail="Console and scoped DPA generation are required")
+        owner = hub.state.get_spoke_tenant(sid)
+        current = _console_dpa_result(await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        _assert_dpa_owner(hub, sid, owner)
+        if current.get("scoped_pool_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before clearing the pool")
+        scope = current.get("scoped")
+        if not isinstance(scope, dict) or scope.get("generation") != generation:
+            raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
+        pool = scope.get("pool_tenant")
+        if pool and not access.same_tenant(pool, owner):
+            raise HTTPException(status_code=409, detail="Console pool no longer matches its owner")
+        result = _console_dpa_result(await hub.request_response(sid, "CONSOLE_CLEAR_SCOPED_POOL", {
+            "expected_generation": generation,
+        }, timeout=90.0))
+        _assert_dpa_owner(hub, sid, owner)
+        updated, config = result.get("scoped"), result.get("config")
+        if (not isinstance(updated, dict) or updated.get("phase") != "quarantined"
+                or updated.get("pool_tenant") or updated.get("bindings") != {}
+                or not isinstance(config, dict) or config.get("enabled") is not False):
+            raise HTTPException(status_code=502, detail="Console did not confirm pool retirement")
+        guarded_sid = _dpa_guard_spoke(hub, sid)
+        for registered in guard.tenants(guarded_sid):
+            if access.same_tenant(registered, owner):
+                await asyncio.to_thread(guard.forget, guarded_sid, registered)
+        return {"spoke_id": sid, **result}
+
     @app.post("/api/console/dpa-scoped/unbind")
     async def console_dpa_scoped_unbind(request: Request):
         """Serialize port unbind with tenant deletion and other scoped changes."""
