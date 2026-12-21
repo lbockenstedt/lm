@@ -556,6 +556,11 @@ def register(app, hub, ctx):
         except Exception as exc:
             logger.warning("console: cannot verify port tenant for %s: %s", sid, type(exc).__name__)
             raise HTTPException(status_code=503, detail="Cannot verify console port tenant") from exc
+        if isinstance(lr, dict):
+            envelope = lr.get("payload")
+            if (lr.get("status") not in (None, "SUCCESS")
+                    or (isinstance(envelope, dict) and envelope.get("status") not in (None, "SUCCESS"))):
+                raise HTTPException(status_code=502, detail="Invalid console port response")
         try:
             data = _console_unwrap(lr)
         except (AttributeError, TypeError) as exc:

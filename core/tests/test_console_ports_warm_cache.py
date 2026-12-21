@@ -161,6 +161,7 @@ def test_console_diagnostics_admin_scope():
 
 @pytest.mark.parametrize("reply", [
     "error", "missing", "malformed", "duplicate", "bad-envelope", "bad-tenant", "spoke-error",
+    "outer-error", "payload-error",
 ])
 @pytest.mark.parametrize(("path", "command"), [
     ("/api/console/settings", "CONSOLE_SET_ALIAS"), ("/api/console/open", "CONSOLE_OPEN"),
@@ -181,6 +182,10 @@ def test_port_action_never_inherits_owner_when_port_lookup_fails(monkeypatch, re
                 return {"payload": []}
             if reply == "spoke-error":
                 return {"status": "ERROR", "ports": [{"port_id": "p1"}]}
+            if reply == "outer-error":
+                return {"status": "ERROR", "payload": {"data": {"ports": [{"port_id": "p1"}]}}}
+            if reply == "payload-error":
+                return {"payload": {"status": "ERROR", "data": {"ports": [{"port_id": "p1"}]}}}
             ports = {"missing": [], "malformed": "invalid",
                      "duplicate": [{"port_id": "p1"}, {"port_id": "p1", "tenant_id": "tenant-b"}],
                      "bad-tenant": [{"port_id": "p1", "tenant_id": False}]}
