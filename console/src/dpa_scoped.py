@@ -252,6 +252,18 @@ class ScopedDpaStore:
         self._write(state)
         return state["generation"]
 
+    def activate_pool(self, expected_generation):
+        """Resume scoped access only after a pool credential is configured."""
+        current = self._state
+        if (not current or current["phase"] != "quarantined"
+                or current["generation"] != expected_generation or not current.get("pool_tenant")):
+            raise ScopedDpaError("Scoped DPA state changed or shared pool is missing")
+        state = copy.deepcopy(current)
+        state["generation"] += 1
+        state["phase"] = "active"
+        self._write(state)
+        return state["generation"]
+
     def unbind(self, expected_generation, port):
         """Remove a port and discard a tenant credential no longer in use."""
         current = self._state

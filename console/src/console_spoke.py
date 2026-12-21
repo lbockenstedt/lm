@@ -604,6 +604,12 @@ class ConsoleSpoke(BaseSpoke):
             task.add_done_callback(self._dpa_update_done)
             return await asyncio.shield(task)
 
+        if cmd == "CONSOLE_CONFIGURE_SCOPED_POOL":
+            task = asyncio.create_task(self._dpa_configure_pool(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
+
         # Run an identify now on a free port.
         if cmd == "CONSOLE_AUTOPROBE":
             # Port must exist and be free.
@@ -1860,6 +1866,9 @@ class ConsoleSpoke(BaseSpoke):
             public_scope = {
                 "generation": scope.get("generation"),
                 "phase": scope["phase"],
+                "pool_tenant": scope.get("pool_tenant", ""),
+                "pool_credential": (scope["credentials"].get(scope.get("pool_tenant")) or {}).get(
+                    "vault_credential"),
                 "bindings": {pid: {"tenant_id": binding["tenant"],
                                     "vault_credential": scope["credentials"][binding["tenant"]]["vault_credential"]}
                              for pid, binding in scope["bindings"].items()},
@@ -1867,6 +1876,7 @@ class ConsoleSpoke(BaseSpoke):
         return {
             "config": self._dpa_cfg.public(),
             "scoped_supported": True,
+            "scoped_pool_supported": True,
             "scoped": public_scope,
             "runtime": {
                 "ssh_available": st.get("available"),
@@ -2033,6 +2043,30 @@ class ConsoleSpoke(BaseSpoke):
                 await self._dpa_apply_locked()
             except (ScopedDpaError, DpaShutdownError, OSError) as exc:
                 logger.warning("console: scoped DPA removal failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_configure_pool(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Configure the parent pool without exposing its Vault password."""
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if not state or "generation" not in state or data.get("expected_generation") != state["generation"]:
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            tenant, ref, password = data.get("tenant_id"), data.get("vault_credential"), data.get("password")
+            if state.get("pool_tenant") and state["pool_tenant"] != tenant:
+                return {"status": "ERROR", "message": "Shared pool tenant changed"}
+            try:
+                await asyncio.to_thread(self._dpa_scope_store.validate_binding,
+                                        "shared-pool", "shared-pool", tenant, ref, password)
+                resume = state["phase"] == "active"
+                generation = await self._dpa_quarantine_locked(state["generation"])
+                generation = await asyncio.to_thread(self._dpa_scope_store.configure_pool,
+                                                     generation, tenant, ref, password)
+                if resume:
+                    await asyncio.to_thread(self._dpa_scope_store.activate_pool, generation)
+                await self._dpa_apply_locked()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: scoped DPA pool update failed: %s", exc)
                 return {"status": "ERROR", "message": str(exc)}
             return {"status": "SUCCESS", **self._dpa_describe()}
 

@@ -2,6 +2,7 @@
 ``dpa`` descriptor the WebUI renders on each console port row."""
 import asyncio
 import os
+import random
 import socket
 import stat
 import sys
@@ -35,12 +36,21 @@ from test_serial_manager import _FakeSerial  # noqa: E402
 
 
 def _free_base(span=4):
+    """Find a contiguous listener range outside the ephemeral client-port range."""
     for _ in range(50):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            base = s.getsockname()[1]
-        if 1024 <= base <= 65335:
+        base = random.randint(20000, 30000 - span)
+        sockets = []
+        try:
+            for port in range(base, base + span):
+                sock = socket.socket()
+                sockets.append(sock)
+                sock.bind(("127.0.0.1", port))
             return base
+        except OSError:
+            continue
+        finally:
+            for sock in sockets:
+                sock.close()
     pytest.skip("no usable free port")
 
 
@@ -259,6 +269,39 @@ def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp
 
     assert asyncio.run(run())["status"] == "SUCCESS"
     assert called == []
+
+
+def test_configure_shared_pool_quarantines_and_never_returns_password(monkeypatch, tmp_path):
+    """Keep distinct pool credentials across restart without stopping on invalid input."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.bind(generation, "p1", "hardware-a", "tenant-a",
+                            {"bucket": "tenant-a", "name": "dpa"}, "tenant-password")
+    sp._dpa_scope_store = store
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+
+    async def run():
+        invalid = await sp.handle_command("CONSOLE_CONFIGURE_SCOPED_POOL", {
+            "expected_generation": generation, "tenant_id": "shared",
+            "vault_credential": {"bucket": "__admin__", "name": "pool"}, "password": "tenant-password",
+        })
+        assert invalid["status"] == "ERROR"
+        assert store.snapshot()["phase"] == "active"
+        return await sp.handle_command("CONSOLE_CONFIGURE_SCOPED_POOL", {
+            "expected_generation": generation, "tenant_id": "shared",
+            "vault_credential": {"bucket": "__admin__", "name": "pool"}, "password": "pool-password",
+        })
+
+    result = asyncio.run(run())
+    assert result["status"] == "SUCCESS"
+    assert "pool-password" not in str(result)
+    assert result["scoped"]["pool_tenant"] == "shared"
+    assert dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json").snapshot()["phase"] == "active"
 
 
 def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
