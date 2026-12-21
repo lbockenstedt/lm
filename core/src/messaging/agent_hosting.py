@@ -224,6 +224,9 @@ class AgentHostingControlPlane(BaseControlPlane):
                 _fwd["packages"] = list(data.get("packages") or [])
             if cmd_type == "AGENT_OS_MAINTENANCE":
                 _fwd["action"] = data.get("action") or "status"
+                if (str(_fwd["action"]).startswith("enable-preflight:")
+                        and data.get("_maintenance_guarded") is True):
+                    _fwd["_maintenance_guarded"] = True
             if cmd_type == "AGENT_OS_FIX_ACCESS":
                 _fwd["username"] = data.get("username") or "root"
                 _fwd["password"] = data.get("password") or ""
