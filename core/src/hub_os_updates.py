@@ -213,14 +213,21 @@ def _refused_before_send(exc: BaseException, target: Any) -> bool:
     return isinstance(exc, ConnectionError) and str(exc) == f"Spoke {target} is not connected"
 
 
-def _maint_state_ok(r: Dict[str, Any]) -> bool:
+def _maint_state_ok(r: Dict[str, Any], *, require_safety_v2: bool = False) -> bool:
     """True when a maintenance reply can be trusted for drain decisions: a SUCCESS that carries
     ``ha_guests`` and ``local_guests`` as lists and ``draining`` as a bool. A missing or malformed
-    field is not "zero guests": the node may still be holding guests, so it must not be rebooted."""
-    return (r.get("status") == "SUCCESS" and isinstance(r.get("ha_guests"), list)
-            and isinstance(r.get("local_guests"), list) and isinstance(r.get("draining"), bool)
-            and all(isinstance(guest, str) and guest
-                    for guest in r["ha_guests"] + r["local_guests"]))
+    field is not "zero guests": the node may still be holding guests, so it must not be rebooted.
+    ``require_safety_v2`` (keyword only, set for a clustered node) also needs ``maintenance`` and
+    ``busy`` as bools and the safety-v2 marker True, so a gap is never read as a clear state. A
+    valid False ``maintenance`` or True ``busy`` is only a pending state: the caller keeps waiting."""
+    trusted = (r.get("status") == "SUCCESS" and isinstance(r.get("ha_guests"), list)
+               and isinstance(r.get("local_guests"), list) and isinstance(r.get("draining"), bool)
+               and all(isinstance(guest, str) and guest
+                       for guest in r["ha_guests"] + r["local_guests"]))
+    if not require_safety_v2:
+        return trusted
+    return (trusted and type(r.get("maintenance")) is bool and type(r.get("busy")) is bool
+            and r.get("maintenance_safety_v2") is True)
 
 
 def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False,
@@ -2112,6 +2119,9 @@ class HubOsUpdatesMixin:
         reboot state)``; the states are listed at ``_REBOOT_OK``."""
         # Show progress and log.
         key, label = f"{n['kind']}:{n['id']}", n["label"]
+        # A clustered node must prove its maintenance state with the safety-v2 fields (see
+        # _maint_state_ok); a standalone host keeps the legacy checks.
+        clustered = bool(n.get("pve_cluster"))
         # Only a cluster node (pve_cluster set) is preflighted: its peers can hold locks. A standalone
         # Proxmox host has no peers, so its Reboot button keeps the legacy maintenance route, with no
         # preflight and no "_preflight_id".
@@ -2175,8 +2185,8 @@ class HubOsUpdatesMixin:
             return f"failed: maintenance mode: {msg}", False, _REBOOT_NOT_STARTED
         # A SUCCESS without trustworthy guest state is not proof that the drain finished: guests may
         # already be migrating or stopping. Never disable or reboot on it; stop and reconcile.
-        if not _maint_state_ok(r) or (apply_item is not None
-                                      and not isinstance(r.get("maintenance"), bool)):
+        if not _maint_state_ok(r, require_safety_v2=clustered) or (
+                apply_item is not None and not isinstance(r.get("maintenance"), bool)):
             logger.error("OS-UPDATE: %s maintenance mode reply is malformed, not rebooted, not "
                          "handed back; operator reconciliation required", label)
             return ("failed: maintenance mode: malformed reply — not rebooted, not handed back; "
@@ -2185,7 +2195,11 @@ class HubOsUpdatesMixin:
         # Wait for HA guests to move off, with a time limit.
         deadline = time.time() + _MAINT_MIGRATE_TIMEOUT_S
         guests = r["ha_guests"] + r["local_guests"]
-        while guests or r["draining"] or (apply_item is not None and r.get("maintenance") is not True):
+        # A clustered node also waits while maintenance is not yet True or a mutation is still busy:
+        # a False maintenance or True busy is pending, never a reason to reboot.
+        while (guests or r["draining"] or ((apply_item is not None or clustered)
+                                           and r.get("maintenance") is not True)
+               or (clustered and r.get("busy") is not False)):
             if time.time() > deadline:
                 # A migration may still be in flight: a disable could race it, so the node
                 # stays in maintenance mode and the run stops.
@@ -2198,8 +2212,8 @@ class HubOsUpdatesMixin:
             run["current"] = f"{label} — moving/shutting down {len(guests)} guest(s)"
             await asyncio.sleep(_MAINT_POLL_S)
             r = await self._osu_maintenance(n, "status")
-            if not _maint_state_ok(r) or (apply_item is not None
-                                          and not isinstance(r.get("maintenance"), bool)):
+            if not _maint_state_ok(r, require_safety_v2=clustered) or (
+                    apply_item is not None and not isinstance(r.get("maintenance"), bool)):
                 # ERROR, or a SUCCESS without trustworthy guest state: stop waiting. Never reboot
                 # on it, and never hand the node back: the reply may hide a migration still running.
                 cause = ("malformed reply" if r.get("status") == "SUCCESS"

@@ -1059,6 +1059,136 @@ async def test_cluster_patch_waits_for_every_agent_preflight(monkeypatch):
                           ("reboot", "pve1", "auto-reboot"), ("maint", "pve1", "disable")]
 
 
+# ── clustered reboot: safety-v2 state gate (manual Reboot and patch roll) ────
+
+_MISSING = object()  # a field the reply leaves out entirely
+# Each gap is (field, value). A missing, None, non-bool or string value never proves a clear state.
+_MALFORMED_FIELDS = [
+    ("maintenance", _MISSING), ("maintenance", None), ("maintenance", 1), ("maintenance", "true"),
+    ("busy", _MISSING), ("busy", None), ("busy", 0), ("busy", "false"),
+    ("maintenance_safety_v2", _MISSING), ("maintenance_safety_v2", False),
+    ("maintenance_safety_v2", "true"),
+]
+
+
+def _maint_reply(*, maintenance=True, draining=False, guests=(), busy=False):
+    """A well-typed SUCCESS maintenance reply from a safety-v2 clustered agent."""
+    return {"status": "SUCCESS", "maintenance": maintenance, "draining": draining,
+            "ha_guests": list(guests), "local_guests": [], "busy": busy,
+            "maintenance_safety_v2": True, "maintenance_intent_pending": False}
+
+
+def _with_field(reply, field, value):
+    """``reply`` with one field replaced by ``value``, or removed when ``value`` is _MISSING."""
+    out = dict(reply)
+    if value is _MISSING:
+        out.pop(field)
+    else:
+        out[field] = value
+    return out
+
+
+def _script_maint(hub, events, enable, statuses, *, gate=None):
+    """Replace the maintenance call on ``hub``: ``enable`` answers the enable, ``statuses`` answer
+    successive status calls (the last one repeats), and disable answers a clean reply. ``gate`` is
+    an ``(held, release)`` pair of events: the second status call sets ``held`` and waits for
+    ``release`` before it answers, so a test can observe the node while it is still drained."""
+    queue = list(statuses)
+    calls = {"status": 0}
+
+    async def _maint(n, action):
+        """Return scripted states, holding the second status until released."""
+        events.append(("maint", n["id"], action))
+        if action == "enable":
+            return dict(enable)
+        if action == "disable":
+            return _maint_reply(maintenance=False)
+        calls["status"] += 1
+        if gate and calls["status"] == 2:
+            gate[0].set()
+            await gate[1].wait()
+        return dict(queue.pop(0) if len(queue) > 1 else queue[0])
+    hub._osu_maintenance = _maint
+
+
+def _cluster_reboot_hub(monkeypatch, enable, statuses, *, gate=None):
+    """The two-node cluster hub from ``_cluster_hub`` with a scripted maintenance call for pve1."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    _script_maint(hub, events, enable, statuses, gate=gate)
+
+    async def _no_snapshot(n, run, item):
+        """Let the entry-state test reach maintenance without snapshot I/O."""
+        return True
+    hub._osu_prepatch_snapshot = _no_snapshot
+    return hub, events
+
+
+async def _reboot_pve1(hub, patch):
+    """Run the clustered reboot step for pve1: a manual Reboot (no apply_item), or a patch-roll
+    item that is applied and then rebooted (``patch`` True)."""
+    run = {"current": "", "reboot_after": ["agent:pve1"]}
+    item = {"key": "agent:pve1", "status": "queued"} if patch else None
+    node = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"},
+            "features": ["reboot", "maintenance"]}
+    return await hub._osu_cluster_reboot_steps(node, run, "auto-reboot", {"reboot": False},
+                                               apply_item=item)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch", [False, True])
+@pytest.mark.parametrize("field, value", _MALFORMED_FIELDS)
+async def test_clustered_malformed_enable_reply_never_reboots(monkeypatch, patch, field, value):
+    """A clustered enable reply with a missing or malformed maintenance, busy or safety-v2 field
+    stops the run: no status poll, no reboot, no disable, and the node stays drained."""
+    enable = _with_field(_maint_reply(), field, value)
+    hub, events = _cluster_reboot_hub(monkeypatch, enable, [_maint_reply()])
+    text, stop, state = await _reboot_pve1(hub, patch)
+    assert events == [("maint", "pve1", "enable")]
+    assert "malformed reply" in text and "not rebooted" in text
+    assert stop is True and state == "drained"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch", [False, True])
+@pytest.mark.parametrize("field, value", _MALFORMED_FIELDS)
+async def test_clustered_malformed_status_reply_stops_a_pending_drain(monkeypatch, patch, field, value):
+    """A well-typed pending drain (maintenance False, draining True) whose next status reply has a
+    missing or malformed field is stopped: no reboot, no disable, and the node stays drained."""
+    enable = _maint_reply(maintenance=False, draining=True)
+    status = _with_field(_maint_reply(), field, value)
+    hub, events = _cluster_reboot_hub(monkeypatch, enable, [status])
+    text, stop, state = await _reboot_pve1(hub, patch)
+    assert ("maint", "pve1", "status") in events
+    assert not any(e[0] in ("reboot", "apply") for e in events)
+    assert ("maint", "pve1", "disable") not in events
+    assert "malformed reply" in text and "not rebooted" in text
+    assert stop is True and state == "drained"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch", [False, True])
+@pytest.mark.parametrize("pending", [{"maintenance": False}, {"busy": True}],
+                         ids=["maintenance-false", "busy-true"])
+async def test_clustered_pending_state_waits_then_reboots_once(monkeypatch, patch, pending):
+    """maintenance False or busy True is a valid pending state, not a clearance: the node is polled
+    while it is held, and is not applied or rebooted until a later ready reply, then reboots once."""
+    held, release = asyncio.Event(), asyncio.Event()
+    # The enable reserves a pending intent; the drain must not require it to be False.
+    enable = {**_maint_reply(**pending), "maintenance_intent_pending": True}
+    hub, events = _cluster_reboot_hub(monkeypatch, enable, [_maint_reply(**pending), _maint_reply()],
+                                      gate=(held, release))
+    task = asyncio.ensure_future(_reboot_pve1(hub, patch))
+    await asyncio.wait_for(held.wait(), 5)
+    # The second status is held: the pending reply was seen, but nothing has been applied or rebooted.
+    assert not any(e[0] in ("reboot", "apply") for e in events)
+    assert ("maint", "pve1", "disable") not in events
+    release.set()
+    text, stop, state = await task
+    assert events.count(("reboot", "pve1", "auto-reboot")) == 1
+    assert ("maint", "pve1", "disable") in events
+    assert text == "rebooted (cluster maintenance mode)" and stop is False and state == "ok"
+
+
 def _many_preflight_nodes(hub, count):
     """Make one dedicated cluster large enough to exercise queued requests."""
     nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1", "maintenance-safety-v2")),
@@ -1502,7 +1632,8 @@ async def test_cluster_reboot_failure_does_not_claim_maintenance_cleared_when_it
             return {"status": "ERROR", "message": "pmxcfs busy"}
         return {"status": "SUCCESS", "maintenance": True,
                 "ha_guests": ["vm:100"] if failure == "drain" else [],
-                "local_guests": [], "draining": False}
+                "local_guests": [], "draining": False, "busy": False,
+                "maintenance_safety_v2": True, "maintenance_intent_pending": False}
 
     async def _bad_reboot(n, actor):
         return {"status": "ERROR", "message": "ssh refused"}
@@ -1576,8 +1707,9 @@ async def test_bad_status_during_the_drain_wait_stops_waiting_and_never_reboots(
     async def _maint(n, action):
         events.append(("maint", n["id"], action))
         if action == "enable":
-            return {"status": "SUCCESS", "ha_guests": ["vm:100"], "local_guests": [],
-                    "draining": False}
+            return {"status": "SUCCESS", "maintenance": True, "ha_guests": ["vm:100"],
+                    "local_guests": [], "draining": False, "busy": False,
+                    "maintenance_safety_v2": True, "maintenance_intent_pending": False}
         if action == "status":
             return dict(status_reply)
         return {"status": "SUCCESS", "ha_guests": [], "local_guests": [], "draining": False}
