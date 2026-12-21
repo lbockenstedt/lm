@@ -1708,7 +1708,6 @@ def register(app, hub, ctx):
         sess = _session_user(request)
         if not (_is_admin(sess) or _has_console_access(sess)):
             raise HTTPException(status_code=403, detail="Console access required")
-        admin = _is_admin(sess)
         hub = app.state.hub
         # Read the JSON body (defaulting to {}); spoke and port are required.
         try:
@@ -2065,6 +2064,7 @@ def register(app, hub, ctx):
         sess = _session_user(request)
         if not (_is_admin(sess) or _has_console_access(sess)):
             raise HTTPException(status_code=403, detail="Console access required")
+        admin = _is_admin(sess)
         hub = app.state.hub
         all_spokes = hub.get_all_spokes_by_type("console") or []
         # Tenant scoping follows the WebUI picker (``?tenant=<currentTenant>``).
