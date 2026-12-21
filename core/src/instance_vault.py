@@ -379,14 +379,22 @@ async def validate_ref(hub, record, sess, *, is_admin, storage_key):
         if ref["bucket"] not in reach:
             raise HTTPException(status_code=404, detail="vault credential not found")
     if dynamic:
+        import access
+        if not access.same_tenant(record.get("tenant_id"), ref["bucket"]):
+            raise HTTPException(400, "Current Password must belong to the device tenant")
         if not isinstance(record.get("username"), str) or not record["username"].strip():
             raise HTTPException(400, "Current Password requires the device's login username")
         if storage_key == "nw_devices" and record.get("spoke_id"):
-            import access
             if not allow_current_on_spoke(record, access.nw_spoke_tenant(
                     hub, hub._primary_key(record["spoke_id"]))):
                 raise HTTPException(400, "Current Password requires an own-tenant NW spoke")
-        await resolve_value(hub, record)
+        try:
+            await resolve_value(hub, record)
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            raise HTTPException(503, "Current tenant password is unavailable; ask the tenant administrator "
+                                "to restore it or choose a named credential") from None
         return
     # The reference must resolve to an automation-readable secret.
     try:

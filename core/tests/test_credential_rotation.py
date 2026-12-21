@@ -69,6 +69,23 @@ async def test_report_includes_unenrolled_targets_and_unknown_dates(hub):
     assert rotation.report(hub, "t2")["targets"] == []
 
 
+@pytest.mark.parametrize("reference", [
+    {"bucket": " t1 ", "name": "network"},
+    {"bucket": " t1 ", "source": "current_password"},
+])
+def test_targets_normalize_reference_without_merging_distinct_vault_buckets(hub, reference):
+    """Report the resolved bucket, but never alias different vault bucket keys."""
+    config = hub.state.system_state["global_config"]
+    config["credential_rotation"] = {"t1": {"current_password": "network"}}
+    config["nw_devices"] = [
+        {"id": "matched", "tenant_id": " T1 ", "vault_credential": reference},
+        {"id": "different-bucket", "tenant_id": "t1",
+         "vault_credential": {**reference, "bucket": "T1"}},
+        {"id": "other-tenant", "tenant_id": "t2", "vault_credential": reference},
+    ]
+    assert [record["id"] for _, record in rotation.targets(hub, "t1", "network")] == ["matched"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state,expected", [
     ("missing", "unknown"), ("failed", "unknown"), ("stale", "unknown"),

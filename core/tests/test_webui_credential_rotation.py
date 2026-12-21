@@ -1,6 +1,8 @@
 """Exercise tenant rotation controls under the existing Node UI harness."""
 import json
 
+import pytest
+
 from test_webui_safe_html import _run
 from webui_src import WEBUI
 
@@ -44,7 +46,62 @@ def test_console_source_change_event_allows_leaving_unavailable_current_mode():
     assert all(result.values())
 
 
-def test_console_current_source_is_write_only_and_reports_pending():
+def test_console_named_controls_explain_current_password_switch():
+    """The actual modal warns only when its named controls change the active source."""
+    path = WEBUI / "js/pxmx-console.js"
+    result = _run(f"""
+        import {{readFileSync}} from 'node:fs';
+        const source = readFileSync({json.dumps(str(path))}, 'utf8');
+        const start = source.indexOf('async function openConsoleCredentialsModal()');
+        const end = source.indexOf('\\n}}\\n\\n// Persist which vault accounts', start) + 2;
+        const open = new Function('return (' + source.slice(start, end) + ')')();
+        globalThis.document = {{createElement: () => ({{}})}};
+        globalThis._consoleTenantQuery = () => '?tenant=t1';
+        globalThis.escapeHtml = value => String(value);
+        globalThis.escJsAttr = value => String(value);
+        globalThis.lmViews = {{}};
+        let mounted, selected;
+        globalThis._mountModal = modal => mounted = modal.innerHTML;
+        globalThis.fetch = async url => ({{ok: true, json: async () => url.includes('/candidates')
+            ? {{candidates: [{{name: 'account', username: 'operator'}}],
+                current_password: {{selected}}}}
+            : {{read_only: true, tenant: 't1', source: selected ? 'current_password' : 'cred_vault'}}}});
+        selected = true;
+        await open();
+        const current = mounted;
+        selected = false;
+        await open();
+        console.log(JSON.stringify({{current, named: mounted}}));
+    """)
+    assert "switches from Current Password to named accounts" in result["current"]
+    assert "Current Password is active." in result["current"]
+    assert "switches from Current Password" not in result["named"]
+    assert "Every account is tried" in result["named"]
+
+
+def test_current_password_picker_explains_tenant_eligibility():
+    """The actual picker labels current sources with their owning-tenant restriction."""
+    path = WEBUI / "js/external-dns-dhcp.js"
+    result = _run(f"""
+        import {{readFileSync}} from 'node:fs';
+        const source = readFileSync({json.dumps(str(path))}, 'utf8');
+        const start = source.indexOf('async function _instanceVaultCredOptions(');
+        const end = source.indexOf('\\n}}\\n\\n// The <select> markup', start) + 2;
+        const options = new Function('return (' + source.slice(start, end) + ')')();
+        globalThis.apiJson = async () => ({{secrets: [], current_passwords: [
+            {{bucket: 't1', label: 'Tenant One', available: true}},
+            {{bucket: 't2', label: 'Tenant Two', available: false}}]}});
+        console.log(JSON.stringify(await options(true)));
+    """)
+    assert all("device/scan tenant only" in row["label"] for row in result)
+    assert result[1]["disabled"]
+
+
+@pytest.mark.parametrize(("reason", "message"), [
+    ("no_connected_target", "no matching connected Console agent"),
+    ("delivery_incomplete", "Console credential refresh is pending"),
+])
+def test_console_current_source_is_write_only_and_reports_pending(reason, message):
     """Saving a source sends no secret and distinguishes pending delivery."""
     module = (WEBUI / "js/views/credential-rotation.js").as_uri()
     result = _run(f"""
@@ -55,7 +112,8 @@ def test_console_current_source_is_write_only_and_reports_pending():
         globalThis.openConsoleCredentialsModal = () => {{}};
         globalThis.fetch = async (url, options) => {{
             calls.push([url, JSON.parse(options.body)]);
-            return {{ok: true, json: async () => ({{module_refresh: {{status: 'pending'}}}})}};
+            return {{ok: true, json: async () => ({{module_refresh: {{status: 'pending',
+                modules: {{console: {{reason_code: {json.dumps(reason)}}}}}}}}})}};
         }};
         const root = {{isConnected: true, addEventListener() {{}},
             querySelector: () => ({{value: 'current_password'}}),
@@ -69,6 +127,7 @@ def test_console_current_source_is_write_only_and_reports_pending():
     assert result["calls"] == [["/api/console/credentials/selection",
                                {"tenant": "t1", "source": "current_password", "selected": None}]]
     assert result["toasts"][0][1] == "warning"
+    assert message in result["toasts"][0][0]
     assert result["removed"]
 
 
@@ -167,6 +226,7 @@ def test_rotation_controls_stage_write_only_values_and_escape_report():
         await new Promise(setImmediate);
         const escaped = root.innerHTML.includes('&lt;switch&gt;');
         const checked = root.innerHTML.includes('checked');
+        const warning = root.innerHTML.includes('NW polling may fail until devices accept the new Current Password');
         const password = {{value: 'new-synthetic-password'}};
         const psk = {{value: 'synthetic-passphrase'}};
         const form = {{
@@ -186,9 +246,9 @@ def test_rotation_controls_stage_write_only_values_and_escape_report():
         await new Promise(setImmediate);
         root._lmActions.apply({{dataset: {{name: '<network>', device: 'd1'}}}});
         await new Promise(setImmediate);
-        console.log(JSON.stringify({{escaped, checked, cleared, hidden, calls}}));
+        console.log(JSON.stringify({{escaped, checked, warning, cleared, hidden, calls}}));
     """)
-    assert all(result[k] for k in ("escaped", "checked", "cleared", "hidden"))
+    assert all(result[k] for k in ("escaped", "checked", "warning", "cleared", "hidden"))
     writes = [body for _, body in result["calls"] if body]
     assert writes == [
         {"bucket": "t1", "name": "<network>", "value": {"password": "new-synthetic-password"},
@@ -197,6 +257,35 @@ def test_rotation_controls_stage_write_only_values_and_escape_report():
         {"bucket": "t1", "name": "<network>", "device_id": "d1"},
         {"bucket": "t1", "name": "<network>", "device_id": "d1"},
     ]
+
+
+def test_rotation_reports_no_target_without_obscuring_other_module_delivery():
+    """A missing target for one module does not imply all agents are offline."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.lmViews = {{}};
+        const toasts = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        globalThis.fetch = async (_url, options) => ({{ok: true, json: async () =>
+            options.method === 'GET'
+                ? {{policy: {{}}, groups: [], counts: {{}}, targets: []}}
+                : {{module_refresh: {{status: 'pending', modules: {{
+                    nw: {{status: 'pending', reason_code: 'no_connected_target'}},
+                    console: {{status: 'queued'}}
+                }}}}}}}});
+        await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', []);
+        await new Promise(setImmediate);
+        root._lmActions.policy({{elements: {{period: {{value: '60'}}, enabled: {{checked: true}}}},
+            querySelectorAll: () => []}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify(toasts));
+    """)
+    assert result == [["Saved; at least one module has no matching connected agent. "
+                       "Device passwords are unchanged.", "warning"]]
 
 
 def test_rotation_ignores_stale_bucket_reply():
