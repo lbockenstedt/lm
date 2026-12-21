@@ -60,9 +60,15 @@ from routes import console as console_routes  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _fake_modules(monkeypatch):
+def _fake_modules(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "security.encryption", _fake_enc)
     monkeypatch.setitem(sys.modules, "cred_vault", _fake_cv)
+    def guard_for(hub):
+        if not hasattr(hub, "_console_dpa_guard"):
+            hub._console_dpa_guard = console_routes.console_dpa_guard.ConsoleDpaGuard(
+                tmp_path / str(id(hub)) / "owners.json")
+        return hub._console_dpa_guard
+    monkeypatch.setattr(console_routes.console_dpa_guard, "guard_for", guard_for)
 
 
 class _State:
@@ -74,6 +80,12 @@ class _State:
 
     def get_spoke_tenant(self, sid):
         return None
+
+    def tenant_key(self, tenant):
+        return tenant if tenant in ("shared", "t1", "other") else None
+
+    def get_tenant(self, tenant):
+        return {} if self.tenant_key(tenant) else None
 
 
 class _Hub:
@@ -135,6 +147,17 @@ def test_empty_tenant_clears_override():
     r = c.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": ""})
     assert r.status_code == 200, r.text
     assert app.state.hub.sent[-1][2] == {"port_id": "ttyUSB0", "tenant_id": ""}
+
+
+def test_missing_or_pending_tenant_is_not_assigned():
+    app, client = _client(role="admin")
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "missing"})
+    assert response.status_code == 404
+    guard = console_routes.console_dpa_guard.guard_for(app.state.hub)
+    guard.begin_deletion("t1", ["console-1"])
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "t1"})
+    assert response.status_code == 409
+    assert app.state.hub.sent == []
 
 
 def test_non_admin_forbidden():

@@ -1319,6 +1319,25 @@ def register(app, hub, ctx):
             out["ip_resolution"] = "low_confidence"
             out["ip_resolution_confidence"] = conf
             return
+        # A late LLM answer must not be stored after the port changes owner.
+        try:
+            cap = _console_unwrap(await hub.request_response(
+                sid, "CONSOLE_GET_CAPTURE", {"port_id": port_id}, timeout=15.0))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("console profile: capture unavailable for %s/%s: %s", sid, port_id, exc)
+            out["ip_resolution"] = "failed"
+            return
+        revision = fp.get("owner_revision", "")
+        if (not isinstance(cap, dict) or cap.get("status") == "ERROR"
+                or not isinstance(revision, str) or cap.get("owner_revision", "") != revision):
+            out["ip_resolution"] = "failed"
+            return
+        await _console_push_llm_flag(hub, [sid], True)
+        if not await llm._persist(hub, sid, port_id, cap.get("capture") or "",
+                                  {"vendor": out["vendor"], "identity": {**ident, "ip": pick["ip"]},
+                                   "logged_in": out["logged_in"]}, revision):
+            out["ip_resolution"] = "failed"
+            return
         # Adopt the pick and record how it was resolved.
         ident["ip"] = pick["ip"]
         out["source"] = "fingerprint+llm"
@@ -1333,19 +1352,6 @@ def register(app, hub, ctx):
             out["ambiguous_fields"] = remaining
         else:
             out.pop("ambiguous_fields", None)
-        # The spoke stored the fingerprint's first-candidate ip on AUTOPROBE;
-        # store the merged identity over it (CONSOLE_LLM_STORE needs the flag).
-        await _console_push_llm_flag(hub, [sid], True)
-        # Fetch the port's capture text and store the merged result.
-        try:
-            cap = _console_unwrap(await hub.request_response(
-                sid, "CONSOLE_GET_CAPTURE", {"port_id": port_id}, timeout=15.0))
-        except Exception:  # noqa: BLE001
-            cap = {}
-        await llm._persist(hub, sid, port_id, (cap or {}).get("capture") or "",
-                           {"vendor": out["vendor"], "identity": ident,
-                            "logged_in": out["logged_in"]})
-
     async def _list_visible_console_ports(request: Request):
         """Serial ports across every connected Console spoke, each tagged with its
         spoke_id and EFFECTIVE tenant (per-port override, else the agent's tenant).
@@ -2266,6 +2272,10 @@ def register(app, hub, ctx):
     # Set or clear a port's tenant override.
     @app.post("/api/console/tenant")
     async def console_set_tenant(request: Request):
+        """Serialize a port owner change with scoped DPA and tenant deletion."""
+        return await _run_guarded_dpa(lambda guard: _console_set_tenant(request, guard))
+
+    async def _console_set_tenant(request: Request, guard):
         """Bind a single PORT to a tenant (per-port override). Admin-only, like the
         whole-agent tenant assignment. Empty tenant_id clears the override so the
         port falls back to the agent's tenant."""
@@ -2279,15 +2289,32 @@ def register(app, hub, ctx):
             body = await request.json()
         except Exception:
             body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request")
         sid = _console_spoke_or_none(hub, body)
         if not sid or not (body or {}).get("port_id"):
             raise HTTPException(status_code=400, detail="spoke_id/port_id required")
+        tenant = body.get("tenant_id", "")
+        if not isinstance(tenant, str):
+            raise HTTPException(status_code=400, detail="Invalid tenant")
+        if tenant:
+            try:
+                tenant = hub.state.tenant_key(tenant)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="Tenant is ambiguous") from exc
+            if tenant is None or hub.state.get_tenant(tenant) is None:
+                raise HTTPException(status_code=404, detail="Tenant not found")
+            if guard.deleting(tenant):
+                raise HTTPException(status_code=409, detail="Tenant is being deleted")
+        owner = hub.state.get_spoke_tenant(sid)
         # Tell the spoke the new tenant ("" clears the override).
         r = await hub.request_response(sid, "CONSOLE_SET_TENANT", {
-            "port_id": body.get("port_id"), "tenant_id": body.get("tenant_id", ""),
+            "port_id": body.get("port_id"), "tenant_id": tenant,
         }, timeout=15.0)
+        _assert_dpa_owner(hub, sid, owner)
         result = _console_dpa_result(r)
         await _console_dpa_refresh_ports(hub, sid)
+        _assert_dpa_owner(hub, sid, owner)
         return result
 
     # Serial-connection health report.

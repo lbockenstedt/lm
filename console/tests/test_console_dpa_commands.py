@@ -133,6 +133,112 @@ def test_set_dpa_rejects_invalid(monkeypatch, tmp_path):
     assert sp._dpa_cfg.effective()["enabled"] is False
 
 
+def test_port_owner_change_preserves_capture_and_rejects_old_identify(monkeypatch, tmp_path):
+    """The new owner cannot receive the old owner's scrollback or a late LLM banner."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    chan = sm.PortChannel("p1", "/dev/ttyUSB0", {}, lambda *_args: None)
+    chan._capture_log = sm.CaptureLog("p1", max_bytes=1024, path=tmp_path / "p1.log")
+    chan._record(b"old scrollback")
+    sp.sessions._channels["p1"] = chan
+    sp.store.update("p1", probe={"banner": "old banner"})
+
+    async def run():
+        old = await sp.handle_command("CONSOLE_GET_CAPTURE", {"port_id": "p1"})
+        changed = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        new = await sp.handle_command("CONSOLE_GET_CAPTURE", {"port_id": "p1"})
+        sp.config["console_llm_identify"] = True
+        stale = await sp.handle_command("CONSOLE_LLM_STORE", {
+            "port_id": "p1", "banner": "stale", "owner_revision": old["owner_revision"],
+        })
+        return old, changed, new, stale
+
+    old, changed, new, stale = asyncio.run(run())
+    assert old["capture"] == "old scrollback"
+    assert changed["status"] == "SUCCESS"
+    assert new["capture"] == "" and new["owner_revision"]
+    assert stale["status"] == "ERROR"
+    archived = {path.read_bytes() for path in (tmp_path / "history").glob("p1-*.log")}
+    assert archived == {b"old scrollback", b"old banner"}
+    assert sm.PortStore(tmp_path / "ports.json").get("p1")["owner_revision"] == new["owner_revision"]
+
+
+def test_port_owner_change_is_blocked_while_session_is_active(monkeypatch, tmp_path):
+    """Changing an owner cannot leave a previous owner's browser attached."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    chan = sm.PortChannel("p1", "/dev/ttyUSB0", {}, lambda *_args: None)
+    chan.sessions.add("session")
+    sp.sessions._channels["p1"] = chan
+    result = asyncio.run(sp.handle_command("CONSOLE_SET_TENANT", {
+        "port_id": "p1", "tenant_id": "a",
+    }))
+    assert result["status"] == "ERROR"
+    assert not sp.store.get("p1").get("tenant_id")
+
+
+def test_port_owner_change_requires_global_dpa_to_be_disabled(monkeypatch, tmp_path):
+    """A global password cannot remain valid while a port gains another owner."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    ok, _ = sp._dpa_cfg.update({"enabled": True, "password": "global-password",
+                                 "vault_credential": {"bucket": "site", "name": "dpa"}})
+    assert ok
+    result = asyncio.run(sp.handle_command("CONSOLE_SET_TENANT", {
+        "port_id": "p1", "tenant_id": "a",
+    }))
+    assert result["status"] == "ERROR"
+    assert not sp.store.get("p1").get("tenant_id")
+
+
+def test_failed_owner_transition_blocks_capture_until_retry(monkeypatch, tmp_path):
+    """An uncertain archive does not expose a partially changed port."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    (tmp_path / "p1.log").write_bytes(b"old scrollback")
+
+    async def run():
+        with monkeypatch.context() as patch:
+            patch.setattr(sm.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("disk")))
+            failed = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        blocked = await sp.handle_command("CONSOLE_GET_CAPTURE", {"port_id": "p1"})
+        retried = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        return failed, blocked, retried
+
+    failed, blocked, retried = asyncio.run(run())
+    assert failed["status"] == blocked["status"] == "ERROR"
+    assert retried["status"] == "SUCCESS"
+    assert sp.store.get("p1")["tenant_id"] == "a"
+    assert [path.read_bytes() for path in (tmp_path / "history").glob("p1-*.log")] == [b"old scrollback"]
+
+
+def test_inflight_probe_cannot_restore_previous_owner_banner(monkeypatch, tmp_path):
+    """A probe awaiting enumeration is discarded if the port changes owner."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+
+    async def run():
+        entered = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def enumerate_later():
+            entered.set()
+            await proceed.wait()
+            return []
+
+        monkeypatch.setattr(sp, "_enumerate_ports", enumerate_later)
+        task = asyncio.create_task(sp._emit_probe_result(
+            "p1", {"banner": "old tenant", "identity": {"serial": "S123"}},
+            expected_revision=sp._owner_revision("p1")))
+        await entered.wait()
+        changed = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        proceed.set()
+        return changed, await task
+
+    changed, stored = asyncio.run(run())
+    assert changed["status"] == "SUCCESS"
+    assert stored is False
+    assert not (sp.store.get("p1").get("probe") or {}).get("banner")
+
+
 def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
     """Only each port's tenant password works; global credentials never apply."""
     sp = _make_spoke(monkeypatch, tmp_path)

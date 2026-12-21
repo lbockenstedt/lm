@@ -113,6 +113,27 @@ def test_scoped_bindings_survive_restart_and_require_unique_tenant_passwords(tmp
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+def test_scoped_shared_pool_credential_survives_without_bound_ports(tmp_path):
+    """Keep the pool's separate password for a port returned by tenant deletion."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "__admin__", "name": "pool"},
+                                      "pool-password")
+    generation = store.bind(generation, "p1", "usb-a", "tenant-a",
+                            {"bucket": "tenant-a", "name": "dpa"}, "tenant-password")
+    generation = store.quarantine(generation)
+    generation = store.unbind(generation, "p1")
+    state = dpa_scoped.ScopedDpaStore(path).snapshot()
+    assert state["pool_tenant"] == "shared"
+    assert set(state["credentials"]) == {"shared"}
+    generation = store.quarantine(generation)
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="differ between tenants"):
+        store.bind(generation, "p2", "usb-b", "tenant-b",
+                   {"bucket": "tenant-b", "name": "dpa"}, "pool-password")
+    assert "pool-password" not in path.read_text()
+
+
 def test_scoped_quarantine_and_generation_survive_restart(tmp_path):
     """A crash during a change cannot reactivate the previous binding."""
     path = tmp_path / "scoped.json"

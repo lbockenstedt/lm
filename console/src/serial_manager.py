@@ -20,11 +20,13 @@ from __future__ import annotations
 
 # glob: find tty devices; json: state files; logging; os: paths and env.
 import glob
+import copy
 import json
 import logging
 import os
 # re: prompt and path patterns; threading: reader/writer threads; time: timing.
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -379,6 +381,7 @@ class PortStore:
         # File path and the in-memory records.
         self.path = path or (_state_dir() / "ports.json")
         self._data: Dict[str, Dict[str, Any]] = {}
+        self._write_lock = threading.RLock()
         self._load()
 
     def _load(self) -> None:
@@ -406,9 +409,10 @@ class PortStore:
         """Drop a port's record entirely (device gone for good, or its record was
         just migrated to a new port_id by find_by_identity's caller)."""
         # Remove and save if present.
-        if port_id in self._data:
-            del self._data[port_id]
-            self._save()
+        with self._write_lock:
+            if port_id in self._data:
+                del self._data[port_id]
+                self._save()
 
     def all_items(self) -> Dict[str, Dict[str, Any]]:
         """Shallow copy of every persisted port record (used to enumerate stable
@@ -457,16 +461,44 @@ class PortStore:
     def update(self, port_id: str, **fields) -> Dict[str, Any]:
         """Merge fields into the port's record (dicts are merged one level), save, and return it."""
         # Get or create the record.
-        entry = self._data.setdefault(port_id, {})
-        # Merge dict values; replace everything else.
-        for k, v in fields.items():
-            if isinstance(v, dict) and isinstance(entry.get(k), dict):
-                entry[k].update(v)
-            else:
-                entry[k] = v
-        # Save and return.
-        self._save()
-        return entry
+        with self._write_lock:
+            entry = self._data.setdefault(port_id, {})
+            for k, v in fields.items():
+                if isinstance(v, dict) and isinstance(entry.get(k), dict):
+                    entry[k].update(v)
+                else:
+                    entry[k] = v
+            self._save()
+            return entry
+
+    def update_durable(self, port_id: str, **fields) -> Dict[str, Any]:
+        """Atomically save and fsync a port change, propagating write failures."""
+        with self._write_lock:
+            data = copy.deepcopy(self._data)
+            entry = data.setdefault(port_id, {})
+            for key, value in fields.items():
+                if isinstance(value, dict) and isinstance(entry.get(key), dict):
+                    entry[key].update(value)
+                else:
+                    entry[key] = value
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".ports-", dir=self.path.parent)
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    json.dump(data, stream, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, self.path)
+                self._data = data
+                directory = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return entry
 
 
 class DeviceCache:
@@ -1218,15 +1250,18 @@ class PortChannel:
                     return data
             return self.capture_tail(n)
 
-    def archive_capture(self, change_owner) -> None:
+    def archive_capture(self, change_owner, banner: str = "") -> None:
         """Preserve the old recording and change owner before accepting new bytes."""
         with self._capture_lock:
             if self._capture_log is not None:
-                self._capture_log.archive()
+                log = self._capture_log
+                log.archive()
             else:
                 log = CaptureLog(self.port_id, 0)
                 log.archive()
                 log.archive(bytes(self.capture))
+            if banner:
+                log.archive(banner.encode("utf-8"))
             self.capture.clear()
             change_owner()
 

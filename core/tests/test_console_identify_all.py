@@ -180,6 +180,8 @@ class _ProfileHub(_Hub):
             return self._autoprobe
         if cmd == "CONSOLE_GET_CAPTURE":
             return {"capture": "HP-2530-24G# "}
+        if cmd == "CONSOLE_LLM_STORE":
+            return {"status": "SUCCESS"}
         return {}
 
     async def send_to_spoke_command(self, sid, cmd, payload):

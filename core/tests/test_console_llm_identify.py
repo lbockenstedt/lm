@@ -76,6 +76,27 @@ def test_orchestrate_identifies_in_one_round():
     assert hub.stored["vendor"] == "cisco-ios"  # persisted
 
 
+def test_identify_reports_rejected_stale_store():
+    """A late model result must not be reported as stored for a new owner."""
+    import asyncio
+
+    class ChangedOwner(_FakeHub):
+        async def request_response(self, target, cmd, payload, timeout=None):
+            if cmd == "CONSOLE_GET_CAPTURE":
+                return {"payload": {"data": {"status": "SUCCESS", "capture": self.capture,
+                                               "owner_revision": "old"}}}
+            if cmd == "CONSOLE_LLM_STORE":
+                assert payload["owner_revision"] == "old"
+                return {"payload": {"data": {"status": "ERROR", "message": "owner changed"}}}
+            return await super().request_response(target, cmd, payload, timeout)
+
+    hub = ChangedOwner(capture="prompt", llm_replies=[
+        '{"identified": true, "vendor": "cisco-ios", "model": "C2960"}',
+    ])
+    result = asyncio.run(m.orchestrate(hub, "ab", "console-1", "good"))
+    assert result["status"] == "ERROR"
+
+
 def test_orchestrate_runs_commands_then_extracts():
     import asyncio
     hub = _FakeHub(

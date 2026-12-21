@@ -97,14 +97,16 @@ class ScopedDpaStore:
     @staticmethod
     def _validate(state):
         """Reject unknown formats and incomplete bindings rather than guessing."""
-        if not isinstance(state, dict) or set(state) != {
-            "version", "generation", "phase", "credentials", "bindings", "retired"
-        }:
+        fields = {"version", "generation", "phase", "credentials", "bindings", "retired"}
+        if not isinstance(state, dict) or (
+                state.get("version") == 1 and set(state) != fields) or (
+                state.get("version") == 2 and set(state) != fields | {"pool_tenant"}):
             raise ValueError("invalid scoped DPA document")
-        if (state["version"] != 1 or type(state["generation"]) is not int
+        if (state.get("version") not in (1, 2) or type(state["generation"]) is not int
                 or state["generation"] < 1 or state["phase"] not in ("quarantined", "active")
                 or not isinstance(state["credentials"], dict) or not isinstance(state["bindings"], dict)
                 or not isinstance(state["retired"], list)
+                or (state["version"] == 2 and not isinstance(state["pool_tenant"], str))
                 or any(not isinstance(value, str) or not value for value in state["retired"])):
             raise ValueError("invalid scoped DPA metadata")
         for tenant, cred in state["credentials"].items():
@@ -119,6 +121,8 @@ class ScopedDpaStore:
                     or binding["tenant"] not in state["credentials"]
                     or not isinstance(binding["hardware"], str) or not binding["hardware"]):
                 raise ValueError("invalid scoped DPA binding")
+        if state["version"] == 2 and state["pool_tenant"] and state["pool_tenant"] not in state["credentials"]:
+            raise ValueError("missing shared pool credential")
 
     @staticmethod
     def _valid_ref(ref):
@@ -158,9 +162,12 @@ class ScopedDpaStore:
         if expected_generation != generation:
             raise ScopedDpaError("Scoped DPA state changed; retry")
         state = copy.deepcopy(current) if current else {
-            "version": 1, "generation": 0, "phase": "quarantined",
+            "version": 2, "generation": 0, "phase": "quarantined",
             "credentials": {}, "bindings": {}, "retired": [legacy_hash] if legacy_hash else [],
+            "pool_tenant": "",
         }
+        state["version"] = 2
+        state.setdefault("pool_tenant", "")
         state["generation"] += 1
         state["phase"] = "quarantined"
         self._write(state)
@@ -203,6 +210,28 @@ class ScopedDpaStore:
         self._write(state)
         return state["generation"]
 
+    def configure_pool(self, expected_generation, tenant, ref, password):
+        """Retain the shared pool's distinct Vault credential even without bound ports."""
+        current = self._state
+        if (not current or current["phase"] != "quarantined"
+                or current["generation"] != expected_generation):
+            raise ScopedDpaError("Scoped DPA state changed; retry")
+        old_pool = current.get("pool_tenant", "")
+        if old_pool and old_pool != tenant:
+            raise ScopedDpaError("Shared pool tenant changed; revoke the existing configuration first")
+        previous, unchanged = self.validate_binding("shared-pool", "shared-pool", tenant, ref, password)
+        state = copy.deepcopy(current)
+        if previous and not unchanged:
+            state["retired"].append(previous["password_hash"])
+        state["credentials"][tenant] = {
+            "password_hash": previous["password_hash"] if unchanged else hash_password(password),
+            "vault_credential": copy.deepcopy(ref),
+        }
+        state["pool_tenant"] = tenant
+        state["generation"] += 1
+        self._write(state)
+        return state["generation"]
+
     def unbind(self, expected_generation, port):
         """Remove a port and discard a tenant credential no longer in use."""
         current = self._state
@@ -213,7 +242,8 @@ class ScopedDpaStore:
             raise ScopedDpaError("Port is not bound")
         state = copy.deepcopy(current)
         tenant = state["bindings"].pop(port)["tenant"]
-        if not any(binding["tenant"] == tenant for binding in state["bindings"].values()):
+        if (tenant != state.get("pool_tenant") and not any(
+                binding["tenant"] == tenant for binding in state["bindings"].values())):
             state["retired"].append(state["credentials"].pop(tenant)["password_hash"])
         state["generation"] += 1
         state["phase"] = "active"
@@ -234,6 +264,8 @@ class ScopedDpaStore:
             if binding["tenant"] in tenants:
                 del state["bindings"][port]
         for tenant in tenants:
+            if tenant == state.get("pool_tenant"):
+                raise ScopedDpaError("The shared pool credential cannot be revoked as a tenant binding")
             if tenant in state["credentials"] and not any(
                     binding["tenant"] == tenant for binding in state["bindings"].values()):
                 state["retired"].append(state["credentials"].pop(tenant)["password_hash"])

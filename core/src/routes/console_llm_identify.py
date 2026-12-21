@@ -383,6 +383,11 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
     # 1. Grab whatever the device has emitted (passive capture or last banner).
     cap_res = _unwrap(await hub.request_response(sid, "CONSOLE_GET_CAPTURE",
                                                  {"port_id": port_id}, timeout=15.0))
+    if cap_res.get("status") == "ERROR":
+        return {**result, "status": "ERROR", "message": cap_res.get("message") or "Capture unavailable"}
+    revision = cap_res.get("owner_revision", "")
+    if not isinstance(revision, str):
+        return {**result, "status": "ERROR", "message": "Invalid port ownership revision"}
     capture = cap_res.get("capture") or ""
     sig = console_learn.signature(capture)
     learned = console_learn.lookup(hub, sig)
@@ -406,9 +411,10 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
         js = _extract_json(content) or {}
         if js.get("identified") and (js.get("vendor") or js.get("model")):
             _finalize(result, js)
+            if not await _persist(hub, sid, port_id, capture, result, revision):
+                return {**result, "status": "ERROR", "message": "Could not store console identity"}
             console_learn.learn_identity(hub, sig, result.get("vendor"),
                                          result.get("identity"))
-            await _persist(hub, sid, port_id, capture, result)
             return result
         cmds = [c.strip() for c in (js.get("commands") or [])
                 if isinstance(c, str) and c.strip()][:cmd_cap]
@@ -426,6 +432,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
         result["status"] = "ERROR"
         result["message"] = coll.get("message") or coll.get("error")
         return result
+    if coll.get("owner_revision", "") != revision:
+        return {**result, "status": "ERROR", "message": "Port ownership changed; retry"}
 
     # 3b. Stuck at a login prompt? The stored + factory-default credentials all
     #     failed, so ask the LLM for likely credentials and retry the collect once
@@ -441,6 +449,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
                 {"port_id": port_id, "commands": cmds, "credentials": guesses},
                 timeout=120.0))
             if retry.get("status") != "ERROR" and not retry.get("error"):
+                if retry.get("owner_revision", "") != revision:
+                    return {**result, "status": "ERROR", "message": "Port ownership changed; retry"}
                 coll = retry
 
     # Record what ran, what was rejected and whether we logged in.
@@ -456,7 +466,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
 
     # A learned+already-resolved device that just re-ran its commands is done.
     if result["identified"]:
-        await _persist(hub, sid, port_id, capture, result)
+        if not await _persist(hub, sid, port_id, capture, result, revision):
+            return {**result, "status": "ERROR", "message": "Could not store console identity"}
         return result
 
     # 4. Final round: extract the identity from the command outputs.
@@ -467,20 +478,28 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
         result["status"] = "INCONCLUSIVE"
         return result
     # Teach the DB the resolved identity so next time we skip straight to it.
+    if not await _persist(hub, sid, port_id, capture, result, revision):
+        return {**result, "status": "ERROR", "message": "Could not store console identity"}
     console_learn.learn_identity(hub, sig, result.get("vendor"), result.get("identity"))
-    await _persist(hub, sid, port_id, capture, result)
     return result
 
 
 
-async def _persist(hub, sid: str, port_id: str, banner: str, result: Dict[str, Any]) -> None:
-    """Store the LLM-derived identity on the spoke (best-effort)."""
+async def _persist(hub, sid: str, port_id: str, banner: str, result: Dict[str, Any],
+                   revision: str) -> bool:
+    """Store the LLM-derived identity only under its captured owner revision."""
     # Send the identity and the last 2000 chars of the banner to the spoke.
     try:
-        await hub.request_response(sid, "CONSOLE_LLM_STORE", {
+        response = await hub.request_response(sid, "CONSOLE_LLM_STORE", {
             "port_id": port_id, "vendor": result.get("vendor"),
             "identity": result.get("identity") or {}, "banner": (banner or "")[-2000:],
-            "logged_in": bool(result.get("logged_in")),
+            "logged_in": bool(result.get("logged_in")), "owner_revision": revision,
         }, timeout=15.0)
+        reply = _unwrap(response)
+        if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
+            logger.warning("console LLM identify: spoke rejected identity for %s/%s", sid, port_id)
+            return False
+        return True
     except Exception as e:  # noqa: BLE001
         logger.warning("console LLM identify: persist failed for %s/%s: %s", sid, port_id, e)
+        return False
