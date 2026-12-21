@@ -1435,7 +1435,8 @@ def _pxmx_visible_stale(data, fields, pinned_stale=None):
     out = dict(data)
     stale_spokes = set(out.pop("_pxmx_stale_spokes"))
     if (empty_owners and not any(
-            not row.get("offline") for field in fields
+            not (field == "nodes" and row.get("offline") and not row.get("spoke_id"))
+            for field in fields
             for row in data.get(field, []) or [] if isinstance(row, dict))) or any(
            pinned_stale.get(_pxmx_vm_key(row), row.get("spoke_id") in stale_spokes)
            if field == "vms" else row.get("spoke_id") in stale_spokes

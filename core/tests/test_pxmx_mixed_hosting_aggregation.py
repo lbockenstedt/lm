@@ -137,13 +137,16 @@ async def test_empty_cache_warning_respects_current_owner_and_hidden_hosts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["nodes", "vms"])
-async def test_empty_cached_owner_does_not_badge_live_rows(kind):
+@pytest.mark.parametrize("kind,offline", [
+    ("nodes", False), ("nodes", True), ("vms", False), ("vms", True),
+])
+async def test_empty_cached_owner_does_not_badge_live_rows(kind, offline):
     """An empty stale snapshot cannot make other visible live data look offline."""
     hub = _Hub({
         "cached": {kind: [], "stale": True, "_pxmx_empty_cache_agents": [
             {"agent_id": "old", "node": "old-host"}]},
-        "live": {kind: [{"node": "live-host", "unique_id": "live-host/1"}]},
+        "live": {kind: [{"node": "live-host", "unique_id": "live-host/1",
+                          "offline": offline}]},
     })
     if kind == "nodes":
         out = await pxmx._aggregate_pxmx_nodes(hub, ["cached", "live"])
@@ -152,6 +155,14 @@ async def test_empty_cached_owner_does_not_badge_live_rows(kind):
     out = pxmx._pxmx_visible_stale(out, (kind,))
     assert out.get("stale") is not True
     assert "_pxmx_empty_cache_agents" not in out
+
+
+def test_offline_roster_row_does_not_hide_empty_cache_warning():
+    """A synthetic offline host is not evidence that inventory is live."""
+    data = {"nodes": [{"node": "host", "offline": True}], "stale": True,
+            "_pxmx_stale_spokes": ["cached"],
+            "_pxmx_empty_cache_agents": [{"agent_id": "old", "spoke_id": "cached"}]}
+    assert pxmx._pxmx_visible_stale(data, ("nodes",))["stale"] is True
 
 
 @pytest.mark.asyncio
