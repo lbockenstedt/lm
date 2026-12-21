@@ -1165,8 +1165,13 @@ def register(app, hub, ctx):
                 failed += 1
                 logger.warning("console: credential refresh failed for %r (%s)",
                                sid, type(error).__name__)
-        return {"status": "pending" if failed or not spokes else "queued",
-                "consoles": len(spokes), "failed": failed}
+        result = {"status": "pending" if failed or not spokes else "queued",
+                  "consoles": len(spokes), "failed": failed}
+        if not spokes:
+            result["reason_code"] = "no_connected_target"
+        elif failed:
+            result["reason_code"] = "delivery_incomplete"
+        return result
 
     hub.console_refresh_current_credentials = _console_refresh_current_credentials
 
