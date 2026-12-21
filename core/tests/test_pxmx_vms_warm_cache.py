@@ -18,6 +18,7 @@ lock in:
 * an ``?agent_id=`` read is a separate entry from the all-agents read.
 """
 
+import copy
 import tempfile
 import time
 from types import SimpleNamespace
@@ -362,3 +363,63 @@ def test_spoke_timeout_envelope_never_replaces_cached_vms():
     assert [v["name"] for v in body["vms"]] == ["vm-1"]
     assert body.get("stale") is True
     assert "Timed out" in hub.cache_meta("pxmx_vms", "_all_|agent=")["error"]
+
+
+def _seed_hidden_node_snapshot(hub):
+    """Seed a warm entry: one stale VM on a hidden node and one live VM on a
+    visible node, as a past fetch from a now-gone spoke would leave it."""
+    data = {
+        "vms": [
+            {"name": "gone-vm", "node": "gone-node", "unique_id": "old/gone-node/1",
+             "spoke_id": "old"},
+            {"name": "live-vm", "node": "h1", "unique_id": "live/h1/2",
+             "spoke_id": "live"},
+        ],
+        "_pxmx_stale_spokes": ["old"],
+        "stale": True,
+        "spoke_connected": True,
+    }
+    hub.seed_warm("pxmx_vms", "_all_|agent=", data)
+    return data
+
+
+def test_stale_hidden_node_vm_does_not_badge_live_list():
+    """A stale VM on an operator-hidden node is removed before the upstream
+    stale recompute, so the remaining live VM is not badged stale."""
+    hub = _Hub()
+    hub.state.system_state["pxmx_hidden_nodes"] = ["gone-node"]
+    _seed_hidden_node_snapshot(hub)
+    before = copy.deepcopy(hub.warm_cache["pxmx_vms"]["_all_|agent="]["data"])
+
+    body = _build(hub, admin=True).get("/api/pxmx/vms").json()
+    assert [v["name"] for v in body["vms"]] == ["live-vm"]
+    assert body.get("stale") is not True
+    # private metadata never reaches the response
+    assert "_pxmx_stale_spokes" not in body
+    # the raw cache entry is untouched (no hidden-node removal, no protected stamp)
+    assert hub.warm_cache["pxmx_vms"]["_all_|agent="]["data"] == before
+
+
+def test_stale_visible_node_vm_still_badges_list():
+    """With nothing hidden, a stale VM from an upstream spoke still marks the
+    list stale."""
+    hub = _Hub()
+    _seed_hidden_node_snapshot(hub)
+    body = _build(hub, admin=True).get("/api/pxmx/vms").json()
+    assert {v["name"] for v in body["vms"]} == {"gone-vm", "live-vm"}
+    assert body["stale"] is True
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_hub_refresh_error_still_badges_when_stale_vm_hidden():
+    """A hub-cache refresh error is annotated after the hidden-node filter, so
+    the list is still badged stale even though its stale VM was hidden."""
+    hub = _Hub()
+    hub.state.system_state["pxmx_hidden_nodes"] = ["gone-node"]
+    _seed_hidden_node_snapshot(hub)
+    hub.warm_cache["pxmx_vms"]["_all_|agent="]["error_at"] = time.time() + 1
+
+    body = _build(hub, admin=True).get("/api/pxmx/vms").json()
+    assert [v["name"] for v in body["vms"]] == ["live-vm"]
+    assert body["stale"] is True
+    assert "_pxmx_stale_spokes" not in body
