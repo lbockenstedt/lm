@@ -320,6 +320,13 @@ class CredentialCompliance:
             except asyncio.CancelledError:
                 audit["error"] = "Credential inventory cancelled; previous inventory retained"
                 raise
+            except GreenLakeRequestError as exc:
+                if exc.vendor_status != 403:
+                    audit["error"] = str(exc.detail)
+                    raise
+                audit["error"] = ("GreenLake denied credential inventory (HTTP 403). Check the API client's "
+                                  "GreenLake Cloud Platform Workspace / View permission and workspace scope.")
+                raise HTTPException(403, audit["error"]) from None
             except HTTPException as exc:
                 audit["error"] = str(exc.detail)
                 raise

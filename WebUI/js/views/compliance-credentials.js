@@ -17,27 +17,28 @@ function name(key) {
 // Render only public metadata and explicit saved safeguards, never key values or vendor URLs.
 function markup(state) {
     const { data, busy, canEdit } = state;
-    if (!data) return safeHtml`<div><p role="status">${state.error || 'Loading cached credential inventory...'}</p>
-        <button data-action="refresh" ${busy ? safeHtml`disabled` : ''} class="border rounded px-3 py-1">Retry cached report</button></div>`;
+    if (!data) return safeHtml`<div class="hpe-card rounded-lg shadow-sm p-5 space-y-3"><p role="status" class="text-sm text-slate-500">${state.error || 'Loading cached credential inventory...'}</p>
+        <button data-action="refresh" ${busy ? safeHtml`disabled` : ''} class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Retry cached report</button></div>`;
     const selected = data.instances.find(i => i.id === state.selected) || data.instances[0];
     const keys = selected?.credentials || [];
     const own = selected?.protected || [];
     const choices = keys.concat(own.filter(k => !keys.some(row => row.id === k.id)));
     const target = keys.find(k => k.id === state.credential && k.can_delete);
     return safeHtml`<div class="space-y-4">
-        <h2 class="text-xl font-bold text-slate-800">Compliance - API Credentials</h2>
+        <h2 class="text-lg font-bold text-navy">Compliance - API Credentials</h2>
         <p class="text-sm text-slate-500">GreenLake returns credentials visible to this connection, not necessarily every user's keys.
             Last use and ownership are not reported here. There is no automatic age-based deletion.
             Deleting a credential can stop dependent integrations. Protected keys and identifiable Accounts connection clients are never deleted.</p>
         <div class="flex flex-wrap justify-between gap-3">
             <div class="flex flex-wrap gap-2">${data.instances.map(i => safeHtml`<button
                 data-action="select" data-id="${i.id}" ${busy ? safeHtml`disabled` : ''}
-                class="border rounded px-3 py-1">${i.name}</button>`)}</div>
+                title="Show this instance's cached credential inventory" aria-pressed="${i.id === selected?.id}"
+                class="${i.id === selected?.id ? 'bg-primary text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'} rounded-full px-3 py-1.5 text-xs font-bold">${i.name}</button>`)}</div>
             <button data-action="refresh" ${busy ? safeHtml`disabled` : ''}
-                title="Read the cache only, without contacting GreenLake" class="border rounded px-3 py-1">Refresh report</button>
+                title="Read the cache only, without contacting GreenLake" class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Refresh report</button>
         </div>
-        ${selected ? safeHtml`<section class="space-y-3">
-            <h3 class="font-semibold">${selected.name}</h3>
+        ${selected ? safeHtml`<section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+            <h3 class="text-lg font-bold text-navy">${selected.name}</h3>
             <p class="text-sm">Vault: ${selected.vault_name} | Inventoried: ${date(selected.fetched_at)}
                 ${selected.cached ? '(cached)' : ''}</p>
             ${selected.error ? safeHtml`<p role="status" class="text-sm text-amber-700">${selected.error}</p>` : ''}
@@ -49,17 +50,17 @@ function markup(state) {
                 Manual inventory remains available after the five-minute minimum interval.</p>` : ''}
             ${canEdit ? safeHtml`<button data-action="audit" data-id="${selected.id}"
                 ${busy ? safeHtml`disabled` : ''} title="Collect public metadata only; never delete a key"
-                class="border rounded px-3 py-1">Inventory now</button>` : ''}
+                class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Inventory now</button>` : ''}
             <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                <thead><tr class="text-left border-b"><th>Credential</th><th>Created</th><th>Updated</th>
-                    <th>Last use</th><th>Status</th></tr></thead>
-                <tbody>${keys.map(k => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${name(k)}</td>
-                    <td class="pr-3">${date(k.created_at)}</td><td class="pr-3">${date(k.updated_at)}</td>
-                    <td class="pr-3">Not reported</td><td title="${k.reason || ''}">${k.status === 'linked' ? 'Accounts connection client at audit' : k.status}</td></tr>`)}</tbody>
+                <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Credential</th><th class="px-4 py-2 font-medium">Created</th><th class="px-4 py-2 font-medium">Updated</th>
+                    <th class="px-4 py-2 font-medium">Last use</th><th class="px-4 py-2 font-medium">Status</th></tr></thead>
+                <tbody>${keys.map(k => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${name(k)}</td>
+                    <td class="px-4 py-2">${date(k.created_at)}</td><td class="px-4 py-2">${date(k.updated_at)}</td>
+                    <td class="px-4 py-2">Not reported</td><td class="px-4 py-2" title="${k.reason || ''}">${k.status === 'linked' ? 'Accounts connection client at audit' : k.status}</td></tr>`)}</tbody>
             </table></div>
             ${canEdit ? safeHtml`<form data-submit="protection" data-id="${selected.id}" class="space-y-3 border rounded p-3">
                 <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-3">
-                    <h4 class="font-semibold">Protected API credentials</h4>
+                    <h4 class="text-sm font-bold text-slate-500">Protected API credentials</h4>
                     <p class="text-xs text-slate-500">Select critical integrations. Saved protections survive renames and missing rows
                         and apply across this tenant's connections. Accounts connection clients are protected automatically.
                         Protect other integrations explicitly; their ownership is not reported.</p>
@@ -71,11 +72,11 @@ function markup(state) {
                             ${inherited ? safeHtml`disabled` : ''}> ${name(k)}${inherited ? ' (automatic / inherited)' : ''}</label>`;
                     })}</div>
                     <div class="text-right"><button type="submit" disabled
-                        class="bg-[#01A982]/10 text-[#01A982] border border-[#01A982] rounded px-3 py-1">Save protections</button></div>
+                        class="bg-primary hover:bg-primary-hover text-white rounded-full px-4 py-2 text-sm font-bold">Save protections</button></div>
                 </fieldset></form>
                 <form data-submit="remove" data-id="${selected.id}" class="space-y-3 border border-red-200 rounded p-3">
                     <fieldset ${busy ? safeHtml`disabled` : ''} class="space-y-3">
-                        <h4 class="font-semibold">Delete one named credential</h4>
+                        <h4 class="text-sm font-bold text-slate-500">Delete one named credential</h4>
                         <select name="credential" data-input="chooseCredential" title="Only freshly inventoried, unprotected credentials"
                             class="border rounded px-2 py-1"><option value="">Select credential</option>
                             ${keys.filter(k => k.can_delete).map(k => safeHtml`<option value="${k.id}"
@@ -84,13 +85,13 @@ function markup(state) {
                             ${state.confirmed ? safeHtml`checked` : ''} ${!target ? safeHtml`disabled` : ''}>
                             I confirm deleting ${target ? name(target) : 'the selected credential'} and accept that dependent integrations may stop.</label>
                         <div class="text-right"><button type="submit" ${!target || !state.confirmed ? safeHtml`disabled` : ''}
-                            class="border border-red-200 text-red-700 rounded px-3 py-1">Delete named credential</button></div>
+                            class="bg-red-50 text-red-700 rounded-full px-3 py-1.5 text-xs font-bold">Delete named credential</button></div>
                     </fieldset></form>` : ''}
-            <h4 class="font-semibold">Deletion history</h4>
+            <h4 class="text-sm font-bold text-slate-500">Deletion history</h4>
             <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                <thead><tr class="text-left border-b"><th>Credential</th><th>Time</th><th>Outcome</th><th>Initiated by</th></tr></thead>
-                <tbody>${selected.history.slice().reverse().map(h => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${name(h)}</td>
-                    <td class="pr-3">${date(h.at)}</td><td class="pr-3">${h.outcome}</td><td>${h.actor}</td></tr>`)}</tbody>
+                <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Credential</th><th class="px-4 py-2 font-medium">Time</th><th class="px-4 py-2 font-medium">Outcome</th><th class="px-4 py-2 font-medium">Initiated by</th></tr></thead>
+                <tbody>${selected.history.slice().reverse().map(h => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${name(h)}</td>
+                    <td class="px-4 py-2">${date(h.at)}</td><td class="px-4 py-2">${h.outcome}</td><td class="px-4 py-2">${h.actor}</td></tr>`)}</tbody>
             </table></div>
         </section>` : safeHtml`<p class="text-sm">Configure vault-linked connections in Compliance - Accounts first.</p>`}
         <p role="status" class="text-sm text-red-700">${state.error}</p>
