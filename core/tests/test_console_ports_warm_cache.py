@@ -153,7 +153,10 @@ def _port(pid, alias="", hostname=""):
 @pytest.mark.parametrize("reply", [
     "error", "missing", "malformed", "duplicate", "bad-envelope", "bad-tenant", "spoke-error",
 ])
-def test_port_action_never_inherits_owner_when_port_lookup_fails(monkeypatch, reply):
+@pytest.mark.parametrize(("path", "command"), [
+    ("/api/console/settings", "CONSOLE_SET_ALIAS"), ("/api/console/open", "CONSOLE_OPEN"),
+])
+def test_port_action_never_inherits_owner_when_port_lookup_fails(monkeypatch, reply, path, command):
     """A missing live port must not fall back to the console's tenant."""
     monkeypatch.setattr(_FakeAccess, "spoke_visible_to_session",
                         staticmethod(lambda sess, tenant: tenant == "tenant-a"))
@@ -176,21 +179,26 @@ def test_port_action_never_inherits_owner_when_port_lookup_fails(monkeypatch, re
         return {"status": "SUCCESS"}
 
     hub.request_response = request_response
+    hub.register_console_session = lambda *args: None
+    hub.unregister_console_session = lambda *args: None
     app = FastAPI()
     app.state.hub = hub
     ctx = _ctx()
     ctx._is_admin = lambda sess: False
     ctx._session_user = lambda request: {"user": {"tenant_id": "tenant-a"}}
     console.register(app, hub, ctx)
-    response = TestClient(app).post("/api/console/settings", json={
+    response = TestClient(app).post(path, json={
         "spoke_id": "con-1", "port_id": "p1", "alias": "test",
     })
     assert response.status_code in (404, 502, 503)
-    assert ("con-1", "CONSOLE_SET_ALIAS") not in hub._rr_calls
+    assert ("con-1", command) not in hub._rr_calls
 
 
 @pytest.mark.parametrize(("override", "expected"), [("", 200), ("tenant-b", 403)])
-def test_port_action_uses_live_tenant_override(monkeypatch, override, expected):
+@pytest.mark.parametrize(("path", "command"), [
+    ("/api/console/settings", "CONSOLE_SET_ALIAS"), ("/api/console/open", "CONSOLE_OPEN"),
+])
+def test_port_action_uses_live_tenant_override(monkeypatch, override, expected, path, command):
     """Only a live unassigned port may inherit its console's tenant."""
     monkeypatch.setattr(_FakeAccess, "spoke_visible_to_session",
                         staticmethod(lambda sess, tenant: tenant == "tenant-a"))
@@ -198,17 +206,19 @@ def test_port_action_uses_live_tenant_override(monkeypatch, override, expected):
         "con-1": [{"port_id": "p1", "tenant_id": override}],
     })
     hub.state._tenants["con-1"] = "tenant-a"
+    hub.register_console_session = lambda *args: None
+    hub.unregister_console_session = lambda *args: None
     app = FastAPI()
     app.state.hub = hub
     ctx = _ctx()
     ctx._is_admin = lambda sess: False
     ctx._session_user = lambda request: {"user": {"tenant_id": "tenant-a"}}
     console.register(app, hub, ctx)
-    response = TestClient(app).post("/api/console/settings", json={
+    response = TestClient(app).post(path, json={
         "spoke_id": "con-1", "port_id": "p1", "alias": "test",
     })
     assert response.status_code == expected
-    assert (("con-1", "CONSOLE_SET_ALIAS") in hub._rr_calls) == (expected == 200)
+    assert (("con-1", command) in hub._rr_calls) == (expected == 200)
 
 
 # ── Tests ────────────────────────────────────────────────────────────────────
