@@ -33,6 +33,22 @@ function vaultSelect(groups, selected) {
         ${group.name === selected ? safeHtml`selected` : ''}>${group.name}</option>`);
 }
 
+// Show only names; the bucket pass-phrase is never retained in view state.
+function currentPasswordForm(data, busy) {
+    return safeHtml`<form data-submit="current" class="flex flex-wrap items-center justify-end gap-2 my-4">
+        <label class="text-sm">Current tenant password
+            <select name="name" data-action="currentInput" title="Select a vault password for normal NW scan reporting; not a device reset"
+                class="border rounded px-2 py-1">
+                <option value="">Not set</option>
+                ${vaultSelect(data.groups, data.current_password)}
+            </select></label>
+        <input name="psk" data-input="currentInput" type="password" autocomplete="off" placeholder="Bucket pass-phrase to select"
+            class="border rounded px-2 py-1">
+        <button type="submit" title="Snapshot the selected vault password for reporting; never change a device"
+            ${busy || data.current_password ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save current password</button>
+    </form>`;
+}
+
 // Share secret-free normal-scan evidence between Compliance and the vault.
 export function scanPasswordMarkup(data) {
     const rows = data?.scan_credentials || [];
@@ -55,6 +71,14 @@ export function scanPasswordMarkup(data) {
 function markup(state) {
     const { data, secrets, busy } = state;
     if (!data) return safeHtml`<p class="text-sm text-slate-500">${state.error || 'Loading rotation report...'}</p>`;
+    if (state.currentOnly) return safeHtml`<details class="border border-slate-200 rounded-lg p-4">
+        <summary class="font-semibold text-slate-700">Current tenant password</summary>
+        <p class="text-xs text-slate-500 my-2">Only passwords in the active tenant's bucket are available.
+            NW scan credentials using Current Password resolve this selection on their next scan.
+            A tenant administrator must re-save the selection to refresh connected device and Console bindings.</p>
+        ${currentPasswordForm(data, busy)}
+        <p class="text-sm text-red-600" role="status">${state.error || ''}</p>
+    </details>`;
     const fields = [...new Set(secrets.flatMap(s => s.fields || []))]
         .filter(f => secretFields.has(f));
     return safeHtml`<details class="border border-slate-200 rounded-lg p-4">
@@ -73,18 +97,7 @@ function markup(state) {
             <button type="submit" title="Save this tenant's reporting policy; no device changes"
                 ${busy ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save policy</button>
         </form>
-        <form data-submit="current" class="flex flex-wrap items-center justify-end gap-2 my-4">
-            <label class="text-sm">Current tenant password
-                <select name="name" data-action="currentInput" title="Select a vault password for normal NW scan reporting; not a device reset"
-                    class="border rounded px-2 py-1">
-                    <option value="">Not set</option>
-                    ${vaultSelect(data.groups, data.current_password)}
-                </select></label>
-            <input name="psk" data-input="currentInput" type="password" autocomplete="off" placeholder="Bucket pass-phrase to select"
-                class="border rounded px-2 py-1">
-            <button type="submit" title="Snapshot the selected vault password for reporting; never change a device"
-                ${busy || data.current_password ? safeHtml`disabled` : ''} class="bg-primary text-white rounded px-3 py-1">Save current password</button>
-        </form>
+        ${currentPasswordForm(data, busy)}
         <form data-submit="stage" class="space-y-2 my-4">
             <div class="flex flex-wrap gap-2">
                 <select name="name" required title="Credential in this tenant's vault" class="border rounded px-2 py-1">
@@ -135,36 +148,44 @@ function markup(state) {
 }
 
 // Abort old bucket requests and clear sensitive form values on every outcome.
-function renderRotation(root, bucket, secrets) {
+function renderRotation(root, bucket, secrets, currentOnly = false, onCurrentPassword) {
     root._rotationAbort?.abort();
     const controller = new AbortController();
     root._rotationAbort = controller;
-    const view = createView({ el: root, state: { data: null, secrets, busy: false, error: '' }, render: markup });
+    const view = createView({ el: root, state: { data: null, secrets, currentOnly, busy: false, error: '' }, render: markup });
     // Ignore a result after navigation or a bucket switch.
     const active = () => root.isConnected && root._rotationAbort === controller
-        && typeof currentView !== 'undefined' && currentView === 'credvault';
+        && typeof currentView !== 'undefined' && currentView === 'credvault'
+        && (!currentOnly || (typeof currentTenant !== 'undefined' && currentTenant === bucket));
     // Report reads never poll a device and never refresh credential forms automatically.
     async function load() {
         try {
-            const data = await request('?bucket=' + encodeURIComponent(bucket), null, controller.signal);
-            if (active()) view.setState({ data, error: '' });
+            const data = await request((currentOnly ? '/current' : '') + '?bucket=' + encodeURIComponent(bucket), null, controller.signal);
+            if (active()) {
+                view.setState({ data, error: '' });
+                onCurrentPassword?.(data.current_password || null);
+            }
         } catch (error) {
             if (active() && error.name !== 'AbortError') view.setState({ error: error.message });
         }
     }
     // Run one action, report its real outcome and refresh only after a write.
     async function action(path, body, form) {
-        if (view.state.busy) return;
+        if (view.state.busy || !active()) return;
         view.setState({ busy: true, error: '' });
         try {
             const result = await request(path, { bucket, ...body }, controller.signal);
             if (active()) {
+                if (path === '/current') onCurrentPassword?.(result.name || null);
                 const pending = result.module_refresh?.status === 'pending';
                 const pendingModules = Object.values(result.module_refresh?.modules || {})
                     .filter(module => module.status === 'pending');
                 const noTarget = pendingModules.length > 0
                     && pendingModules.every(module => module.reason_code === 'no_connected_target');
-                showToast(pending
+                const tenantAdminRequired = pendingModules.some(module => module.reason_code === 'tenant_admin_required');
+                showToast(tenantAdminRequired
+                    ? 'Saved; a tenant administrator must re-save the selection to refresh connected agent credentials.'
+                    : pending
                     ? (noTarget ? 'Saved; at least one module has no matching connected agent. Device passwords are unchanged.'
                         : 'Saved; module credential refresh is pending. Device passwords are unchanged.')
                     : 'Rotation action completed', result.module_refresh?.status === 'pending' ? 'warning' : 'success');
@@ -203,6 +224,7 @@ function renderRotation(root, bucket, secrets) {
         },
         // Snapshot a tenant-owned password for reporting only; clear inputs after the action.
         current(form) {
+            if (!active()) return;
             showToast('Saving current password selection', 'info');
             action('/current', { name: form.elements.name.value, psk: form.elements.psk.value }, form);
         },
