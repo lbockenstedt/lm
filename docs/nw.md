@@ -127,6 +127,7 @@ No port served. Per-device transports (chosen by `object_type` + `transport`):
 ## How to use it
 
 - **Add a device to the fleet.** Setup → Network Devices → "+ Add Device". Required fields: a name, `object_type` (AOS Switch / CX Switch / EX Switch / Gateway), `transport` (leave `auto` unless you need to force SSH/REST/SNMP), the device's management `address`, and credentials appropriate to the transport (SSH: username/password/`enable_secret` for AOS-S enable mode; REST: username/password or API token; SNMP: community string). Saving pushes the updated fleet to the connected nw spoke immediately via `UPDATE_CONFIG` — no spoke restart needed.
+  If a device changes while an edit is being validated, the save returns HTTP 409; reload the device and retry instead of overwriting the newer configuration.
 - **Check whether a device is reachable.** The Network Devices list view itself triggers `NW_LIST_DEVICES`, which live-probes every device (3s timeout each) — reachable/unreachable/unknown shows per row.
 - **Pull live data for one device.** Open the device's detail row and use Poll Now — this runs `NW_POLL` (probe + device info + interfaces + ARP + MAC table in one call) and immediately also pushes the device to NetBox via `NETBOX_SYNC_NW_DEVICE`.
 - **View the MAC or ARP table.** From the device detail view, the MAC Table / ARP tabs pull `NW_GET_MAC_TABLE` / `NW_GET_ARP` directly (fresh, not from cache) — MACs are always shown canonicalized as lower-case colon-separated (`aa:bb:cc:dd:ee:ff`).
