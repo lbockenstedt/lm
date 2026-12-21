@@ -86,10 +86,12 @@ checks and recovery using retained versions; see [Compliance](compliance.md).
 
 API: `GET /tenant/cred-vault/rotation?bucket=`, and POST
 `/tenant/cred-vault/rotation/policy`, `/rotation/stage`, `/rotation/check`, `/rotation/apply`.
-Every operation requires an assigned tenant-admin role and an exact live tenant
-bucket. Report reads perform no device calls.
+These operations require an assigned tenant-admin role and an exact live tenant
+bucket. Report reads perform no device calls. Current-password selection also permits a writable Global Admin in the active tenant.
 
 ### Following Current Password in NW and Console
+
+A Global Admin can select a password in the active tenant's bucket under **Current tenant password**, using that bucket's pass-phrase. Only that tenant's automation-readable passwords appear, and the selected vault entry carries a **Current Password** badge. NW scan credentials using Current Password resolve the selection on their next scan. Connected NW device and Console bindings are not refreshed by this action; a tenant admin must re-save the selection to refresh them.
 
 A tenant admin can select **Current Password** instead of a named vault entry in
 NW device/scan credentials and Console's credential-source control. The binding

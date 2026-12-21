@@ -357,3 +357,123 @@ def test_current_password_selector_and_shared_scan_report_are_write_only():
     assert result["calls"] == [[
         "/tenant/cred-vault/rotation/current",
         {"bucket": "t1", "name": "<network>", "psk": "synthetic-passphrase"}]]
+
+
+def test_global_admin_selector_hides_rotation_and_rejects_stale_tenant_actions():
+    """The limited selector shows no device controls and cannot submit after a tenant switch."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.currentTenant = 't1';
+        globalThis.lmViews = {{}};
+        const toasts = [], calls = [], selections = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        let current = null;
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.body && JSON.parse(options.body)]);
+            if (options.body) current = JSON.parse(options.body).name;
+            return {{ok: true, json: async () => options.method === 'GET'
+                ? {{groups: [{{name: '<tenant-password>'}}], current_password: current}}
+                : {{name: current, module_refresh: {{status: 'pending', modules: {{
+                    console: {{status: 'pending', reason_code: 'tenant_admin_required'}}
+                }}}}}}}};
+        }};
+        await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', [], true, name => selections.push(name));
+        await new Promise(setImmediate);
+        const html = root.innerHTML;
+        const psk = {{value: 'synthetic-passphrase'}};
+        const form = {{elements: {{name: {{value: '<tenant-password>'}}, psk}},
+            querySelectorAll: () => [psk]}};
+        root._lmActions.current(form);
+        await new Promise(setImmediate);
+        const cleared = psk.value === '';
+        currentTenant = 't2';
+        psk.value = 'synthetic-passphrase';
+        root._lmActions.current(form);
+        await new Promise(setImmediate);
+        console.log(JSON.stringify({{html, calls, toasts, selections, cleared}}));
+    """)
+    assert "&lt;tenant-password&gt;" in result["html"]
+    assert all(text not in result["html"] for text in
+               ("Stage credential", "Save policy", "Check SSH", "Reset password"))
+    assert result["cleared"]
+    assert [url for url, body in result["calls"] if body] == ["/tenant/cred-vault/rotation/current"]
+    assert result["selections"] == [None, "<tenant-password>", "<tenant-password>"]
+    assert any("tenant administrator" in toast[0] and toast[1] == "warning"
+               for toast in result["toasts"])
+
+
+def test_vault_mounts_global_selector_only_for_current_tenant():
+    """Bucket and active tenant must agree even if an old capability remains cached."""
+    path = WEBUI / "js/reports-alerts-security.js"
+    result = _run(f"""
+        import {{readFileSync}} from 'node:fs';
+        const source = readFileSync({json.dumps(str(path))}, 'utf8');
+        const start = source.indexOf('async function _cvRenderBucketBody()');
+        const end = source.indexOf('\\n}}\\n\\n// Filter the loaded bucket', start) + 2;
+        const render = new Function('return (' + source.slice(start, end) + ')')();
+        const secrets = {{isConnected: true, innerHTML: ''}}, rotation = {{innerHTML: ''}};
+        globalThis.document = {{getElementById: id => id === 'cv-secrets' ? secrets : rotation}};
+        globalThis.apiJson = async () => ({{secrets: [], has_psk: true}});
+        globalThis._cvSecrets = [];
+        globalThis._cvIsGlobalAdmin = true;
+        globalThis.currentTenant = 't1';
+        globalThis._cvCurrentBucket = 't1';
+        globalThis._cvBuckets = [{{bucket: 't1', can_select_current: true}},
+            {{bucket: 't2', can_select_current: true}}];
+        const calls = [];
+        globalThis.lmViews = {{credentialRotation: (...args) => calls.push(args.slice(1, 4))}};
+        await render();
+        _cvCurrentBucket = 't2';
+        await render();
+        _cvCurrentBucket = 't1';
+        _cvBuckets[0].can_select_current = false;
+        await render();
+        _cvBuckets[0].can_rotate = true;
+        await render();
+        console.log(JSON.stringify(calls));
+    """)
+    assert result == [["t1", [], True], ["t1", [], False]]
+
+
+def test_vault_current_password_badge_follows_selected_bucket():
+    """Only the selected credential gets a badge, and stale callbacks cannot mark another bucket."""
+    path = WEBUI / "js/reports-alerts-security.js"
+    result = _run(f"""
+        import {{readFileSync}} from 'node:fs';
+        const source = readFileSync({json.dumps(str(path))}, 'utf8');
+        const bodyStart = source.indexOf('async function _cvRenderBucketBody()');
+        const bodyEnd = source.indexOf('\\n}}\\n\\n// Filter the loaded bucket', bodyStart) + 2;
+        const rowStart = source.indexOf('function _cvRenderSecretRow(s)');
+        const rowEnd = source.indexOf('\\n}}\\n\\nconst _CV_INP', rowStart) + 2;
+        const render = new Function('return (' + source.slice(bodyStart, bodyEnd) + ')')();
+        const row = new Function('return (' + source.slice(rowStart, rowEnd) + ')')();
+        const secrets = {{isConnected: true, innerHTML: ''}}, rotation = {{innerHTML: ''}};
+        globalThis.document = {{getElementById: id => id === 'cv-secrets' ? secrets : rotation}};
+        globalThis.apiJson = async () => ({{secrets: [], has_psk: true}});
+        globalThis._cvSecrets = [];
+        globalThis._cvIsGlobalAdmin = true;
+        globalThis.currentTenant = 't1';
+        globalThis._cvCurrentBucket = 't1';
+        globalThis._cvCurrentPassword = null;
+        globalThis._cvBuckets = [{{bucket: 't1', can_select_current: true}}];
+        globalThis._cvTypeLabel = value => value;
+        globalThis.escapeHtml = value => String(value).replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        let mark, updates = 0;
+        globalThis._cvRenderSecretsTable = () => updates++;
+        globalThis.lmViews = {{credentialRotation: (_root, _bucket, _secrets, _only, cb) => mark = cb}};
+        await render();
+        mark('<selected>');
+        const selected = row({{name: '<selected>', mode: 'hub'}});
+        const other = row({{name: 'other', mode: 'hub'}});
+        _cvCurrentBucket = 't2';
+        mark('other');
+        console.log(JSON.stringify({{selected, other, current: _cvCurrentPassword, updates}}));
+    """)
+    assert "&lt;selected&gt;" in result["selected"]
+    assert "Current Password</span>" in result["selected"]
+    assert "Current Password</span>" not in result["other"]
+    assert result["current"] == "<selected>" and result["updates"] == 1

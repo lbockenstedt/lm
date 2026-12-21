@@ -128,6 +128,17 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=404, detail="tenant not found")
         return sess
 
+    def _current_tenant(request, bucket):
+        """Allow global selection only in the active live tenant, not its rotation actions."""
+        sess = _sess(request)
+        if not access.is_admin(sess):
+            return _rotation_tenant(request, bucket)
+        if (access.is_read_only(sess) or bucket == _cv.ADMIN_BUCKET
+                or bucket not in _all_tenants(hub)
+                or bucket != hub.state.system_state.get("active_tenant")):
+            raise HTTPException(status_code=404, detail="tenant not found")
+        return sess
+
     def _protect_rotation_ref(bucket, name):
         """Refuse ordinary edits that would erase a credential recovery version."""
         if _rotation.managed_ref(hub, bucket, name):
@@ -207,6 +218,9 @@ def register(app, hub, ctx):
                         "can_rotate": access.is_tenant_admin(sess) and not access.is_admin(sess)
                                       and not access.is_read_only(sess)
                                       and b in _acting_tenants(sess) and b in _all_tenants(hub),
+                        "can_select_current": _is_global_admin(sess) and not access.is_read_only(sess)
+                                              and b != _cv.ADMIN_BUCKET and b in labels
+                                              and b == hub.state.system_state.get("active_tenant"),
                         # Secrets encrypted under the bucket pass-phrase — these
                         # are what a pass-phrase reset would have to discard.
                         "psk_secret_count": _cv.count_psk_secrets(hub, b)})
@@ -419,6 +433,18 @@ def register(app, hub, ctx):
             _actor(sess))
         return {"status": "ok", **result}
 
+    @app.get("/tenant/cred-vault/rotation/current")
+    async def cv_current_password_options(request: Request):
+        """Return only password names from the authorized tenant bucket."""
+        bucket = (request.query_params.get("bucket") or "").strip()
+        _current_tenant(request, bucket)
+        report = _rotation.report(hub, bucket)
+        passwords = {item["name"] for item in _cv.list_secrets(hub, bucket)
+                     if item["automation"] and "password" in item["fields"]}
+        return JSONResponse({"groups": [{"name": group["name"]} for group in report["groups"]
+                                        if group["name"] in passwords],
+                             "current_password": report["current_password"]}, headers=_NO_STORE)
+
     @app.post("/tenant/cred-vault/rotation/current")
     @_guard
     async def cv_rotation_current(request: Request):
@@ -427,9 +453,10 @@ def register(app, hub, ctx):
         if set(body) != {"bucket", "name", "psk"}:
             raise HTTPException(400, "Invalid current-password selection fields")
         bucket = (body.get("bucket") or "").strip()
-        sess = _rotation_tenant(request, bucket)
+        sess = _current_tenant(request, bucket)
         result = await _rotation.set_current_password(
-            hub, bucket, body["name"], body["psk"], _actor(sess))
+            hub, bucket, body["name"], body["psk"], _actor(sess),
+            refresh=not access.is_admin(sess))
         return {"status": "ok", **result}
 
     @app.post("/tenant/cred-vault/rotation/check")
