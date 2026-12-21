@@ -9,6 +9,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from routes import pxmx
+from messaging import pxmx_node_vm_aggregation
+from simulations.tenant_filter import _find_list_slot
 from warm_cache import WarmCacheMixin
 
 
@@ -85,7 +87,7 @@ def hub(tmp_path, monkeypatch):
     return _Hub(tmp_path)
 
 
-def _client(hub, tenant="reader", admin=False):
+def _client(hub, tenant="reader", admin=False, vm_filter=None):
     """Build the real routes with a restricted session and no subnet attribution."""
     tenants = ["owner"] if tenant == "owner" else ["reader", "other"]
     session = {"user": {"tenants": tenants, "tenant_id": tenants[0],
@@ -93,7 +95,7 @@ def _client(hub, tenant="reader", admin=False):
 
     async def filter_tenant(request, data, *args, **kwargs):
         """Turn off display attribution so ownership must enforce isolation."""
-        return data
+        return await vm_filter(data) if vm_filter else data
 
     app = FastAPI()
     app.state.hub = hub
@@ -115,6 +117,84 @@ def _seed(hub, tenant, row, kind):
         "data": data, "fetched_at": time.time(), "tenants": [tenant],
     }
     return data
+
+
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("tenant,hidden,moved,expected", [
+    ("owner", False, False, True),
+    ("reader", False, False, False),
+    ("owner", True, False, False),
+    ("owner", False, True, False),
+])
+def test_empty_cache_warning_is_scoped_on_real_routes(hub, kind, tenant, hidden, moved, expected):
+    """Current ownership and hidden hosts govern empty-cache warnings too."""
+    hub.agent_info["host-guid"]["spoke_id"] = "dedicated" if moved else "bridge"
+    if hidden:
+        hub.state.system_state["pxmx_hidden_nodes"] = ["host"]
+    ns = "pxmx_nodes" if kind == "nodes" else "pxmx_vms"
+    key = tenant if kind == "nodes" else f"{tenant}|agent="
+    hub.warm_cache.setdefault(ns, {})[key] = {
+        "data": {kind: [], "stale": True, "_pxmx_stale_spokes": ["bridge"],
+                 "_pxmx_empty_cache_agents": [
+                     {"agent_id": "owner-host", "node": "host", "spoke_id": "bridge"}]},
+        "fetched_at": time.time(), "tenants": [tenant],
+    }
+
+    response = _client(hub, tenant=tenant).get(f"/api/pxmx/{kind}?tenant={tenant}")
+    body = response.json()
+    assert response.status_code == 200
+    assert (body.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in body
+    assert "_pxmx_stale_spokes" not in body
+
+
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("tenant,expected", [("owner", True), ("reader", False)])
+def test_empty_disk_snapshot_through_spoke_and_route(hub, kind, tenant, expected):
+    """The opted-in spoke metadata is scoped and stripped before the HTTP response."""
+    hub.agent_info["host-guid"]["spoke_id"] = "bridge"
+    cp = SimpleNamespace(connected_agents={}, disk_cache={
+        "owner-host": {"hostname": "host", "nodes": [], "vms": []},
+    })
+
+    async def request(sid, command, payload, **kwargs):
+        """Run the actual empty-cache command against the shared spoke."""
+        if sid != "bridge" or payload.get("agent_id"):
+            return {"status": "ERROR", "message": "agent not connected"}
+        if command == "GET_NODE_STATS":
+            return await pxmx_node_vm_aggregation.get_node_stats(cp, payload)
+        return await pxmx_node_vm_aggregation.list_vms(cp, payload)
+
+    hub.request_response = request
+    response = _client(hub, tenant=tenant).get(f"/api/pxmx/{kind}?tenant={tenant}")
+    body = response.json()
+    assert response.status_code == 200
+    assert body[kind] == []
+    assert (body.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in body
+    assert "_pxmx_stale_spokes" not in body
+
+
+def test_vm_tenant_filter_never_treats_empty_cache_owners_as_inventory(hub):
+    """Subnet filtering must not select the owner metadata as a VM list."""
+    hub.agent_info["host-guid"]["spoke_id"] = "bridge"
+    hub.warm_cache.setdefault("pxmx_vms", {})["owner|agent="] = {
+        "data": {"vms": [], "stale": True, "_pxmx_stale_spokes": ["bridge"],
+                 "_pxmx_empty_cache_agents": [
+                     {"agent_id": "owner-host", "node": "host", "spoke_id": "bridge"}]},
+        "fetched_at": time.time(), "tenants": ["owner"],
+    }
+
+    async def vm_filter(data):
+        """Apply the tenant filter's normal first-list discovery."""
+        container, key = _find_list_slot(data)
+        return {**data, key: []} if container is not None else data
+
+    body = _client(hub, tenant="owner", vm_filter=vm_filter).get(
+        "/api/pxmx/vms?tenant=owner").json()
+    assert body["vms"] == []
+    assert body["stale"] is True
+    assert "_pxmx_empty_cache_agents" not in body
 
 
 @pytest.mark.parametrize("kind", ["nodes", "vms"])
