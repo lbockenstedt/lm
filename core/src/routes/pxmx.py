@@ -3904,9 +3904,10 @@ def register(app, hub, ctx):
         # Add every VM from hosts pinned to this tenant.
         out = await _merge_pinned_agent_vms(hub, out, tid, visible_spokes, agent_id=agent_id)
         out = _filter_pxmx_inventory(hub, out, tid, visible_spokes)
-        # Add the template pools and protected flags, and mark cache status.
-        return _with_tpl(hub.cache_annotate(_pxmx_visible_stale(out, ("vms",)),
-                                             job.ns, job.key))
+        # Hidden-node VMs are removed first so their stale flags cannot badge the
+        # list; hub-cache age/refresh failure is annotated last so it still shows.
+        return hub.cache_annotate(_pxmx_visible_stale(_with_tpl(out), ("vms",)),
+                                  job.ns, job.key)
 
     @app.post("/api/pxmx/shell")
     async def pxmx_create_shell(request: Request):
