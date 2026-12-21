@@ -286,6 +286,21 @@ def test_bridge_cleanup_failure_can_be_retried():
     asyncio.run(run())
 
 
+def test_stopped_manager_rejects_late_telnet_client():
+    """A connection accepted before shutdown cannot attach after shutdown starts."""
+    async def run():
+        sessions = _FakeSessions()
+        mgr, _ = _make_manager(sessions, [])
+        writer = _FakeWriter()
+        assert mgr._peer_allowed(writer)
+        mgr.begin_stop()
+        await mgr._on_client(_FakeReader([]), writer, "p1")
+        assert writer.closed
+        assert sessions.opened is None
+
+    asyncio.run(run())
+
+
 def test_bridge_no_device_refuses():
     async def run():
         sessions = _FakeSessions()
