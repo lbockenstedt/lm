@@ -858,6 +858,8 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=400, detail="command is required")
             if command.upper() == "LOAD_ROLE" and isinstance(payload, dict):
                 _guard_legacy_dpa(payload.get("role"), payload.get("config"))
+            if command.upper() == "CONSOLE_SET_DPA":
+                raise HTTPException(status_code=400, detail="Use Console DPA settings to configure DPA")
             # Long-running agent ops (curl+install/manage.py) blow past the 5s
             # default request_response timeout — give them the 120s window used by
             # load-role. NETBOX_RESET_ADMIN_PASSWORD fetches install.sh + runs a

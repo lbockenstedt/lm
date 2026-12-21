@@ -145,3 +145,16 @@ def test_arbitrary_agent_command_cannot_enable_legacy_dpa():
             "role": "console", "config": {"console_dpa_enabled": True}}})
     assert r.status_code == 400
     assert not hub.relayed
+
+
+def test_arbitrary_agent_command_cannot_bypass_dpa_vault():
+    hub = _Hub(spoke_tenant="acme")
+    c = _client(hub, _sess("admin", []))
+    for command in ("CONSOLE_SET_DPA", "console_set_dpa"):
+        r = c.post("/api/agent/spoke-1/command", json={
+            "command": command, "data": {"enabled": True, "password": "not-from-vault",
+                                         "vault_credential": {"bucket": "acme", "name": "fake"}}})
+        assert r.status_code == 400
+    assert not hub.relayed
+    assert c.post("/api/agent/spoke-1/command", json={
+        "command": "GET_AVAILABLE_ROLES"}).status_code == 200
