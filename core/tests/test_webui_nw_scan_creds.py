@@ -50,6 +50,7 @@ function isAdmin() { return false; }
 const _NW_SCHED_INTERVALS = [['0', 'Off']];
 const _NW_JITTER_OPTS = [['', 'Inherit global']];
 globalThis.window = {};
+const lmViews = { nwScanDistribution() {} };
 // The sweep card loads itself later; nothing here needs it.
 globalThis.setTimeout = () => 0;
 function _loadNwScanSchedules() {}
@@ -134,6 +135,53 @@ def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
         {"cidr": "192.0.2.0/24", "reason": "Reserved lab"}, {"cidr": "192.0.3.4", "reason": ""}]
     assert save["body"]["scan"]["previous_exclusions"] == []
     assert "exclusions" not in run["body"]
+
+
+def test_distribution_setting_is_saved_and_used_for_the_immediate_scan():
+    out = _run([], [], script="""
+        page.html += '<input id="nwt-distributed">';
+        document.getElementById('nwt-distributed').checked = true;
+    """)
+    save, scan = out["posts"]
+    assert save["body"]["scan"]["distributed"] is True
+    assert scan["body"]["distributed"] is True
+    assert "spoke_id" not in scan["body"]
+
+
+def test_missing_distribution_control_preserves_the_saved_setting():
+    """A missing control must neither overwrite nor bypass a saved setting."""
+    out = _run([], [], script="""
+        window._nwScanCfg.scan.distributed = true;
+        page.html += '<select id="nwt-spoke"></select>';
+        document.getElementById('nwt-spoke').value = 'nw-1';
+    """)
+    save, scan = out["posts"]
+    assert "distributed" not in save["body"]["scan"]
+    assert "distributed" not in scan["body"]
+    assert "spoke_id" not in scan["body"]
+
+
+def test_missing_control_keeps_selected_agent_when_distribution_is_off():
+    """Without distribution the selected agent remains the scan target."""
+    out = _run([], [], script="""
+        page.html += '<select id="nwt-spoke"></select>';
+        document.getElementById('nwt-spoke').value = 'nw-1';
+    """)
+    assert out["posts"][1]["body"]["spoke_id"] == "nw-1"
+
+
+def test_unchecked_distribution_control_explicitly_disables_it():
+    """An explicit untick still saves and runs a single-agent scan."""
+    out = _run([], [], script="""
+        window._nwScanCfg.scan.distributed = true;
+        page.html += '<input id="nwt-distributed"><select id="nwt-spoke"></select>';
+        document.getElementById('nwt-distributed').checked = false;
+        document.getElementById('nwt-spoke').value = 'nw-1';
+    """)
+    save, scan = out["posts"]
+    assert save["body"]["scan"]["distributed"] is False
+    assert scan["body"]["distributed"] is False
+    assert scan["body"]["spoke_id"] == "nw-1"
 
 
 def test_a_vault_conflict_keeps_the_saved_vault_logins():
