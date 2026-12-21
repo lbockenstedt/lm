@@ -2155,7 +2155,9 @@ async function openConsoleCredentialsModal() {
     const selectionSection = credCandidates.length
         ? `<div class="pt-2 border-t border-slate-100">
              <p class="text-xs font-semibold text-slate-500 mb-1">Accounts used for scanning &amp; auto-identify</p>
-             <p class="text-xs text-slate-500 mb-2">Every account is tried unless you narrow this list. Un-tick an account to keep the sweep from using it.</p>
+             <p class="text-xs text-slate-500 mb-2">${currentPassword.selected
+                 ? 'Use all or Save selection switches from Current Password to named accounts.'
+                 : 'Every account is tried unless you narrow this list. Un-tick an account to keep the sweep from using it.'}</p>
              <div class="space-y-1">${credCandidates.map(c => `
                <label class="flex items-center gap-2 bg-slate-50 rounded px-2 py-1 cursor-pointer">
                  <input type="checkbox" class="console-cred-sel" data-name="${escapeHtml(c.name)}" ${c.selected ? 'checked' : ''}>
@@ -2163,7 +2165,9 @@ async function openConsoleCredentialsModal() {
                  <span class="text-xs text-slate-500 ml-auto truncate max-w-[45%]" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</span>
                </label>`).join('')}</div>
              <div class="flex justify-between items-center pt-2 gap-2">
-               <span class="text-xs ${selectionActive ? 'text-amber-600' : 'text-slate-500'}">${selectionActive
+               <span class="text-xs ${selectionActive ? 'text-amber-600' : 'text-slate-500'}">${currentPassword.selected
+                   ? 'Current Password is active.'
+                   : selectionActive
                    ? 'Selection active — only ticked accounts are used.'
                    : 'No selection — every account is tried.'}</span>
                <span class="flex gap-2 shrink-0">

@@ -1,16 +1,143 @@
 """Dynamic password references stay inside their owning spoke's tenant."""
 import ast
+import asyncio
+import copy
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 import access
 import credential_rotation
 import instance_vault
 from test_push_config_instance_no_cross_spoke_leak import _FakeHub, _config_pushed, _push
 from test_nw_tenant_scoping import _add_second_acme_scanner, _build, _mint, _scan_stubs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_key", ["nw_devices", "nw_scan_credentials"])
+async def test_current_save_rejects_mismatched_tenant_and_guides_recovery(storage_key, monkeypatch):
+    """Keep reach checks first, report invalid scope, and never leak a failed source."""
+    device = {"tenant_id": "t2", "username": "device-user",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    calls = []
+
+    async def unavailable(*args):
+        """A missing source must never leak its underlying error or fall back."""
+        calls.append(True)
+        raise ValueError("private-provider-error")
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    with pytest.raises(HTTPException) as denied:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": []}},
+                                          is_admin=False, storage_key=storage_key)
+    assert denied.value.status_code == 404 and not calls
+    with pytest.raises(HTTPException) as mismatch:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": ["t1"]}},
+                                          is_admin=False, storage_key=storage_key)
+    assert mismatch.value.status_code == 400 and not calls
+    device["tenant_id"] = " T1 "
+    with pytest.raises(HTTPException) as missing:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": ["t1"]}},
+                                          is_admin=False, storage_key=storage_key)
+    assert missing.value.status_code == 503 and calls
+    assert "restore it or choose a named credential" in missing.value.detail
+    assert "private-provider-error" not in missing.value.detail
+
+
+def test_failed_device_edit_preserves_saved_configuration(monkeypatch, tmp_path):
+    """A failed Current Password resolution must not mutate the live inventory."""
+    device = {"id": "d1", "name": "old-name", "tenant_id": "acme", "address": "10.0.0.6",
+              "username": "device-user",
+              "vault_credential": {"bucket": "acme", "source": "current_password"}}
+    client, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_devices": [device]})
+    before = dict(device)
+
+    async def unavailable(*args):
+        """Do not resolve or substitute any password."""
+        raise ValueError("private-provider-error")
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    token = _mint(hub, "admin", [], admin=True)
+    response = client.put("/setup/nw-devices/d1", cookies={"lm_session": token},
+                          json={"config": {"name": "new-name"}})
+    assert response.status_code == 503
+    assert "restore it or choose a named credential" in response.json()["detail"]
+    assert "private-provider-error" not in response.text
+    assert hub.state.system_state["global_config"]["nw_devices"] == [before]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_change", [
+    "edit", "delete", "replace_list", "replace_record", "replace_config", "nested_edit",
+])
+async def test_device_edit_rejects_inventory_changes_during_validation(monkeypatch, concurrent_change):
+    """A pending validation must not overwrite a concurrent inventory change."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "update_nw_device")
+    node.decorator_list = []
+    device = {"id": "d1", "name": "old", "address": "10.0.0.6",
+              "settings": {"label": "old"}}
+    config = {"nw_devices": [device]}
+    hub = SimpleNamespace(state=SimpleNamespace(
+        system_state={"global_config": config}, _mark_dirty=lambda: None))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def validate(_hub, record, *_args, **_kwargs):
+        """Pause the first request while another change commits."""
+        if record["name"] == "first":
+            started.set()
+            await release.wait()
+
+    class FakeRequest:
+        """Provide the route's request body."""
+        def __init__(self, changes):
+            """Keep the request's proposed changes."""
+            self.changes = changes
+
+        async def json(self):
+            """Return the requested device changes."""
+            return {"config": self.changes}
+
+    monkeypatch.setattr(instance_vault, "validate_ref", validate)
+    monkeypatch.setattr(instance_vault, "strip_inline_secrets", lambda *_args: None)
+    namespace = {"app": SimpleNamespace(state=SimpleNamespace(hub=hub)),
+                 "Request": FakeRequest, "HTTPException": HTTPException,
+                 "_validate_nw_address": lambda _addr: None,
+                 "_session_user": lambda _request: {}, "_is_admin": lambda _user: True,
+                 "instance_vault": instance_vault, "copy": copy,
+                 "logger": logging.getLogger(__name__)}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    update = namespace["update_nw_device"]
+    first = asyncio.create_task(update("d1", FakeRequest({"name": "first"})))
+    await asyncio.wait_for(started.wait(), timeout=10)
+    if concurrent_change == "edit":
+        await update("d1", FakeRequest({"address": "10.0.0.7"}))
+    elif concurrent_change == "delete":
+        config["nw_devices"].pop()
+    elif concurrent_change == "replace_list":
+        config["nw_devices"] = []
+    elif concurrent_change == "replace_record":
+        config["nw_devices"][0] = copy.deepcopy(device)
+    elif concurrent_change == "replace_config":
+        hub.state.system_state["global_config"] = {"nw_devices": []}
+    else:
+        device["settings"]["label"] = "new"
+    release.set()
+    with pytest.raises(HTTPException) as conflict:
+        await first
+    assert conflict.value.status_code == 409
+    if concurrent_change == "edit":
+        assert config["nw_devices"][0]["address"] == "10.0.0.7"
+    elif concurrent_change in {"delete", "replace_list", "replace_config"}:
+        assert hub.state.system_state["global_config"]["nw_devices"] == []
+    elif concurrent_change == "replace_record":
+        assert config["nw_devices"][0] == device
+    else:
+        assert device["settings"]["label"] == "new"
 
 
 def _route_push():
@@ -67,6 +194,10 @@ async def test_current_refresh_only_reports_queued_for_all_actual_device_slices(
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     result = await namespace["_nw_refresh_current_credentials"]("t1")
     assert result["status"] == expected
+    if device_spoke == "nw-offline" or (not device_spoke and len(bound_slices) == 2):
+        assert result["reason_code"] == "no_connected_target"
+    elif expected == "pending":
+        assert result["reason_code"] == "delivery_incomplete"
 
 
 @pytest.mark.asyncio
