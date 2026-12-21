@@ -1437,8 +1437,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     per-request timeout) and never drops the rest — a per-spoke failure is
     logged and skipped so a still-reachable host stays visible. Raises only if
     EVERY spoke fails, so the caller's warm-cache fallback still triggers.
-    When ``failed`` (a list) is given, each failed spoke id is appended to it
-    so a caller that deletes "missing" VMs can tell a partial answer apart.
+    When ``failed`` (a list) is given, failed or incomplete spoke ids are
+    appended so a caller that deletes "missing" VMs can detect partial answers.
     Module-level (depends only on ``hub`` + the spoke list) for testability.
     """
     async def _one(sid):
@@ -1465,8 +1465,23 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
             if failed is not None:
                 failed.append(sid)
             continue
+        if failed is not None and isinstance(r, dict) and (
+                r.get("stale") is True or any(
+                    str(r.get(field, "")).lower() in ("failed", "failure")
+                    for field in ("status", "result"))):
+            failed.append(sid)
+            logger.warning("PXMX_LIST_VMS fan-out: spoke %s reported stale or failed inventory", sid)
+            continue
         # At least one spoke answered.
         any_ok = True
+        # A partial inventory is not safe for a caller's replace-delete, even
+        # if a fresher duplicate from another spoke wins the display merge.
+        if failed is not None:
+            inventory = r.get("vms") if isinstance(r, dict) else None
+            if (not isinstance(inventory, list) or not inventory
+                    or any(not isinstance(vm, dict) or not str(vm.get("unique_id") or "").strip()
+                           for vm in inventory)):
+                failed.append(sid)
         # Successful answer: collect its VMs and nodes.
         if isinstance(r, dict):
             if r.get("stale") is True:
