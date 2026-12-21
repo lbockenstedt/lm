@@ -232,6 +232,26 @@ class ScopedDpaStore:
         self._write(state)
         return state["generation"]
 
+    def return_to_pool(self, expected_generation, tenant):
+        """Retire a tenant's credential and rebind its ports while quarantined."""
+        current = self._state
+        if (not current or current["phase"] != "quarantined"
+                or current["generation"] != expected_generation):
+            raise ScopedDpaError("Scoped DPA state changed; retry")
+        pool = current.get("pool_tenant")
+        if not pool or tenant == pool or not isinstance(tenant, str) or not tenant.strip():
+            raise ScopedDpaError("A distinct shared pool credential is required")
+        state = copy.deepcopy(current)
+        for binding in state["bindings"].values():
+            if binding["tenant"] == tenant:
+                binding["tenant"] = pool
+        credential = state["credentials"].pop(tenant, None)
+        if credential:
+            state["retired"].append(credential["password_hash"])
+        state["generation"] += 1
+        self._write(state)
+        return state["generation"]
+
     def unbind(self, expected_generation, port):
         """Remove a port and discard a tenant credential no longer in use."""
         current = self._state

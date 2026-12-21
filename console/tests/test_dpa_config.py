@@ -134,6 +134,32 @@ def test_scoped_shared_pool_credential_survives_without_bound_ports(tmp_path):
     assert "pool-password" not in path.read_text()
 
 
+def test_scoped_return_to_pool_retires_tenant_and_stays_quarantined(tmp_path):
+    """Returning ports never resumes access before their ownership is updated."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "__admin__", "name": "pool"},
+                                      "pool-password")
+    generation = store.bind(generation, "p1", "hardware-a", "tenant-a",
+                            {"bucket": "tenant-a", "name": "dpa"}, "tenant-password")
+    generation = store.quarantine(generation)
+    generation = store.bind(generation, "p2", "hardware-b", "tenant-b",
+                            {"bucket": "tenant-b", "name": "dpa"}, "other-password")
+    generation = store.quarantine(generation)
+    generation = store.return_to_pool(generation, "tenant-a")
+    state = dpa_scoped.ScopedDpaStore(path).snapshot()
+    assert state["generation"] == generation and state["phase"] == "quarantined"
+    assert state["bindings"]["p1"] == {"tenant": "shared", "hardware": "hardware-a"}
+    assert state["bindings"]["p2"]["tenant"] == "tenant-b"
+    assert "tenant-a" not in state["credentials"]
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="not previously used"):
+        store.validate_binding("p1", "hardware-a", "tenant-c",
+                               {"bucket": "tenant-c", "name": "dpa"}, "tenant-password")
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="distinct shared pool"):
+        store.return_to_pool(generation, "shared")
+
+
 def test_scoped_quarantine_and_generation_survive_restart(tmp_path):
     """A crash during a change cannot reactivate the previous binding."""
     path = tmp_path / "scoped.json"
