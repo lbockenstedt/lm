@@ -620,9 +620,9 @@ async def test_failed_scanned_target_invalidates_previous_password_evidence(hub)
     ({"role": "tenant_admin", "admin": True}, ["t1"], "t1", 404),
     ({"role": "tenant_admin", "read_only": True}, ["t1"], "t1", 404),
 ])
-async def test_current_password_route_requires_owning_writable_tenant_admin(
+async def test_current_password_route_requires_owning_or_active_tenant(
         hub, permissions, tenants, bucket, expected):
-    """The actual selector API does not inherit global-admin vault reach."""
+    """Global vault reach alone does not grant selection without an active tenant."""
     from types import SimpleNamespace
     import httpx
     from fastapi import FastAPI
@@ -636,6 +636,106 @@ async def test_current_password_route_requires_owning_writable_tenant_admin(
             "bucket": bucket, "name": "network", "psk": "test-passphrase"})
     assert response.status_code == expected
     assert bool(rotation._state(hub, "t1").get("current_password")) == (expected == 200)
+
+
+@pytest.mark.asyncio
+async def test_global_admin_current_password_is_active_tenant_only_and_never_relays(hub):
+    """Global selection exposes only the active bucket and does not control its spokes."""
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import FastAPI
+    from routes.cred_vault import register
+
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "api-only", {"api_key": "test-key"},
+                        mode="hub", psk="test-passphrase")
+    await cv.set_bucket_psk(hub, "t2", "other-passphrase")
+    await cv.put_secret(hub, "t2", "other-password", {"password": "other-test-password"},
+                        mode="hub", psk="other-passphrase")
+    hub.state.system_state["active_tenant"] = "t1"
+    hub.state.system_state["global_config"]["nw_devices"][0]["vault_credential"] = {
+        "bucket": "t1", "source": "current_password"}
+    hub.state.system_state["global_config"]["console_credential_sources"] = {"t1": "current_password"}
+    calls = []
+
+    async def refresh(tenant):
+        """Record any forbidden direct refresh."""
+        calls.append(tenant)
+        return {"status": "queued"}
+
+    hub.nw_refresh_current_credentials = refresh
+    hub.console_refresh_current_credentials = refresh
+    session = {"user": {"permissions": {"admin": True}, "tenants": []}}
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: session))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        buckets = (await client.get("/tenant/cred-vault/buckets")).json()["buckets"]
+        allowed = {row["bucket"] for row in buckets if row["can_select_current"]}
+        assert allowed == {"t1"}
+        options = await client.get("/tenant/cred-vault/rotation/current", params={"bucket": "t1"})
+        assert options.status_code == 200
+        assert options.json() == {"groups": [{"name": "network"}], "current_password": None}
+        assert options.headers["cache-control"].startswith("no-store")
+        assert (await client.get("/tenant/cred-vault/rotation/current", params={"bucket": "t2"})).status_code == 404
+        wrong_name = await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t1", "name": "other-password", "psk": "test-passphrase"})
+        assert wrong_name.status_code == 400
+        wrong_psk = await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t1", "name": "network", "psk": "wrong"})
+        assert wrong_psk.status_code == 400
+        non_password = await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t1", "name": "api-only", "psk": "test-passphrase"})
+        assert non_password.status_code == 400
+        result = await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t1", "name": "network", "psk": "test-passphrase"})
+        assert result.status_code == 200
+        assert result.json()["module_refresh"] == {
+            "status": "pending", "modules": {
+                "nw": {"status": "pending", "reason_code": "tenant_admin_required"},
+                "console": {"status": "pending", "reason_code": "tenant_admin_required"}}}
+        assert calls == []
+        assert rotation._state(hub, "t1")["current_password"] == "network"
+        assert not rotation._state(hub, "t2").get("current_password")
+        for path, body in [("", None), ("/policy", {"period_days": 30, "enabled": True}),
+                           ("/stage", {"name": "network"}), ("/check", {"name": "network"}),
+                           ("/apply", {"name": "network"})]:
+            if body is None:
+                denied = await client.get("/tenant/cred-vault/rotation", params={"bucket": "t1"})
+            else:
+                denied = await client.post("/tenant/cred-vault/rotation" + path,
+                                           json={"bucket": "t1", **body})
+            assert denied.status_code == 404
+        hub.state.system_state["active_tenant"] = "t2"
+        assert (await client.get("/tenant/cred-vault/rotation/current", params={"bucket": "t1"})).status_code == 404
+        assert (await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t1", "name": "network", "psk": "test-passphrase"})).status_code == 404
+        session["user"]["permissions"]["read_only"] = True
+        assert (await client.get("/tenant/cred-vault/rotation/current", params={"bucket": "t2"})).status_code == 404
+        assert (await client.post("/tenant/cred-vault/rotation/current", json={
+            "bucket": "t2", "name": "other-password", "psk": "other-passphrase"})).status_code == 404
+        session["user"]["permissions"]["read_only"] = False
+        hub.state.system_state["active_tenant"] = "__admin__"
+        assert (await client.get("/tenant/cred-vault/rotation/current", params={"bucket": "__admin__"})).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_global_selection_scan_only_needs_no_agent_refresh(hub):
+    """Scan-only bindings resolve the selected source on the next scan."""
+    await seed(hub)
+    scan = {"tenant_id": "t1", "username": "operator",
+            "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [scan]
+    result = await rotation.set_current_password(
+        hub, "t1", "network", "test-passphrase", "admin", refresh=False)
+    assert result["module_refresh"] == {"status": "queued", "modules": {}}
+    assert rotation.scan_context(hub, "t1")["current"]["name"] == "network"
+    assert (await instance_vault.overlay(hub, scan, "nw_scan_credentials"))["password"] == "old-test-password"
+    await cv.put_secret(hub, "t1", "replacement", {"password": "new-test-password"},
+                        mode="hub", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "replacement", "test-passphrase", "admin", refresh=False)
+    resolved = await instance_vault.overlay(hub, scan, "nw_scan_credentials")
+    assert resolved["password"] == "new-test-password"
+    assert resolved["username"] == "operator"
 
 
 @pytest.mark.asyncio

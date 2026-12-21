@@ -177,7 +177,7 @@ def targets(hub, tenant, name):
     return out
 
 
-async def set_current_password(hub, tenant, name, psk, actor):
+async def set_current_password(hub, tenant, name, psk, actor, *, refresh=True):
     """Select an immutable tenant password for scan reporting, never device writes."""
     if not isinstance(name, str):
         raise cred_vault.CredVaultError("select a tenant vault password")
@@ -211,8 +211,15 @@ async def set_current_password(hub, tenant, name, psk, actor):
             state["groups"][name] = group
         state["current_password"] = name or None
         await _save(hub, tenant, state)
-        refresh = await refresh_current_bindings(hub, tenant)
-    return {"name": name or None, "module_refresh": refresh}
+        if refresh:
+            delivery = await refresh_current_bindings(hub, tenant)
+        else:
+            # Scan credentials resolve at scan time; device and Console bindings need a tenant-admin refresh.
+            modules = {module: {"status": "pending", "reason_code": "tenant_admin_required"}
+                       for module, required in current_bindings(hub, tenant, include_scan=False).items()
+                       if required}
+            delivery = {"status": "pending" if modules else "queued", "modules": modules}
+    return {"name": name or None, "module_refresh": delivery}
 
 
 def console_current_tenant(hub, tenant):
@@ -227,14 +234,14 @@ def console_uses_current(hub, tenant):
     return console_current_tenant(hub, tenant) is not None
 
 
-def current_bindings(hub, tenant):
-    """Find only this tenant's NW password bindings and explicit Console source."""
+def current_bindings(hub, tenant, *, include_scan=True):
+    """Find this tenant's NW password bindings and explicit Console source."""
     config = hub.state.system_state.get("global_config", {}) or {}
     nw = any(isinstance(record, dict)
              and access.same_tenant(record.get("tenant_id"), tenant)
              and isinstance(record.get("vault_credential"), dict)
              and record["vault_credential"].get("source") == "current_password"
-             for key in ("nw_devices", "nw_scan_credentials")
+             for key in (("nw_devices", "nw_scan_credentials") if include_scan else ("nw_devices",))
              for record in config.get(key, []) or [])
     return {"nw": nw, "console": console_uses_current(hub, tenant)}
 

@@ -1438,6 +1438,7 @@ let _cvVaultAvailable = true;
 let _cvBuckets = [];
 let _cvCurrentBucket = '';
 let _cvSecrets = [];
+let _cvCurrentPassword = null;
 let _cvSearchQuery = '';
 
 async function loadCredVault() {
@@ -1449,6 +1450,10 @@ async function loadCredVault() {
         _cvAdminSlot = d.admin_slot || '__admin__';
         _cvVaultAvailable = d.vault_available !== false;
         _cvBuckets = d.buckets || [];
+        if (_cvIsGlobalAdmin && typeof currentTenant !== 'undefined'
+                && _cvBuckets.some(b => b.bucket === currentTenant)) {
+            _cvCurrentBucket = currentTenant;
+        }
         if (!_cvBuckets.some(b => b.bucket === _cvCurrentBucket)) {
             _cvCurrentBucket = _cvBuckets.length ? _cvBuckets[0].bucket : '';
         }
@@ -1511,6 +1516,7 @@ async function _cvRenderBucketBody() {
     const el = document.getElementById('cv-secrets');
     if (!el) return;
     const bucket = _cvCurrentBucket;
+    _cvCurrentPassword = null;
     const previousRotation = document.getElementById('cv-rotation');
     previousRotation?._rotationAbort?.abort();
     if (previousRotation) previousRotation.innerHTML = '';
@@ -1524,8 +1530,18 @@ async function _cvRenderBucketBody() {
         if (rotationRoot) {
             rotationRoot._rotationAbort?.abort();
             rotationRoot.innerHTML = '';
-            if (_cvBuckets.find(b => b.bucket === _cvCurrentBucket)?.can_rotate) {
-                lmViews.credentialRotation?.(rotationRoot, _cvCurrentBucket, secrets);
+            // A late rotation response must not label a different bucket's secret.
+            const markCurrent = name => {
+                if (bucket !== _cvCurrentBucket) return;
+                _cvCurrentPassword = name || null;
+                _cvRenderSecretsTable();
+            };
+            const bucketInfo = _cvBuckets.find(b => b.bucket === _cvCurrentBucket);
+            if (bucketInfo?.can_rotate) {
+                lmViews.credentialRotation?.(rotationRoot, _cvCurrentBucket, secrets, false, markCurrent);
+            } else if (bucketInfo?.can_select_current && typeof currentTenant !== 'undefined'
+                    && currentTenant === _cvCurrentBucket) {
+                lmViews.credentialRotation?.(rotationRoot, _cvCurrentBucket, secrets, true, markCurrent);
             }
         }
         // Sync the authoritative has_psk from the read back into the bucket record
@@ -1615,7 +1631,7 @@ function _cvRenderSecretRow(s) {
         ? '<span class="text-xs px-2 py-0.5 rounded-full bg-sky-100 text-sky-700" title="Automation-readable (hub-mode)">automation</span>'
         : '<span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600" title="Pass-phrase-only (psk-mode)">pass-phrase</span>';
     return `<tr class="border-b border-slate-100">
-      <td class="py-2 font-mono text-slate-800">${escapeHtml(s.name)}</td>
+      <td class="py-2 font-mono text-slate-800">${escapeHtml(s.name)}${s.name === _cvCurrentPassword ? ' <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700" title="Selected current password for this tenant">Current Password</span>' : ''}</td>
       <td class="text-slate-600">${escapeHtml(_cvTypeLabel(s.type))}${(Array.isArray(s.fields) && s.fields.includes('client_id')) ? ' <span class="text-xs px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 align-middle" title="OAuth2 account — Client ID + Client secret (grant_type=client_credentials)">OAuth2</span>' : ''}</td>
       <td>${mode}</td>
       <td class="text-slate-500">${escapeHtml(s.description || '')}</td>
