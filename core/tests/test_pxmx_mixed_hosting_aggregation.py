@@ -294,3 +294,85 @@ async def test_vms_dedupes_a_cluster_split_across_dedicated_spokes_by_unique_id(
     out = await pxmx._aggregate_pxmx_vms(hub, spokes, {})
     assert sorted(v["unique_id"] for v in out["vms"]) == [
         "lab/pxmx-cs-svr-01/101", "lab/pxmx-cs-svr-02/102"]
+
+
+# ── FAILED / FAILURE replies are errors, not empty inventory ─────────────────
+
+@pytest.mark.parametrize("envelope", ["outer", "data"])
+@pytest.mark.parametrize("field", ["status", "result"])
+@pytest.mark.parametrize("value", ["FAILED", "failed", "FAILURE", "Failure"])
+def test_spoke_data_or_raise_treats_failed_indicators_as_errors(envelope, field, value):
+    """FAILED / FAILURE in status or result raises whether it sits on the outer
+    envelope or in the unwrapped data; status=ERROR still raises the same way."""
+    def reply(fields):
+        """Put the fields on the outer envelope or inside the unwrapped data."""
+        if envelope == "outer":
+            return dict(fields, message="boom", payload={"data": {"vms": []}})
+        return {"payload": {"data": dict(fields, message="boom", vms=[])}}
+
+    with pytest.raises(RuntimeError, match="boom"):
+        pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS", reply({field: value}))
+    with pytest.raises(RuntimeError, match="boom"):
+        pxmx._spoke_data_or_raise("cs-06", "PXMX_LIST_VMS", reply({"status": "ERROR"}))
+
+
+_FAILED_ROWS = {
+    "nodes": [{"node": "failed-host", "status": "online"}],
+    "vms": [{"unique_id": "lab/failed-host/100", "name": "failed-vm", "node": "failed-host"}],
+}
+_HEALTHY_ROWS = {
+    "nodes": [{"node": "healthy-host", "status": "online"}],
+    "vms": [{"unique_id": "lab/healthy-host/200", "name": "healthy-vm", "node": "healthy-host"}],
+}
+
+
+def _failed_spoke(kind, field, value):
+    """A reply that still carries plausible rows but reports failure."""
+    return {kind: [dict(r) for r in _FAILED_ROWS[kind]], field: value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("field,value", [("status", "failed"), ("result", "FAILURE")])
+async def test_failed_spoke_is_omitted_when_another_spoke_succeeds(kind, field, value):
+    """A failed reply's rows are dropped; the healthy spoke still answers."""
+    hub = _Hub({
+        "failed": _failed_spoke(kind, field, value),
+        "healthy": {kind: [dict(r) for r in _HEALTHY_ROWS[kind]]},
+    })
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["failed", "healthy"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["failed", "healthy"], {})
+    assert [row["spoke_id"] for row in out[kind]] == ["healthy"]
+    assert out["spoke_connected"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("field,value", [("status", "FAILED"), ("result", "failure")])
+async def test_all_failed_spokes_raise_for_warm_cache_fallback(kind, field, value):
+    """When every spoke reports FAILED/FAILURE, aggregation raises so the
+    caller keeps the warm cache instead of publishing empty inventory."""
+    hub = _Hub({
+        "failed-a": _failed_spoke(kind, field, value),
+        "failed-b": _failed_spoke(kind, field, value),
+    })
+    with pytest.raises(RuntimeError):
+        if kind == "nodes":
+            await pxmx._aggregate_pxmx_nodes(hub, ["failed-a", "failed-b"])
+        else:
+            await pxmx._aggregate_pxmx_vms(hub, ["failed-a", "failed-b"], {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_healthy_empty_success_still_aggregates_without_raising(kind):
+    """A healthy spoke with no rows is a good answer, not a failure."""
+    hub = _Hub({"healthy": {kind: [], "status": "SUCCESS", "result": "SUCCESS"}})
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["healthy"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["healthy"], {})
+    assert out[kind] == []
+    assert out["spoke_connected"] is True
