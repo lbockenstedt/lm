@@ -135,6 +135,20 @@ def test_spoke_projection_discards_raw_config_and_extra_secret_fields():
     assert projected["rules"][0]["destination"]["port"] == "443"
 
 
+@pytest.mark.parametrize("reason", ["private-runtime-output", {"secret": "private-runtime-output"}])
+def test_runtime_projection_accepts_only_fixed_diagnostics(reason):
+    """Keep useful per-query status while dropping arbitrary spoke-provided text."""
+    data = evidence()
+    data["runtime"] = {
+        "filter": {"collected": False, "attempted": True, "reason": "connection_lost"},
+        "nat": {"collected": False, "attempted": False, "reason": reason},
+    }
+    result = compliance._project_evidence(data)["runtime"]
+    assert result["filter"] == data["runtime"]["filter"]
+    assert result["nat"] == {"collected": False, "attempted": False}
+    assert "private-runtime-output" not in str(result)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("permissions,tenants,expected_read,expected_write", [
     ({"role": "tenant_admin"}, ["t1"], 200, 200),
