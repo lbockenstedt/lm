@@ -40,6 +40,8 @@ across hub restarts. A failed collection keeps the last successful evidence as
 historical but marks the current audit **Unknown**. Evidence older than 24 hours
 is also Unknown; a cached label appears after five minutes. Missing active
 ruleset permissions produce partial evidence, not a complete audit.
+Newer NW agents also report whether each runtime query was attempted and a
+fixed reason when unavailable; older agents omit those optional diagnostics.
 
 Firewall policy compliance is **Not assessed** until tenant criteria are
 defined. Configured pass rules are not proof of an Internet-reachable or
