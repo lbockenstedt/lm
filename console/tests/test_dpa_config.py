@@ -1,9 +1,12 @@
 """DPA knob persistence/validation (dpa_config.DpaConfigStore)."""
 import json
+import os
 import stat
 
 import dpa_config as dc
+import dpa_scoped
 import dpa_ssh
+import pytest
 
 
 def test_defaults_off_ssh_preferred(tmp_path):
@@ -85,3 +88,140 @@ def test_blank_bind_falls_back_to_default(tmp_path):
 def test_detect_advertise_host_returns_non_loopback_or_empty():
     ip = dc.detect_advertise_host("wss://127.0.0.1:443")
     assert not ip.startswith("127.")
+
+
+def test_scoped_bindings_survive_restart_and_require_unique_tenant_passwords(tmp_path):
+    """Tenant bindings are versioned, persisted without plaintext, and isolated."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    assert store.snapshot() is None
+    revision = store.quarantine(None)
+    ref_a = {"bucket": "tenant-a", "name": "dpa"}
+    revision = store.bind(revision, "p1", "usb-a", "tenant-a", ref_a, "password-a")
+    revision = store.quarantine(revision)
+    revision = store.bind(revision, "p2", "usb-b", "tenant-a", ref_a, "password-a")
+    revision = store.quarantine(revision)
+    ref_b = {"bucket": "tenant-b", "name": "dpa"}
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="differ between tenants"):
+        store.bind(revision, "p3", "usb-c", "tenant-b", ref_b, "password-a")
+    revision = store.bind(revision, "p3", "usb-c", "tenant-b", ref_b, "password-b")
+    state = dpa_scoped.ScopedDpaStore(path).snapshot()
+    assert state["generation"] == revision and state["phase"] == "active"
+    assert state["bindings"]["p3"] == {"tenant": "tenant-b", "hardware": "usb-c"}
+    assert dpa_ssh.verify_password("password-b", state["credentials"]["tenant-b"]["password_hash"])
+    assert "password-a" not in path.read_text() and "password-b" not in path.read_text()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_scoped_quarantine_and_generation_survive_restart(tmp_path):
+    """A crash during a change cannot reactivate the previous binding."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    revision = store.quarantine(None)
+    revision = store.bind(revision, "p1", "usb-a", "tenant-a",
+                          {"bucket": "tenant-a", "name": "dpa"}, "password-a")
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="changed"):
+        store.quarantine(revision - 1)
+    revision = store.quarantine(revision)
+    restarted = dpa_scoped.ScopedDpaStore(path)
+    assert restarted.snapshot()["phase"] == "quarantined"
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="changed"):
+        restarted.bind(revision - 1, "p1", "usb-a", "tenant-a",
+                       {"bucket": "tenant-a", "name": "dpa"}, "password-a")
+    revision = restarted.unbind(revision, "p1")
+    assert restarted.snapshot()["generation"] == revision
+    assert restarted.snapshot()["bindings"] == {} and restarted.snapshot()["credentials"] == {}
+
+
+def test_scoped_password_history_blocks_legacy_rotated_and_unbound_reuse(tmp_path):
+    """Previously known passwords cannot become another tenant's credential."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    a = {"bucket": "tenant-a", "name": "dpa"}
+    b = {"bucket": "tenant-b", "name": "dpa"}
+    revision = store.quarantine(None, dpa_ssh.hash_password("legacy-password"))
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="previously used"):
+        store.bind(revision, "p1", "usb-a", "tenant-a", a, "legacy-password")
+    revision = store.bind(revision, "p1", "usb-a", "tenant-a", a, "password-a")
+    revision = store.quarantine(revision)
+    revision = store.bind(revision, "p1", "usb-a", "tenant-a", a, "password-new")
+    revision = store.quarantine(revision)
+    revision = store.unbind(revision, "p1")
+    store = dpa_scoped.ScopedDpaStore(path)
+    revision = store.quarantine(revision)
+    for password in ("legacy-password", "password-a", "password-new"):
+        with pytest.raises(dpa_scoped.ScopedDpaError, match="previously used"):
+            store.bind(revision, "p2", "usb-b", "tenant-b", b, password)
+    assert store.bind(revision, "p2", "usb-b", "tenant-b", b, "password-b") > revision
+
+
+def test_scoped_history_limit_never_blocks_unbinding(monkeypatch, tmp_path):
+    """A full history blocks new passwords but not revocation."""
+    monkeypatch.setattr(dpa_scoped, "_MAX_RETIRED_PASSWORDS", 1)
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    ref = {"bucket": "tenant-a", "name": "dpa"}
+    revision = store.quarantine(None, dpa_ssh.hash_password("legacy-password"))
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="history is full"):
+        store.bind(revision, "p1", "usb-a", "tenant-a", ref, "password-a")
+    monkeypatch.setattr(dpa_scoped, "_MAX_RETIRED_PASSWORDS", 2)
+    revision = store.bind(revision, "p1", "usb-a", "tenant-a", ref, "password-a")
+    monkeypatch.setattr(dpa_scoped, "_MAX_RETIRED_PASSWORDS", 1)
+    revision = store.quarantine(revision)
+    revision = store.unbind(revision, "p1")
+    assert store.snapshot()["bindings"] == {}
+    assert len(store.snapshot()["retired"]) == 2
+
+
+def test_scoped_write_failure_and_corruption_fail_closed(monkeypatch, tmp_path):
+    """A failed activation never publishes credentials, and corruption is not ignored."""
+    path = tmp_path / "scoped.json"
+    store = dpa_scoped.ScopedDpaStore(path)
+    revision = store.quarantine(None)
+
+    def fail_replace(*args):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(dpa_scoped.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk unavailable"):
+        store.bind(revision, "p1", "usb-a", "tenant-a",
+                   {"bucket": "tenant-a", "name": "dpa"}, "password-a")
+    assert store.snapshot()["phase"] == "quarantined"
+    assert dpa_scoped.ScopedDpaStore(path).snapshot()["phase"] == "quarantined"
+    path.write_text('{"version": 1}')
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="invalid"):
+        dpa_scoped.ScopedDpaStore(path)
+
+
+def test_scoped_hardware_requires_unique_stable_identity():
+    """Unstable, duplicated, or missing hardware cannot acquire a binding."""
+    port = {"port_id": "p1", "kind": "usb", "device": "/dev/ttyUSB0",
+            "vid": "1234", "pid": "abcd", "serial": "", "location": "1-2"}
+    identity, device = dpa_scoped.confirmed_hardware([port], "p1")
+    assert identity and device == port["device"]
+    assert dpa_scoped.confirmed_hardware([{**port, "location": ""}], "p1") is None
+    assert dpa_scoped.confirmed_hardware([port, {**port, "port_id": "p2"}], "p1") is None
+    assert dpa_scoped.confirmed_hardware([port, {**port, "location": "1-3"}], "p1") is None
+    assert dpa_scoped.confirmed_hardware([port], "missing") is None
+
+
+def test_scoped_open_hardware_checks_the_open_handle(tmp_path):
+    """A serial handle must resolve to the bound USB identity, not just its tty name."""
+    usb = tmp_path / "devices" / "usb1" / "1-2"
+    tty = usb / "1-2:1.0" / "ttyUSB0"
+    tty.mkdir(parents=True)
+    (usb / "idVendor").write_text("1234")
+    (usb / "idProduct").write_text("abcd")
+    (usb / "serial").write_text("device-a")
+    identity = json.dumps(["usb", "1234", "abcd", "device-a", "1-2"])
+    with open("/dev/null", "rb") as handle:
+        rdev = os.fstat(handle.fileno()).st_rdev
+        char_dir = tmp_path / "dev" / "char" / f"{os.major(rdev)}:{os.minor(rdev)}"
+        char_dir.mkdir(parents=True)
+        (char_dir / "device").symlink_to(tty)
+        assert dpa_scoped.confirmed_open_hardware(handle.fileno(), "/dev/null", identity, tmp_path)
+        assert not dpa_scoped.confirmed_open_hardware(
+            handle.fileno(), "/dev/null", json.dumps(["usb", "1234", "abcd", "other", "1-2"]), tmp_path)
+        assert not dpa_scoped.confirmed_open_hardware(
+            handle.fileno(), "/dev/zero", identity, tmp_path)
+        (usb / "serial").unlink()
+        assert not dpa_scoped.confirmed_open_hardware(handle.fileno(), "/dev/null", identity, tmp_path)

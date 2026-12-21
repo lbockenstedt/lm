@@ -148,3 +148,28 @@ def test_port_id_required():
     _app, c = _client(role="admin")
     r = c.post("/api/console/tenant", json={"tenant_id": "shared"})
     assert r.status_code == 400
+
+
+def test_spoke_rejection_is_not_reported_as_success():
+    app, client = _client(role="admin")
+
+    async def reject(*args, **kwargs):
+        return {"payload": {"data": {"status": "ERROR", "message": "A bound DPA port cannot be reassigned"}}}
+
+    app.state.hub.request_response = reject
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "other"})
+    assert response.status_code == 400
+    assert "cannot be reassigned" in response.json()["detail"]
+
+
+def test_tenant_assignment_refreshes_the_port_cache():
+    app, client = _client(role="admin")
+    refreshed = []
+
+    async def refresh(sids, timeout):
+        refreshed.extend(sids)
+
+    app.state.hub.refresh_console_ports_cache = refresh
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "t1"})
+    assert response.status_code == 200
+    assert refreshed == ["console-1"]

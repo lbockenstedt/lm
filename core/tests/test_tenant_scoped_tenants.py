@@ -29,6 +29,18 @@ import routes.tenants_users as tenants_users
 from state.manager import StateManager
 
 
+@pytest.fixture(autouse=True)
+def _dpa_guard(monkeypatch, tmp_path):
+    """Keep the shared DPA registry in this test's isolated state directory."""
+    def guard_for(hub):
+        if not hasattr(hub, "_console_dpa_guard"):
+            hub._console_dpa_guard = tenants_users.console_dpa_guard.ConsoleDpaGuard(
+                tmp_path / str(id(hub)) / "owners.json")
+        return hub._console_dpa_guard
+
+    monkeypatch.setattr(tenants_users.console_dpa_guard, "guard_for", guard_for)
+
+
 # ── session builders ───────────────────────────────────────────────────────
 def _sess(*, role=None, admin=False, tenants=None, tenant_id=None, rights=None,
           user_id="caller"):
@@ -365,6 +377,19 @@ def test_edit_merge_preserves_existing_fields_as_tenant_admin():
     assert rec["description"] == "original"
 
 # ── DELETE /setup/tenants/{id} ──────────────────────────────────────────────
+def test_delete_tenant_requires_dpa_revocation_even_when_console_is_offline():
+    """A pending or active shared-console owner prevents tenant ID reuse."""
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.remember("offline-console", "acme")
+    response = client.delete("/setup/tenants/acme")
+    assert response.status_code == 409
+    assert hub.state.get_tenant("acme") is not None
+    guard.forget("offline-console", "acme")
+    assert client.delete("/setup/tenants/acme").status_code == 200
+
+
 # The /setup prefix is Global-Admin-gated by the app middleware (not present in
 # this route-level harness), so these exercise the route's own guardrails.
 def test_delete_tenant_removes_record_and_detaches_users():

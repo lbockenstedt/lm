@@ -239,6 +239,7 @@ def _bare_channel():
     chan.writer = None
     chan.last_user_write_at = 0.0
     chan._outlock = threading.Lock()
+    chan._output_fenced = False
     return chan
 
 
@@ -435,6 +436,42 @@ def test_channel_paced_write_streams_full_paste_in_order(monkeypatch):
     assert _wait(lambda: bytes(chan.ser.written) == paste), "paste did not fully drain"
     assert chan.pending_out() == 0
     chan.close()
+
+
+def test_dpa_output_fence_discards_pending_and_waits_for_inflight(monkeypatch):
+    """Revocation cannot acknowledge while a dequeued write is still running."""
+    _use_fake_serial(monkeypatch)
+    chan = m.PortChannel("p1", "/dev/ttyUSB0", {"paste_chunk": 4}, lambda sid, d: None)
+    started, release = threading.Event(), threading.Event()
+    original_write = chan.ser.write
+
+    def blocked_write(data):
+        started.set()
+        assert release.wait(5)
+        original_write(data)
+
+    monkeypatch.setattr(chan.ser, "write", blocked_write)
+    chan.start()
+    try:
+        assert chan.attach("dpa-1", writable=True)
+        assert chan.write("dpa-1", b"first")
+        assert started.wait(2)
+        assert chan.write("dpa-1", b"pending")
+        chan.fence_output()
+        assert not chan.write("dpa-1", b"late")
+        with pytest.raises(RuntimeError, match="suspended"):
+            chan.attach("new", writable=True)
+        assert not chan.wait_output_idle(0.01)
+        release.set()
+        assert chan.wait_output_idle(2)
+        assert bytes(chan.ser.written) == b"firs"
+        assert chan.pending_out() == 0
+        chan.resume_output()
+        assert chan.write("dpa-1", b"ok")
+        assert _wait(lambda: bytes(chan.ser.written) == b"firsok")
+    finally:
+        release.set()
+        chan.close()
 
 
 def test_channel_write_requires_writer_lock(monkeypatch):

@@ -84,6 +84,27 @@ def test_reappearing_device_carries_alias_forward_and_drops_old_record(spoke):
     assert spoke.store.get("old-pid") == {}, "the orphaned old port_id record must be gone"
 
 
+@pytest.mark.parametrize("old_present", [False, True])
+def test_scoped_dpa_never_infers_a_new_ports_tenant(spoke, plugged, tmp_path, old_present):
+    """A device match cannot carry an authorization onto a different scoped port."""
+    spoke._dpa_cfg = cs.DpaConfigStore(tmp_path / "dpa.json")
+    spoke._dpa_scope_store = cs.ScopedDpaStore(tmp_path / "dpa-scoped.json")
+    revision = spoke._dpa_scope_store.quarantine(None)
+    spoke._dpa_scope_store.bind(revision, "old-pid", "hardware", "tenant-a",
+                                {"bucket": "tenant-a", "name": "dpa"}, "password-a")
+    spoke.store.update("old-pid", alias="switch", tenant_id="tenant-a",
+                       probe={"identity": {"serial": "SN123"}})
+    spoke.devices.remember({"serial": "SN123"}, port_id="old-pid", alias="switch", tenant_id="tenant-a")
+    plugged.append("new-pid")
+    if old_present:
+        plugged.append("old-pid")
+    _run(spoke._emit_probe_result("new-pid", {"identity": {"serial": "SN123"}, "logged_in": True}))
+    _inventory(spoke)
+    assert spoke.store.get("new-pid").get("tenant_id", "") == ""
+    assert spoke.store.get("new-pid")["alias"] == "switch"
+    assert spoke.store.get("old-pid")["tenant_id"] == "tenant-a"
+
+
 def test_reconcile_matches_on_mac_when_no_serial(spoke):
     spoke.store.update("old-pid", alias="OLKS-MGMTSW",
                        probe={"identity": {"mac": "38:21:c7:fc:8e:e0"}})

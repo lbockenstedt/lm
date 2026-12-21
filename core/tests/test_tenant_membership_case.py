@@ -158,12 +158,13 @@ def test_every_spelling_of_the_built_in_default_names_it():
     assert s.tenant_state["tenants"] == {"default": {"name": "Admin"}}
 
 
-def test_group_sync_updates_the_stored_spelling_of_a_netbox_group(monkeypatch):
+def test_group_sync_updates_the_stored_spelling_of_a_netbox_group(monkeypatch, tmp_path):
     """A group stored as "group:ACME-GRP" is the NetBox group "acme-grp": it is
     updated in place, not pruned and re-created without its local fields."""
     import main
     _keep_tenant_cache(monkeypatch)
     state = _state({"group:ACME-GRP": {"is_tenant_group": True, "quotas": {"vm": 3}}})
+    state.system_path = str(tmp_path / "system.json")
 
     async def _reply(spoke_id, command, payload, timeout=None):
         """NetBox's answer: one tenant group, slug in lower case."""
@@ -176,6 +177,23 @@ def test_group_sync_updates_the_stored_spelling_of_a_netbox_group(monkeypatch):
     assert list(tenants) == ["group:ACME-GRP"]
     assert tenants["group:ACME-GRP"]["member_tenant_slugs"] == ["acme"]
     assert tenants["group:ACME-GRP"]["quotas"] == {"vm": 3}
+
+
+def test_group_sync_does_not_prune_a_shared_dpa_owner(monkeypatch, tmp_path):
+    """An offline console's possible DPA owner remains a live tenant."""
+    import console_dpa_guard
+    import main
+    _keep_tenant_cache(monkeypatch)
+    state = _state({"group:old": {"is_tenant_group": True}})
+    state.system_path = str(tmp_path / "system.json")
+
+    async def reply(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    hub = SimpleNamespace(state=state, request_response=reply)
+    console_dpa_guard.guard_for(hub).remember("offline-console", "group:old")
+    asyncio.run(main.LabManagerHub._sync_tenant_groups(hub, "nb-1"))
+    assert "group:old" in state.tenant_state["tenants"]
 
 
 def _reports_client(user, monkeypatch):
@@ -407,7 +425,7 @@ def test_a_batch_of_tenant_writes_refreshes_the_tenant_caches_once_at_its_end(mo
     assert len(rebuilds) == 2 and access.shared_tenant_id() is None
 
 
-def test_a_tenant_sync_cycle_rebuilds_the_tenant_caches_once_per_loop(monkeypatch):
+def test_a_tenant_sync_cycle_rebuilds_the_tenant_caches_once_per_loop(monkeypatch, tmp_path):
     """The 5-minute NetBox sync writes every tenant, then every tenant group.
     Each loop rebuilds the tenant caches once, not once per tenant (about
     1.1 s a cycle at 500 tenants), and they hold every write afterwards."""
@@ -417,6 +435,7 @@ def test_a_tenant_sync_cycle_rebuilds_the_tenant_caches_once_per_loop(monkeypatc
     # 300 NetBox tenants, "acme" among them beside a deleted twin "ACME";
     # group "emea" lists t1, and t7 names the group itself.
     s = _state({})
+    s.system_path = str(tmp_path / "system.json")
     s.tenant_state["retired_twin_ids"] = ["ACME"]
     tenants = [{"slug": f"t{i}", "name": f"T{i}", "id": i} for i in range(299)]
     tenants[7]["group_slug"] = "emea"

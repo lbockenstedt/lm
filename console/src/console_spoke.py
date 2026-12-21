@@ -14,6 +14,7 @@ thread, so it schedules that coroutine back onto the event loop.
 # asyncio: event loop and locks; base64: byte payloads; logging.
 import asyncio
 import base64
+import json
 import logging
 # os: env overrides; time: timestamps and back-off timers.
 import os
@@ -44,6 +45,7 @@ try:
                              is_cx_misfiled_as_procurve, detect_vendor, is_placeholder_hostname)
     from dpa import DpaCleanupError, DpaManager
     from dpa_config import DpaConfigStore, detect_advertise_host
+    from dpa_scoped import ScopedDpaError, ScopedDpaStore, confirmed_hardware, confirmed_open_hardware
     import dpa_ssh
 except ImportError:  # loaded as a package (agent role loader) or from repo root
     from .serial_manager import (  # type: ignore
@@ -60,6 +62,7 @@ except ImportError:  # loaded as a package (agent role loader) or from repo root
                               is_cx_misfiled_as_procurve, detect_vendor, is_placeholder_hostname)
     from .dpa import DpaCleanupError, DpaManager  # type: ignore
     from .dpa_config import DpaConfigStore, detect_advertise_host  # type: ignore
+    from .dpa_scoped import ScopedDpaError, ScopedDpaStore, confirmed_hardware, confirmed_open_hardware  # type: ignore
     from . import dpa_ssh  # type: ignore
 
 # Module logger.
@@ -199,10 +202,12 @@ class ConsoleSpoke(BaseSpoke):
         # Local DPA session sinks, DPA config and listener state.
         self._local_sinks: Dict[str, Any] = {}  # session_id → callable(bytes)
         self._dpa_cfg = DpaConfigStore(self.store.path.parent / "dpa.json", config)
+        self._dpa_scope_store: Optional[ScopedDpaStore] = None
         self._dpa: Optional[DpaManager] = None      # telnet transport
         self._dpa_ssh: Optional[DpaManager] = None  # ssh transport
         self._dpa_bridges: set = set()
         self._dpa_revocation_pending = False
+        self._dpa_fenced_channels = set()
         self._dpa_updates: set = set()
         self._dpa_connections: set = set()
         self._dpa_ssh_status: Dict[str, Any] = {"available": None, "error": None,
@@ -329,6 +334,9 @@ class ConsoleSpoke(BaseSpoke):
             if pid in present:
                 del self._absent_since[pid]
             elif now - since >= _ORPHAN_GRACE_S:
+                scope = self._dpa_scoped_state()
+                if scope is not None and pid in scope["bindings"]:
+                    continue
                 del self._absent_since[pid]
                 self.store.delete(pid)
                 logger.info("console: dropped the record of port %s, missing for %d min and its "
@@ -348,7 +356,15 @@ class ConsoleSpoke(BaseSpoke):
         """Ports that get a DPA listener: the same set the port list shows, so a
         dead built-in UART that can't be opened gets no listener."""
         # Skip unopenable ports unless a user is on them.
-        return [p for p in self._enum_cached()
+        ports = self._enum_cached()
+        scope = self._dpa_scoped_state()
+        if scope is not None:
+            if scope["phase"] != "active":
+                return []
+            ports = [p for p in ports if p["port_id"] in scope["bindings"]
+                     and (identity := confirmed_hardware(ports, p["port_id"]))
+                     and identity[0] == scope["bindings"][p["port_id"]]["hardware"]]
+        return [p for p in ports
                 if p["port_id"] not in self._unopenable
                 or self.sessions.has_user_sessions(p["port_id"])]
 
@@ -513,8 +529,17 @@ class ConsoleSpoke(BaseSpoke):
             pid = data.get("port_id")
             if not pid:
                 return {"status": "ERROR", "message": "port_id is required"}
-            self.store.update(pid, tenant_id=data.get("tenant_id", ""))
-            return {"status": "SUCCESS", "port_id": pid, "tenant_id": data.get("tenant_id", "")}
+            async with self._dpa_lock():
+                scope = self._dpa_scoped_state()
+                existing = self.store.get(pid).get("tenant_id", "")
+                if scope is not None and existing and existing != data.get("tenant_id", ""):
+                    return {"status": "ERROR", "message": "Scoped DPA port tenants cannot be reassigned"}
+                if scope is not None and (scope["phase"] != "active" or pid in scope["bindings"]):
+                    if existing == data.get("tenant_id", ""):
+                        return {"status": "SUCCESS", "port_id": pid, "tenant_id": data.get("tenant_id", "")}
+                    return {"status": "ERROR", "message": "A bound DPA port cannot be reassigned"}
+                return await asyncio.to_thread(self._dpa_set_tenant, pid, data.get("tenant_id", ""),
+                                               scope is not None)
 
         # Replace the auto-identify credential list.
         if cmd == "CONSOLE_SET_CREDENTIALS":
@@ -544,6 +569,10 @@ class ConsoleSpoke(BaseSpoke):
         if cmd == "CONSOLE_SET_DPA":
             # Runtime DPA knob (Console page → Direct Port Access). Persisted on
             # this host so it survives agent restarts; applied immediately.
+            if self._dpa_scoped_state() is not None:
+                if (data or {}).get("enabled") is not False:
+                    return {"status": "ERROR", "message": "Use scoped DPA to change this configuration"}
+                data = {"enabled": False}
             task = asyncio.create_task(self._dpa_update(data or {}))
             self._dpa_updates.add(task)
             task.add_done_callback(self._dpa_update_done)
@@ -552,7 +581,27 @@ class ConsoleSpoke(BaseSpoke):
         # Set one port's DPA options.
         if cmd == "CONSOLE_SET_DPA_PORT":
             # Per-serial-port TCP port override (null/"" clears → auto-assign).
+            if self._dpa_scoped_state() is not None:
+                return {"status": "ERROR", "message": "Use scoped DPA to change port assignments"}
             return await self._dpa_set_port(data or {})
+
+        if cmd == "CONSOLE_BIND_SCOPED_DPA":
+            task = asyncio.create_task(self._dpa_bind_scoped(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
+
+        if cmd == "CONSOLE_UNBIND_SCOPED_DPA":
+            task = asyncio.create_task(self._dpa_unbind_scoped(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
+
+        if cmd == "CONSOLE_REVOKE_SCOPED_DPA":
+            task = asyncio.create_task(self._dpa_revoke_scoped(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
 
         # Run an identify now on a free port.
         if cmd == "CONSOLE_AUTOPROBE":
@@ -705,7 +754,10 @@ class ConsoleSpoke(BaseSpoke):
             if not sid:
                 return {"status": "ERROR", "message": "session_id is required"}
             # Take over; tell the hub who lost it.
-            prev = self.sessions.takeover(sid)
+            try:
+                prev = self.sessions.takeover(sid)
+            except RuntimeError as exc:
+                return {"status": "ERROR", "message": str(exc)}
             if prev and self.control_plane is not None:
                 try:
                     await self.control_plane.send_to_hub("CONSOLE_DOWNGRADED", {"session_id": prev})
@@ -716,7 +768,7 @@ class ConsoleSpoke(BaseSpoke):
         # Send a serial break.
         if cmd == "CONSOLE_SEND_BREAK":
             sid = data.get("session_id")
-            ok = self.sessions.send_break(sid) if sid else False
+            ok = await asyncio.to_thread(self.sessions.send_break, sid) if sid else False
             return {"status": "SUCCESS" if ok else "ERROR", "sent": ok}
 
         # Resize is a no-op for serial.
@@ -1169,11 +1221,13 @@ class ConsoleSpoke(BaseSpoke):
                 old = self.store.get(old_pid)
                 if old.get("alias") and not self.store.get(port_id).get("alias"):
                     fields["alias"] = old["alias"]
-                if old.get("tenant_id") and not self.store.get(port_id).get("tenant_id"):
+                if (self._dpa_scoped_state() is None and old.get("tenant_id")
+                        and not self.store.get(port_id).get("tenant_id")):
                     fields["tenant_id"] = old["tenant_id"]
                 # Start the old record's wait; _retire_orphans deletes it once the port has
                 # stayed missing for _ORPHAN_GRACE_S (and forgets it if the port comes back).
-                if old_pid not in self._absent_since:
+                scope = self._dpa_scoped_state()
+                if old_pid not in self._absent_since and (scope is None or old_pid not in scope["bindings"]):
                     self._absent_since[old_pid] = time.monotonic()
                     logger.info("console: device %s reappeared on port %s (was %s) — carried "
                                 "alias/tenant forward, the old port record goes if it stays "
@@ -1192,7 +1246,8 @@ class ConsoleSpoke(BaseSpoke):
                 if cached:
                     if cached.get("alias") and not self.store.get(port_id).get("alias"):
                         fields["alias"] = cached["alias"]
-                    if cached.get("tenant_id") and not self.store.get(port_id).get("tenant_id"):
+                    if (self._dpa_scoped_state() is None and cached.get("tenant_id")
+                            and not self.store.get(port_id).get("tenant_id")):
                         fields["tenant_id"] = cached["tenant_id"]
                     # Backfill the profile itself (name/type/model…) the probe
                     # didn't re-learn this time — gap-fill only, never override.
@@ -1569,6 +1624,83 @@ class ConsoleSpoke(BaseSpoke):
         self._monitor_task = loop.create_task(self._monitor_loop())
 
     # ── Direct Port Access (reverse Telnet terminal-server) ───────────────────
+    def _dpa_set_tenant(self, port_id, tenant, verify):
+        """Persist an unbound port's owner and confirm it for scoped DPA."""
+        previous = self.store.get(port_id).get("tenant_id", "")
+        self.store.update(port_id, tenant_id=tenant)
+        if verify:
+            try:
+                saved = json.loads(self.store.path.read_text())
+                if saved.get(port_id, {}).get("tenant_id") != tenant:
+                    raise ValueError("tenant was not persisted")
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                self.store.update(port_id, tenant_id=previous)
+                logger.warning("console: could not persist port tenant: %s", type(exc).__name__)
+                return {"status": "ERROR", "message": "Could not persist port tenant"}
+        return {"status": "SUCCESS", "port_id": port_id, "tenant_id": tenant}
+
+    def _dpa_scoped_state(self):
+        """Return scoped authorization state; a missing required file is quarantined."""
+        if self._dpa_scope_store is None:
+            self._dpa_scope_store = ScopedDpaStore(self.store.path.parent / "dpa-scoped.json")
+        state = self._dpa_scope_store.snapshot()
+        if state is None and self._dpa_cfg.effective().get("scoped_required"):
+            return {"phase": "quarantined", "bindings": {}, "credentials": {}}
+        return state
+
+    def _dpa_scoped_auth(self, port_id):
+        """Return only the current binding's password hash, never global credentials."""
+        state = self._dpa_scoped_state()
+        if not state or state["phase"] != "active":
+            return {}
+        binding = state["bindings"].get(port_id) or {}
+        credential = state["credentials"].get(binding.get("tenant")) or {}
+        return {"password_hash": credential.get("password_hash", "")}
+
+    async def _dpa_scoped_device(self, port_id, generation):
+        """Resolve the same confirmed hardware under the same authorization generation."""
+        state = self._dpa_scoped_state()
+        if not state or state["phase"] != "active" or state["generation"] != generation:
+            return None
+        binding = state["bindings"].get(port_id)
+        if not binding or self.store.get(port_id).get("tenant_id") != binding["tenant"]:
+            return None
+        ports = await self._enumerate_ports()
+        hardware = confirmed_hardware(ports, port_id)
+        state = self._dpa_scoped_state()
+        if (not state or state["phase"] != "active" or state["generation"] != generation
+                or not hardware or hardware[0] != binding["hardware"]
+                or self.store.get(port_id).get("tenant_id") != binding["tenant"]):
+            return None
+        return hardware[1]
+
+    async def _dpa_scoped_opened(self, session_id, port_id, generation):
+        """Check the opened serial handle before allowing any scoped traffic."""
+        state = self._dpa_scoped_state()
+        if not state or state["phase"] != "active" or state["generation"] != generation:
+            return False
+        binding = state["bindings"].get(port_id)
+        channel = self.sessions._channels.get(port_id)
+        if (not binding or not channel or self.sessions._session_port.get(session_id) != port_id
+                or self.store.get(port_id).get("tenant_id") != binding["tenant"]):
+            return False
+        def verify():
+            """Hold a duplicate handle while the worker checks the serial device."""
+            fd = os.dup(channel.ser.fileno())
+            try:
+                return confirmed_open_hardware(fd, channel.dev, binding["hardware"])
+            finally:
+                os.close(fd)
+
+        try:
+            valid = await asyncio.to_thread(verify)
+        except (OSError, ValueError, AttributeError):
+            return False
+        current = self._dpa_scoped_state()
+        return bool(valid and current and current["phase"] == "active"
+                    and current["generation"] == generation
+                    and self.store.get(port_id).get("tenant_id") == binding["tenant"])
+
     def _register_local_sink(self, session_id: str, cb) -> None:
         """Send a local DPA session's serial output to the given callback."""
         self._local_sinks[session_id] = cb
@@ -1644,8 +1776,20 @@ class ConsoleSpoke(BaseSpoke):
         """Return the public DPA config plus runtime listener status."""
         # Build config and runtime sections.
         st = self._dpa_ssh_status
+        scope = self._dpa_scoped_state()
+        public_scope = None
+        if scope is not None:
+            public_scope = {
+                "generation": scope.get("generation"),
+                "phase": scope["phase"],
+                "bindings": {pid: {"tenant_id": binding["tenant"],
+                                    "vault_credential": scope["credentials"][binding["tenant"]]["vault_credential"]}
+                             for pid, binding in scope["bindings"].items()},
+            }
         return {
             "config": self._dpa_cfg.public(),
+            "scoped_supported": True,
+            "scoped": public_scope,
             "runtime": {
                 "ssh_available": st.get("available"),
                 "ssh_error": st.get("error"),
@@ -1666,6 +1810,10 @@ class ConsoleSpoke(BaseSpoke):
             allow: allowed client networks.
             loop: event loop for the listeners.
         """
+        scope = self._dpa_scoped_state()
+        generation = scope["generation"] if scope and scope["phase"] == "active" else None
+        validate = (lambda pid: self._dpa_scoped_device(pid, generation)) if generation is not None else None
+        opened = (lambda sid, pid: self._dpa_scoped_opened(sid, pid, generation)) if generation is not None else None
         return DpaManager(
             store=self.store,
             enumerate_ports=self._dpa_ports,
@@ -1681,6 +1829,8 @@ class ConsoleSpoke(BaseSpoke):
             allow=allow, loop=loop,
             proto=proto, store_key="dpa_ssh_port" if proto == "ssh" else "dpa_port",
             active_bridges=self._dpa_bridges,
+            validate_session=validate,
+            validate_opened=opened,
         )
 
     def _dpa_send_break(self, sid: str) -> None:
@@ -1702,9 +1852,36 @@ class ConsoleSpoke(BaseSpoke):
             error = task.exception()
             logger.error("console DPA update failed", exc_info=(type(error), error, error.__traceback__))
 
+    async def _dpa_quarantine_locked(self, generation, legacy_hash=""):
+        """Stop listeners even if the quarantine rename succeeded but fsync failed."""
+        try:
+            revision = await asyncio.to_thread(self._dpa_scope_store.quarantine, generation, legacy_hash)
+        except OSError:
+            state = self._dpa_scope_store.snapshot()
+            if state is not None and state["phase"] == "quarantined":
+                await self._dpa_apply_locked()
+            raise
+        await self._dpa_apply_locked()
+        return revision
+
     async def _dpa_update(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Persist and apply one update while holding the lock across both steps."""
         async with self._dpa_lock():
+            scope = self._dpa_scoped_state()
+            if scope is not None:
+                if data.get("enabled") is not False:
+                    return {"status": "ERROR", "message": "Use scoped DPA to change this configuration"}
+                data = {"enabled": False}
+                if scope["phase"] == "active":
+                    try:
+                        await self._dpa_quarantine_locked(scope["generation"])
+                    except (ScopedDpaError, OSError, DpaShutdownError) as exc:
+                        return {"status": "ERROR", "message": f"Could not suspend scoped DPA: {exc}"}
+                else:
+                    try:
+                        await self._dpa_apply_locked()
+                    except DpaShutdownError as exc:
+                        return {"status": "ERROR", "message": str(exc)}
             ok, err = await asyncio.to_thread(self._dpa_cfg.update, data)
             if not ok:
                 return {"status": "ERROR", "message": err}
@@ -1715,6 +1892,94 @@ class ConsoleSpoke(BaseSpoke):
                 logger.exception("console: DPA shutdown incomplete")
                 return {"status": "ERROR", "message": str(exc)}
             self._ensure_dpa_task()
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_bind_scoped(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Quarantine, revoke, and bind a port to its tenant's Vault password."""
+        port_id, tenant = data.get("port_id"), data.get("tenant_id")
+        if (not isinstance(port_id, str) or not port_id.strip()
+                or not isinstance(tenant, str) or not tenant.strip()):
+            return {"status": "ERROR", "message": "A port and tenant are required"}
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if state is not None and "generation" not in state:
+                return {"status": "ERROR", "message": "Scoped DPA state is missing"}
+            current = state["generation"] if state else None
+            if data.get("expected_generation") != current:
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            ports = await self._enumerate_ports()
+            hardware = confirmed_hardware(ports, port_id)
+            if not hardware:
+                return {"status": "ERROR", "message": "Port hardware is missing or ambiguous"}
+            if self.store.get(port_id).get("tenant_id") != tenant:
+                return {"status": "ERROR", "message": "Confirm the port's tenant before configuring DPA"}
+            try:
+                legacy_hash = self._dpa_cfg.effective().get("password_hash", "") if state is None else ""
+                await asyncio.to_thread(self._dpa_scope_store.validate_binding, port_id, hardware[0], tenant,
+                                        data.get("vault_credential"), data.get("password"), legacy_hash)
+                generation = await self._dpa_quarantine_locked(current, legacy_hash)
+                fresh = confirmed_hardware(await self._enumerate_ports(), port_id)
+                if (not fresh or fresh[0] != hardware[0]
+                        or self.store.get(port_id).get("tenant_id") != tenant):
+                    raise ScopedDpaError("Port hardware or tenant changed; retry")
+                config = data.get("config") or {}
+                if not isinstance(config, dict):
+                    raise ScopedDpaError("Invalid scoped DPA settings")
+                config = {k: v for k, v in config.items()
+                          if k in ("enabled", "ssh_bind", "ssh_base", "allow", "advertise_host")}
+                config.update(enabled=True, ssh_enabled=True)
+                ok, error = await asyncio.to_thread(self._dpa_cfg.update, config, scoped=True)
+                if not ok:
+                    raise ScopedDpaError(error)
+                await asyncio.to_thread(self._dpa_scope_store.bind, generation, port_id, hardware[0], tenant,
+                                        data.get("vault_credential"), data.get("password"))
+                await self._dpa_apply_locked()
+                self._ensure_dpa_task()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: scoped DPA update failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_unbind_scoped(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Revoke all sessions before removing a tenant port binding."""
+        port_id = data.get("port_id")
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if not state or "generation" not in state or data.get("expected_generation") != state["generation"]:
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            if not isinstance(port_id, str) or port_id not in state["bindings"]:
+                return {"status": "ERROR", "message": "Port is not bound"}
+            try:
+                generation = await self._dpa_quarantine_locked(state["generation"])
+                await asyncio.to_thread(self._dpa_scope_store.unbind, generation, port_id)
+                await self._dpa_apply_locked()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: scoped DPA removal failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
+    async def _dpa_revoke_scoped(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Fence old commands even when a timed-out bind never created a binding."""
+        tenants = data.get("tenants")
+        if (not isinstance(tenants, list) or not tenants or any(
+                not isinstance(tenant, str) or not tenant.strip() for tenant in tenants)):
+            return {"status": "ERROR", "message": "A tenant list is required"}
+        async with self._dpa_lock():
+            state = self._dpa_scoped_state()
+            if state is not None and "generation" not in state:
+                return {"status": "ERROR", "message": "Scoped DPA state is missing"}
+            current = state["generation"] if state else None
+            if data.get("expected_generation") != current:
+                return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
+            resume = bool(state and state["phase"] == "active")
+            try:
+                legacy_hash = self._dpa_cfg.effective().get("password_hash", "") if state is None else ""
+                generation = await self._dpa_quarantine_locked(current, legacy_hash)
+                await asyncio.to_thread(self._dpa_scope_store.revoke, generation, tenants, resume=resume)
+                await self._dpa_apply_locked()
+            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                logger.warning("console: scoped DPA revocation failed: %s", exc)
+                return {"status": "ERROR", "message": str(exc)}
             return {"status": "SUCCESS", **self._dpa_describe()}
 
     async def _dpa_apply(self) -> None:
@@ -1772,22 +2037,36 @@ class ConsoleSpoke(BaseSpoke):
         loop = asyncio.get_running_loop()
         self._loop = self._loop or loop
         cfg = self._dpa_cfg.effective()
+        scoped = self._dpa_scoped_state()
         managers = [mgr for mgr in (self._dpa, self._dpa_ssh) if mgr is not None]
         for mgr in managers:
             mgr.begin_stop()
-        if not cfg["enabled"]:
+        if not cfg["enabled"] or (scoped is not None and scoped["phase"] != "active"):
             self._dpa_revocation_pending = True
         try:
             if self._dpa_revocation_pending:
+                if scoped is not None:
+                    for channel in list(self.sessions._channels.values()):
+                        channel.fence_output()
+                        self._dpa_fenced_channels.add(channel)
+                    idle = await asyncio.gather(*(
+                        asyncio.to_thread(channel.wait_output_idle, _DPA_SHUTDOWN_TIMEOUT)
+                        for channel in self._dpa_fenced_channels
+                    ))
+                    if not all(idle):
+                        raise DpaShutdownError("Serial output did not stop; DPA remains suspended")
                 await self._close_dpa_clients()
                 self._dpa_revocation_pending = False
+                for channel in self._dpa_fenced_channels:
+                    channel.resume_output()
+                self._dpa_fenced_channels.clear()
         finally:
             try:
                 await asyncio.gather(*(mgr.stop() for mgr in managers))
             finally:
                 self._dpa = self._dpa_ssh = None
         # Stop here when DPA is off.
-        if not cfg["enabled"]:
+        if not cfg["enabled"] or (scoped is not None and scoped["phase"] != "active"):
             logger.info("console: Direct Port Access disabled")
             return
         # Detect the host to advertise if none is set.
@@ -1795,7 +2074,7 @@ class ConsoleSpoke(BaseSpoke):
             self._dpa_advertise_auto = await asyncio.to_thread(
                 detect_advertise_host, self._dpa_hub_url())
         # Telnet manager.
-        if cfg["telnet_enabled"]:
+        if cfg["telnet_enabled"] and scoped is None:
             self._dpa = self._dpa_manager(proto="telnet", bind=cfg["telnet_bind"],
                                           base=cfg["telnet_base"], allow=cfg["allow"], loop=loop)
         # SSH manager: needs the SSH library and a host key.
@@ -1815,7 +2094,8 @@ class ConsoleSpoke(BaseSpoke):
                                             base=cfg["ssh_base"], allow=cfg["allow"], loop=loop)
                     mgr.listen = dpa_ssh.make_listen(
                         mgr, mod, key, auth=self._dpa_cfg.effective,
-                        send_break=self._dpa_send_break, connections=self._dpa_connections)
+                        send_break=self._dpa_send_break, connections=self._dpa_connections,
+                        port_auth=self._dpa_scoped_auth if scoped is not None else None)
                     self._dpa_ssh = mgr
             else:
                 logger.warning("console: DPA SSH unavailable: %s", err)
@@ -1858,6 +2138,8 @@ class ConsoleSpoke(BaseSpoke):
                 return {"status": "ERROR", "message": "port must be an integer"}
         # Under the lock: pick the manager and store key.
         async with self._dpa_lock():
+            if self._dpa_scoped_state() is not None:
+                return {"status": "ERROR", "message": "Use scoped DPA to change port assignments"}
             mgr = self._dpa_ssh if proto == "ssh" else self._dpa
             key = "dpa_ssh_port_override" if proto == "ssh" else "dpa_port_override"
             # Check the port is valid and not used by the other transport.

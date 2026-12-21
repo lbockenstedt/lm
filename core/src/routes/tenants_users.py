@@ -2,6 +2,7 @@
 import copy
 
 import api_tokens
+import console_dpa_guard
 # secrets makes the random tickets that fence a Global Admin's tenant switch.
 import secrets
 # node_name gives the human-readable name of a spoke/node.
@@ -521,6 +522,15 @@ def register(app, hub, ctx):
 
     @app.delete("/setup/tenants/{tenant_id}")
     async def delete_tenant(tenant_id: str, request: Request):
+        """Serialize tenant deletion with shared-console DPA binding changes."""
+        try:
+            guard = console_dpa_guard.guard_for(app.state.hub)
+            async with guard.lock:
+                return await _delete_tenant(tenant_id, request, guard)
+        except console_dpa_guard.ConsoleDpaGuardError as exc:
+            raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
+
+    async def _delete_tenant(tenant_id: str, request: Request, guard):
         """Remove a tenant's registry record + detach it from every user.
 
         Global-Admin-only (the whole ``/setup`` prefix is admin-gated by the
@@ -550,6 +560,8 @@ def register(app, hub, ctx):
         # The tenant must exist.
         if clean is None or hub.state.get_tenant(clean) is None:
             raise HTTPException(status_code=404, detail=f"Tenant {(tenant_id or '').strip()} not found")
+        if guard.consoles(clean):
+            raise HTTPException(status_code=409, detail="Revoke this tenant's shared DPA bindings before deletion")
 
         # Refuse while any spoke is still bound to this tenant — deleting would
         # orphan the binding. A tag in another case is bound to it too (the
@@ -582,6 +594,8 @@ def register(app, hub, ctx):
             current = set(map(str, hub.state.tenant_state.get("tenants", {}) or {}))
             if clean not in current or hub.state.get_tenant(clean) is None:
                 raise HTTPException(status_code=409, detail="Tenant changed; retry")
+            if guard.consoles(clean):
+                raise HTTPException(status_code=409, detail="Tenant still has shared DPA bindings")
             remaining_now = (current - {clean}) | {"default"}
             current_meta = hub.state.system_state.get("module_metadata", {}) or {}
             if any(isinstance(m, dict) and str(m.get("tenant_id") or "").strip()

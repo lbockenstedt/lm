@@ -28,6 +28,8 @@ import time
 import uuid as _uuid
 from collections import deque
 
+import pytest
+
 # conftest puts core/src on sys.path so `main` / `security.*` / `state.*` import
 # flat. control_plane.py uses relative imports (``from ..security.signer``) that
 # only resolve when it is imported as ``core.src.messaging.control_plane`` — so
@@ -177,6 +179,41 @@ def _events_of(hub, sid, kind):
 
 def reconcile(hub, new_id, install_uuid, hostname, **kw):
     return main.LabManagerHub._reconcile_spoke_identity(hub, new_id, install_uuid, hostname, **kw)
+
+
+def test_scoped_dpa_blocks_identity_migration_and_preserves_alias(tmp_path):
+    """A guid arm cannot hide existing or pending shared DPA ownership."""
+    import console_dpa_guard
+    hub = _ReconcileHub(_fresh_state(tmp_path), _make_km())
+    guard = console_dpa_guard.guard_for(hub)
+    guard.remember("console-name", "tenant-a")
+    hub._arm_guid_primary("console-name", "console-guid")
+    assert "console-name" not in hub.spoke_id_alias
+    assert hub._primary_key("console-name") == "console-name"
+    assert guard.tenants("console-name") == ["tenant-a"]
+    guard.forget("console-name", "tenant-a")
+    guard.reserve("console-name", "tenant-a")
+    with pytest.raises(ValueError, match="Revoke shared DPA"):
+        hub._migrate_spoke_identity("console-name", "console-guid")
+    guard.release("console-name", "tenant-a")
+    hub._arm_guid_primary("console-name", "console-guid")
+    assert hub.spoke_id_alias["console-name"] == "console-guid"
+
+
+def test_scoped_dpa_console_reconnects_until_ownership_is_revoked(tmp_path):
+    """The deferred guid arm must not strand the console needed for recovery."""
+    import console_dpa_guard
+    hub = _ReconcileHub(_fresh_state(tmp_path), _make_km())
+    hub.install_uuid_index["console-guid"] = "console-name"
+    guard = console_dpa_guard.guard_for(hub)
+    guard.remember("console-name", "tenant-a")
+    for _ in range(2):
+        reconcile(hub, "console-name", "console-guid", "console-host")
+        assert hub._primary_key("console-name") == "console-name"
+        assert hub.install_uuid_index["console-guid"] == "console-name"
+    guard.forget("console-name", "tenant-a")
+    reconcile(hub, "console-name", "console-guid", "console-host")
+    assert hub._primary_key("console-name") == "console-guid"
 
 
 # ── Phase 1: BaseControlPlane._ensure_install_uuid ───────────────────────────

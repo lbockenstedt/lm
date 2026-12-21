@@ -224,6 +224,7 @@ def enumerate_ports() -> List[Dict[str, Any]]:
                 "serial": sn or "",
                 "vid": f"{vid:04x}" if vid is not None else "",
                 "pid": f"{pid:04x}" if pid is not None else "",
+                "location": str(loc or ""),
             })
 
     # On-board UARTs frequently aren't reported by comports(); add real ttys.
@@ -945,6 +946,8 @@ class PortChannel:
         # Outgoing paste buffer, its lock, wake-up event and writer thread.
         self._outbuf = bytearray()
         self._outlock = threading.Lock()
+        self._sendlock = threading.Lock()
+        self._output_fenced = False
         self._outwake = threading.Event()
         self._writer_thread: Optional[threading.Thread] = None
         # Pacing settings from the port settings or class defaults.
@@ -1038,28 +1041,25 @@ class PortChannel:
                 return
             # Drain the buffer slice by slice.
             while True:
-                with self._outlock:
-                    # Empty: clear the wake flag and go back to waiting.
-                    if not self._outbuf:
-                        self._outwake.clear()
-                        break
-                    # Cut at the next newline when it fits in a chunk, else a full chunk.
-                    nl = self._outbuf.find(b"\n")
-                    if nl != -1 and nl + 1 <= self._pace_chunk:
-                        cut = nl + 1
-                    else:
-                        cut = min(self._pace_chunk, len(self._outbuf))
-                    chunk = bytes(self._outbuf[:cut])
-                    del self._outbuf[:cut]
-                # Write it; on failure drop the rest of the paste.
-                try:
-                    self.ser.write(chunk)
-                    self.ser.flush()
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("paced write to %s failed: %s", self.port_id, e)
+                with self._sendlock:
                     with self._outlock:
-                        self._outbuf.clear()
-                    break
+                        # The send lock keeps a dequeued chunk visible to a revocation barrier.
+                        if not self._outbuf or self._output_fenced:
+                            self._outwake.clear()
+                            break
+                        nl = self._outbuf.find(b"\n")
+                        cut = nl + 1 if nl != -1 and nl + 1 <= self._pace_chunk else min(
+                            self._pace_chunk, len(self._outbuf))
+                        chunk = bytes(self._outbuf[:cut])
+                        del self._outbuf[:cut]
+                    try:
+                        self.ser.write(chunk)
+                        self.ser.flush()
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("paced write to %s failed: %s", self.port_id, e)
+                        with self._outlock:
+                            self._outbuf.clear()
+                        break
                 # Pause after a line, or per chunk if configured.
                 if chunk.endswith(b"\n") and self._pace_line:
                     time.sleep(self._pace_line)
@@ -1068,13 +1068,12 @@ class PortChannel:
 
     def attach(self, session_id: str, writable: bool) -> bool:
         """Attach a session. Returns True if it got the writer lock."""
-        # Add the session.
-        self.sessions.add(session_id)
-        # Read-only sessions never get the writer lock.
-        if not writable:
-            return False
-        # Take the writer lock if it is free.
         with self._outlock:
+            if self._output_fenced:
+                raise RuntimeError("serial output is temporarily suspended")
+            self.sessions.add(session_id)
+            if not writable:
+                return False
             if self.writer is None:
                 self.writer = session_id
                 return True
@@ -1087,6 +1086,8 @@ class PortChannel:
         writer or ``session_id`` already held it."""
         # Swap the writer under the lock.
         with self._outlock:
+            if self._output_fenced:
+                raise RuntimeError("serial output is temporarily suspended")
             prev = self.writer
             if prev == session_id:
                 return None
@@ -1133,7 +1134,7 @@ class PortChannel:
             # session that stopped being the writer a moment ago — closing the
             # exact TOCTOU window a departed writer's in-flight write could
             # otherwise re-introduce a stale last_user_write_at through.
-            if self.writer != session_id:
+            if self._output_fenced or self.writer != session_id:
                 return False
             if len(self._outbuf) + len(data) > self.OUTBUF_MAX:
                 logger.warning("outbound buffer full on %s; dropping %d bytes",
@@ -1145,6 +1146,24 @@ class PortChannel:
         # Wake the writer thread.
         self._outwake.set()
         return True
+
+    def fence_output(self) -> None:
+        """Stop new output and discard bytes queued before a DPA revocation."""
+        with self._outlock:
+            self._output_fenced = True
+            self._outbuf.clear()
+
+    def wait_output_idle(self, timeout: float) -> bool:
+        """Wait for any previously dequeued output or break to finish."""
+        if not self._sendlock.acquire(timeout=timeout):
+            return False
+        self._sendlock.release()
+        return True
+
+    def resume_output(self) -> None:
+        """Permit the current tenant's remaining sessions to write again."""
+        with self._outlock:
+            self._output_fenced = False
 
     def pending_out(self) -> int:
         """Bytes still queued to be paced out (how far behind a big paste is)."""
@@ -1189,15 +1208,16 @@ class PortChannel:
     def send_break(self, session_id: str) -> bool:
         """Send a serial break if this session is the writer; return True on success."""
         # Only the writer may send a break.
-        if self.writer != session_id or serial is None:
-            return False
-        # Send a 0.25s break; failures are logged.
-        try:
-            self.ser.send_break(duration=0.25)
-            return True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("break on %s failed: %s", self.port_id, e)
-            return False
+        with self._sendlock:
+            with self._outlock:
+                if self._output_fenced or self.writer != session_id or serial is None:
+                    return False
+            try:
+                self.ser.send_break(duration=0.25)
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning("break on %s failed: %s", self.port_id, e)
+                return False
 
     def close(self) -> None:
         """Stop the threads, save telemetry and close the serial port."""

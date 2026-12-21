@@ -4661,6 +4661,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         same_owner = _access.same_tenant(old, tenant_id)
         if not same_owner:
             spoke_pk = self._primary_key(spoke_id)
+            import console_dpa_guard
+            if console_dpa_guard.guard_for(self).tenants(spoke_pk):
+                raise ValueError("Revoke shared DPA bindings before changing the console tenant")
             configs = self.state.system_state.get("agent_config", {}) or {}
             for entry in configs.values():
                 remote = (entry.get("remote_usb") or {}) if isinstance(entry, dict) else {}
@@ -11069,6 +11072,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # the whole loop.
         import access as _access
         import api_tokens
+        import console_dpa_guard
         groups = data.get("groups", []) or []
         seen = {(_access.TENANT_GROUP_PREFIX + str(g.get("slug") or "").strip()).casefold()
                 for g in groups if str(g.get("slug") or "").strip()}
@@ -11078,6 +11082,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             tenants = self.state.tenant_state.get("tenants", {}) or {}
             pruned_ids = [str(tid) for tid, cfg in tenants.items()
                           if cfg.get("is_tenant_group")
+                          and not guard.consoles(str(tid))
                           and str(tid).strip().casefold() not in seen]
             remaining = set(map(str, tenants)) | {"default"}
             users = self.state.system_state.get("users", {}) or {}
@@ -11086,7 +11091,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                                for tid in pruned_ids for grant in (user.get("tenants") or []))]
             return affected, pruned_ids
 
-        async with api_tokens.principal_change(self, targets=targets):
+        guard = console_dpa_guard.guard_for(self)
+        async with guard.lock, api_tokens.principal_change(self, targets=targets):
             with self.state.batch_tenant_writes():
                 for g in groups:
                     gslug = str(g.get("slug") or "").strip()
@@ -11115,6 +11121,9 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             pruned = False
             for tid, cfg in list(self.state.tenant_state.get("tenants", {}).items()):
                 if cfg.get("is_tenant_group") and str(tid).strip().casefold() not in seen:
+                    if guard.consoles(str(tid)):
+                        logger.warning("Tenant sync: keeping %s while shared DPA bindings remain", tid)
+                        continue
                     for user_id in self.state.delete_tenant(tid) or []:
                         if api_tokens._durable_enabled:
                             _invalidate_user_sessions(self, user_id, _skip_api_tokens=True)

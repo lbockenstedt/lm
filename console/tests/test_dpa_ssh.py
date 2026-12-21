@@ -36,7 +36,7 @@ class _Sessions:
         return True
 
 
-async def _start(tmp_path, auth, allow=None):
+async def _start(tmp_path, auth, allow=None, port_id="p1", port_auth=None):
     s = _Sessions()
 
     class _Store:
@@ -54,7 +54,7 @@ async def _start(tmp_path, auth, allow=None):
 
     port = _free_port()
     mgr = dpa.DpaManager(
-        store=_Store(), enumerate_ports=lambda: [{"port_id": "p1"}],
+        store=_Store(), enumerate_ports=lambda: [{"port_id": port_id}],
         open_session=s.open, write_session=s.write, close_session=s.closed.append,
         register_sink=lambda sid, cb: s.sinks.__setitem__(sid, cb),
         unregister_sink=lambda sid: s.sinks.pop(sid, None),
@@ -63,9 +63,9 @@ async def _start(tmp_path, auth, allow=None):
         store_key="dpa_ssh_port")
     key = dpa_ssh.load_or_create_host_key(asyncssh, tmp_path / "hostkey")
     mgr.listen = dpa_ssh.make_listen(mgr, asyncssh, key, auth=lambda: auth,
-                                     send_break=s.breaks.append)
+                                     send_break=s.breaks.append, port_auth=port_auth)
     await mgr.reconcile()
-    assert mgr.assignment("p1") == port
+    assert mgr.assignment(port_id) == port
     return mgr, s, port
 
 
@@ -158,6 +158,39 @@ def test_no_credentials_configured_means_no_login(tmp_path):
                 await _session(port, password="anything")
         finally:
             await mgr.stop()
+
+    asyncio.new_event_loop().run_until_complete(run())
+
+
+def test_per_port_auth_never_falls_back_to_console_credentials(tmp_path):
+    """A port accepts only its own password, never a global password or key."""
+    async def run():
+        credentials = {
+            "p1": {"password_hash": dpa_ssh.hash_password("password-a")},
+            "p2": {"password_hash": dpa_ssh.hash_password("password-b")},
+        }
+        global_key = asyncssh.generate_private_key("ssh-ed25519")
+        global_auth = {"password_hash": dpa_ssh.hash_password("global-password"),
+                       "authorized_keys": global_key.export_public_key().decode()}
+        one, _, port_one = await _start(tmp_path, global_auth, port_id="p1", port_auth=credentials.get)
+        two, _, port_two = await _start(tmp_path, global_auth, port_id="p2", port_auth=credentials.get)
+        try:
+            for port, password in ((port_one, "password-a"), (port_two, "password-b")):
+                conn, proc = await _session(port, password=password)
+                await _read_until(proc, b"DPA connected")
+                conn.close()
+            for port, password in ((port_one, "password-b"), (port_two, "password-a"),
+                                   (port_one, "global-password")):
+                with pytest.raises(asyncssh.PermissionDenied):
+                    await _session(port, password=password)
+            with pytest.raises(asyncssh.PermissionDenied):
+                await _session(port_one, client_keys=[global_key])
+            del credentials["p1"]
+            with pytest.raises(asyncssh.PermissionDenied):
+                await _session(port_one, password="global-password")
+        finally:
+            await one.stop()
+            await two.stop()
 
     asyncio.new_event_loop().run_until_complete(run())
 

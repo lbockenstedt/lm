@@ -257,13 +257,14 @@ def test_admin_reenroll_replaces_a_rejected_presented_cert(ca, mtls_on):
         ("enroll", "reenroll:cert-identity-mismatch")
 
 
-def test_identity_migration_carries_mtls_records():
+def test_identity_migration_carries_mtls_records(tmp_path):
     from hub_identity import HubIdentityMixin
     ss = {"mtls_client_certs": {"old": {"serial": "aa"}}, "mtls_bound": {"old": {}},
           "mtls_enroll": {"old": {"attempts": 1}}}
     km = types.SimpleNamespace(rename_spoke_keys=lambda a, b: None)
     h = types.SimpleNamespace(
-        state=types.SimpleNamespace(system_state=ss, rename_module=lambda a, b: None,
+        state=types.SimpleNamespace(system_state=ss, system_path=str(tmp_path / "system.json"),
+                                    rename_module=lambda a, b: None,
                                     _mark_dirty=lambda: None),
         spoke_module_types={}, spoke_versions={}, spoke_telemetry={}, spoke_events={},
         spoke_recovery={}, rate_limiters={}, active_connections={},

@@ -8,6 +8,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import dpa  # noqa: E402
@@ -196,6 +198,36 @@ def test_bridge_client_to_serial_and_serial_to_client():
     asyncio.new_event_loop().run_until_complete(run())
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_bridge_closes_session_when_opened_identity_is_unverified(cancel):
+    """Unverified or interrupted serial opens never attach a client."""
+    async def run():
+        sessions = _FakeSessions()
+        writer = _FakeWriter()
+        manager, sinks = _make_manager(sessions, [])
+        entered = asyncio.Event()
+
+        async def verify(_sid, _port):
+            entered.set()
+            if cancel:
+                await asyncio.Future()
+            return False
+
+        manager.validate_opened = verify
+        task = asyncio.create_task(manager.bridge(_FakeReader([b"secret"]), writer, "p1"))
+        await entered.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        assert sessions.closed == [sessions.opened[0]]
+        assert not sessions.writes and not sinks and writer.closed
+
+    asyncio.run(run())
+
+
 def test_bridge_readonly_client_cannot_write():
     async def run():
         sessions = _FakeSessions(writable=False)  # another session holds the writer
@@ -216,6 +248,43 @@ def test_bridge_readonly_client_cannot_write():
         assert b"read-only" in bytes(writer.buf)
 
     asyncio.new_event_loop().run_until_complete(run())
+
+
+@pytest.mark.parametrize("direction", ["client", "serial"])
+def test_bridge_stops_both_directions_when_binding_changes(direction):
+    """No bytes cross a bridge once its hardware or tenant binding is invalid."""
+    async def run():
+        sessions = _FakeSessions()
+        mgr, sinks = _make_manager(sessions, [])
+        incoming = asyncio.Queue()
+        authorized = True
+
+        class Reader:
+            async def read(self, size):
+                return await incoming.get()
+
+        async def validate(port_id):
+            return "/dev/ttyUSB0" if authorized else None
+
+        mgr.validate_session = validate
+        writer = _FakeWriter()
+        task = asyncio.create_task(mgr.bridge(Reader(), writer, "p1", telnet=False))
+        for _ in range(100):
+            if sinks:
+                break
+            await asyncio.sleep(0.001)
+        assert sinks
+        authorized = False
+        if direction == "client":
+            await incoming.put(b"blocked-client")
+        else:
+            next(iter(sinks.values()))(b"blocked-serial")
+        await asyncio.wait_for(task, 5)
+        assert not sessions.writes
+        assert b"blocked-serial" not in writer.buf
+        assert sessions.closed and writer.closed
+
+    asyncio.run(run())
 
 
 def test_bridge_cancellation_during_banner_releases_session():

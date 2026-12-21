@@ -325,7 +325,8 @@ def make_server_class(asyncssh_mod):
 
 
 def make_listen(manager, asyncssh_mod, host_key, auth: Callable[[], dict],
-                send_break: Optional[Callable[[str], Any]] = None, connections=None):
+                send_break: Optional[Callable[[str], Any]] = None, connections=None,
+                port_auth: Optional[Callable[[str], dict]] = None):
     """Build the ``DpaManager.listen`` hook: one SSH server per serial port."""
     # Build the server class once and reuse it for every port.
     server_cls = make_server_class(asyncssh_mod)
@@ -347,8 +348,9 @@ def make_listen(manager, asyncssh_mod, host_key, auth: Callable[[], dict],
 
         # One server per port: new auth object per connection, raw bytes (encoding=None), no line
         # editing, 30 s to log in, and keepalives every minute to detect dead clients.
+        current_auth = (lambda: port_auth(port_id)) if port_auth is not None else auth
         return await asyncssh_mod.create_server(
-            lambda: server_cls(auth, manager.peer_ip_allowed, connections,
+            lambda: server_cls(current_auth, manager.peer_ip_allowed, connections,
                                lambda: not manager._stopped),
             host or None, port,
             server_host_keys=[host_key],

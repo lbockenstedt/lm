@@ -1,8 +1,11 @@
 """Spoke-level DPA knob: CONSOLE_SET_DPA / GET_DPA / SET_DPA_PORT and the
 ``dpa`` descriptor the WebUI renders on each console port row."""
 import asyncio
+import os
 import socket
+import stat
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -26,6 +29,7 @@ asyncssh = pytest.importorskip("asyncssh")
 
 import serial_manager as sm  # noqa: E402
 import console_spoke as cs  # noqa: E402
+import dpa_scoped  # noqa: E402
 import dpa_ssh  # noqa: E402
 from test_serial_manager import _FakeSerial  # noqa: E402
 
@@ -42,6 +46,8 @@ def _free_base(span=4):
 
 def _make_spoke(monkeypatch, tmp_path):
     monkeypatch.setattr(sm, "serial", _FakeSerial)
+    monkeypatch.setattr(_FakeSerial.Serial, "fileno", lambda self: 0, raising=False)
+    monkeypatch.setattr(cs, "confirmed_open_hardware", lambda fd, dev, hardware: True)
     monkeypatch.setattr(cs, "enumerate_ports",
                         lambda: [{"port_id": "p1", "device": "/dev/ttyUSB0", "product": "FTDI"}])
     monkeypatch.setattr(dpa_ssh, "ensure_asyncssh", lambda install=True: (asyncssh, None))
@@ -125,6 +131,305 @@ def test_set_dpa_rejects_invalid(monkeypatch, tmp_path):
     r = asyncio.run(sp.handle_command("CONSOLE_SET_DPA", {"enabled": True, "password": "x"}))
     assert r["status"] == "ERROR"
     assert sp._dpa_cfg.effective()["enabled"] is False
+
+
+def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_path):
+    """Only each port's tenant password works; global credentials never apply."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    ports = [{"port_id": f"p{i}", "device": f"/dev/ttyUSB{i}", "kind": "usb",
+              "vid": "1234", "pid": "abcd", "serial": f"s{i}", "location": f"1-{i}"}
+             for i in (1, 2)]
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: ports)
+    sp.store.update("p1", tenant_id="tenant-a")
+    base = _free_base()
+
+    async def run():
+        try:
+            result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+                "vault_credential": {"bucket": "tenant-a", "name": "dpa"},
+                "password": "password-a", "config": {"ssh_bind": "127.0.0.1", "ssh_base": base},
+            })
+            assert result["status"] == "SUCCESS", result
+            assigned = await sp.handle_command("CONSOLE_SET_TENANT", {
+                "port_id": "p2", "tenant_id": "tenant-b"})
+            assert assigned["status"] == "SUCCESS"
+            old_conn = await asyncssh.connect("127.0.0.1", sp._dpa_ssh.assignment("p1"),
+                                              known_hosts=None, username="dpa", password="password-a")
+            old_proc = await old_conn.create_process(term_type="xterm", encoding=None)
+            assert b"DPA connected" in await asyncio.wait_for(old_proc.stdout.read(4096), 5)
+            stale = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": 0, "port_id": "p2", "tenant_id": "tenant-b",
+            })
+            assert stale["status"] == "ERROR"
+            duplicate = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": result["scoped"]["generation"], "port_id": "p2",
+                "tenant_id": "tenant-b", "vault_credential": {"bucket": "tenant-b", "name": "dpa"},
+                "password": "password-a",
+            })
+            assert duplicate["status"] == "ERROR"
+            assert sp._dpa_scoped_state()["phase"] == "active" and not old_conn.is_closed()
+            result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": result["scoped"]["generation"], "port_id": "p2",
+                "tenant_id": "tenant-b", "vault_credential": {"bucket": "tenant-b", "name": "dpa"},
+                "password": "password-b",
+            })
+            assert result["status"] == "SUCCESS", result
+            await asyncio.wait_for(old_conn.wait_closed(), 5)
+            assert result["runtime"]["telnet_listeners"] == 0
+            generation = result["scoped"]["generation"]
+            updates = await asyncio.gather(*[
+                sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                    "expected_generation": generation, "port_id": pid, "tenant_id": tenant,
+                    "vault_credential": {"bucket": tenant, "name": "dpa"}, "password": password,
+                })
+                for pid, tenant, password in (("p1", "tenant-a", "password-a"),
+                                               ("p2", "tenant-b", "password-b"))
+            ])
+            assert sorted(update["status"] for update in updates) == ["ERROR", "SUCCESS"]
+            result = next(update for update in updates if update["status"] == "SUCCESS")
+            for pid, password, wrong in (("p1", "password-a", "password-b"),
+                                         ("p2", "password-b", "password-a")):
+                tcp = sp._dpa_ssh.assignment(pid)
+                assert tcp
+                with pytest.raises(asyncssh.PermissionDenied):
+                    await asyncssh.connect("127.0.0.1", tcp, known_hosts=None,
+                                           username="dpa", password=wrong)
+                conn = await asyncssh.connect("127.0.0.1", tcp, known_hosts=None,
+                                              username="dpa", password=password)
+                conn.close()
+            rejected = await sp.handle_command("CONSOLE_SET_DPA", {"enabled": True})
+            assert rejected["status"] == "ERROR"
+            assert (await sp.handle_command("CONSOLE_SET_TENANT", {
+                "port_id": "p1", "tenant_id": "tenant-b"}))["status"] == "ERROR"
+            conn = await asyncssh.connect("127.0.0.1", sp._dpa_ssh.assignment("p1"),
+                                          known_hosts=None, username="dpa", password="password-a")
+            proc = await conn.create_process(term_type="xterm", encoding=None)
+            assert b"DPA connected" in await asyncio.wait_for(proc.stdout.read(4096), 5)
+            ports[0]["location"] = "different-location"
+            proc.stdin.write(b"should-not-reach-device")
+            await asyncio.wait_for(proc.stdout.read(), 5)
+            assert not sp.sessions.has_user_sessions("p1")
+            conn.close()
+            removed = await sp.handle_command("CONSOLE_UNBIND_SCOPED_DPA", {
+                "expected_generation": result["scoped"]["generation"], "port_id": "p1",
+            })
+            assert removed["status"] == "SUCCESS"
+            assigned = await sp.handle_command("CONSOLE_SET_TENANT", {
+                "port_id": "p1", "tenant_id": "tenant-b"})
+            assert assigned["status"] == "ERROR"
+            rebound = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": removed["scoped"]["generation"], "port_id": "p1",
+                "tenant_id": "tenant-a", "vault_credential": {"bucket": "tenant-a", "name": "dpa"},
+                "password": "new-password-a",
+            })
+            assert rebound["status"] == "SUCCESS"
+            assert "password-a" not in str(result) and "password-b" not in str(result)
+        finally:
+            if sp._dpa_task:
+                sp._dpa_task.cancel()
+            if sp._dpa_ssh:
+                await sp._dpa_ssh.stop()
+            await sp._close_dpa_clients()
+
+    asyncio.run(run())
+
+
+def test_scoped_revoke_fences_a_timed_out_initial_bind(monkeypatch, tmp_path):
+    """A late first bind cannot resurrect an owner after revocation."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [{
+        "port_id": "p1", "device": "/dev/ttyUSB0", "kind": "usb", "vid": "1234",
+        "pid": "abcd", "serial": "s1", "location": "1-1",
+    }])
+    sp.store.update("p1", tenant_id="tenant-a")
+
+    async def run():
+        revoked = await sp.handle_command("CONSOLE_REVOKE_SCOPED_DPA", {
+            "expected_generation": None, "tenants": ["tenant-a"],
+        })
+        assert revoked["status"] == "SUCCESS"
+        assert revoked["scoped"]["phase"] == "quarantined"
+        late = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+            "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"}, "password": "password-a",
+        })
+        assert late["status"] == "ERROR"
+        assert sp._dpa_scope_store.snapshot()["bindings"] == {}
+
+    asyncio.run(run())
+
+
+def test_scoped_unbind_waits_for_inflight_serial_output(monkeypatch, tmp_path):
+    """Unbind acknowledges only after a previously dequeued write has finished."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [{
+        "port_id": "p1", "device": "/dev/ttyUSB0", "kind": "usb", "vid": "1234",
+        "pid": "abcd", "serial": "s1", "location": "1-1",
+    }])
+    sp.store.update("p1", tenant_id="tenant-a")
+    started, release = threading.Event(), threading.Event()
+
+    async def run():
+        try:
+            result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+                "vault_credential": {"bucket": "tenant-a", "name": "dpa"}, "password": "password-a",
+                "config": {"ssh_bind": "127.0.0.1", "ssh_base": _free_base()},
+            })
+            assert result["status"] == "SUCCESS"
+            conn = await asyncssh.connect("127.0.0.1", sp._dpa_ssh.assignment("p1"),
+                                          known_hosts=None, username="dpa", password="password-a")
+            proc = await conn.create_process(term_type="xterm", encoding=None)
+            assert b"DPA connected" in await asyncio.wait_for(proc.stdout.read(4096), 5)
+            channel = sp.sessions.channel("p1")
+            original_write = channel.ser.write
+            fenced = asyncio.Event()
+            original_fence = channel.fence_output
+
+            def blocked_write(data):
+                started.set()
+                assert release.wait(5)
+                original_write(data)
+
+            def mark_fenced():
+                original_fence()
+                fenced.set()
+
+            monkeypatch.setattr(channel.ser, "write", blocked_write)
+            monkeypatch.setattr(channel, "fence_output", mark_fenced)
+            proc.stdin.write(b"pending")
+            assert await asyncio.to_thread(started.wait, 3)
+            task = asyncio.create_task(sp.handle_command("CONSOLE_UNBIND_SCOPED_DPA", {
+                "expected_generation": result["scoped"]["generation"], "port_id": "p1",
+            }))
+            await asyncio.wait_for(fenced.wait(), 3)
+            assert not task.done()
+            release.set()
+            assert (await asyncio.wait_for(task, 5))["status"] == "SUCCESS"
+            conn.close()
+        finally:
+            release.set()
+            if sp._dpa_task:
+                sp._dpa_task.cancel()
+            if sp._dpa_ssh:
+                await sp._dpa_ssh.stop()
+            await sp._close_dpa_clients()
+
+    asyncio.run(run())
+
+
+def test_scoped_quarantine_directory_fsync_failure_closes_legacy(monkeypatch, tmp_path):
+    """A renamed quarantine state cannot leave prior legacy listeners active."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [{
+        "port_id": "p1", "device": "/dev/ttyUSB0", "kind": "usb", "vid": "1234",
+        "pid": "abcd", "serial": "s1", "location": "1-1",
+    }])
+    sp.store.update("p1", tenant_id="tenant-a")
+    base = _free_base()
+
+    async def run():
+        try:
+            enabled = await sp.handle_command("CONSOLE_SET_DPA", {
+                "enabled": True, "ssh_bind": "127.0.0.1", "ssh_base": base,
+                "password": "old-password", "vault_credential": {"bucket": "site", "name": "dpa"},
+            })
+            assert enabled["status"] == "SUCCESS"
+            conn = await asyncssh.connect("127.0.0.1", base, known_hosts=None,
+                                          username="dpa", password="old-password")
+            original_fsync = os.fsync
+
+            def fail_directory(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("directory sync failed")
+                return original_fsync(fd)
+
+            monkeypatch.setattr(dpa_scoped.os, "fsync", fail_directory)
+            result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+                "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+                "vault_credential": {"bucket": "tenant-a", "name": "dpa"}, "password": "new-password",
+            })
+            assert result["status"] == "ERROR"
+            await asyncio.wait_for(conn.wait_closed(), 5)
+            assert sp._dpa_scope_store.snapshot()["phase"] == "quarantined"
+            assert sp._dpa_ssh is None and sp._dpa is None
+        finally:
+            if sp._dpa_task:
+                sp._dpa_task.cancel()
+            await sp._close_dpa_clients()
+
+    asyncio.run(run())
+
+
+def test_scoped_dpa_restart_and_missing_state_fail_closed(monkeypatch, tmp_path):
+    """Restart restores scoped auth; a lost authorization file never revives legacy DPA."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    ports = [{"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "usb", "vid": "1234",
+              "pid": "abcd", "serial": "s1", "location": "1-1"}]
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: ports)
+    sp.store.update("p1", tenant_id="tenant-a")
+    base = _free_base()
+
+    async def run():
+        result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+            "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"},
+            "password": "password-a", "config": {"ssh_bind": "127.0.0.1", "ssh_base": base},
+        })
+        assert result["status"] == "SUCCESS"
+        if sp._dpa_task:
+            sp._dpa_task.cancel()
+        await sp._dpa_ssh.stop()
+        await sp._close_dpa_clients()
+
+        restarted = _make_spoke(monkeypatch, tmp_path)
+        monkeypatch.setattr(cs, "enumerate_ports", lambda: ports)
+        restarted._dpa_cfg._role.update(enabled=True, telnet_enabled=True, telnet_bind="0.0.0.0")
+        await restarted._enumerate_ports()
+        await restarted._dpa_apply()
+        assert restarted._dpa is None
+        conn = await asyncssh.connect("127.0.0.1", base, known_hosts=None,
+                                      username="dpa", password="password-a")
+        conn.close()
+        await restarted._dpa_ssh.stop()
+        await restarted._close_dpa_clients()
+
+        (tmp_path / "dpa-scoped.json").unlink()
+        missing = _make_spoke(monkeypatch, tmp_path)
+        await missing._dpa_apply()
+        assert missing._dpa is None and missing._dpa_ssh is None
+
+    asyncio.run(run())
+
+
+def test_scoped_disable_stays_off_if_general_config_is_corrupt(monkeypatch, tmp_path):
+    """A disabled scoped server cannot restart through legacy role settings."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [{
+        "port_id": "p1", "device": "/dev/ttyUSB0", "kind": "usb", "vid": "1234",
+        "pid": "abcd", "serial": "s1", "location": "1-1",
+    }])
+    sp.store.update("p1", tenant_id="tenant-a")
+
+    async def run():
+        result = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
+            "expected_generation": None, "port_id": "p1", "tenant_id": "tenant-a",
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"},
+            "password": "password-a", "config": {"ssh_bind": "127.0.0.1", "ssh_base": _free_base()},
+        })
+        assert result["status"] == "SUCCESS"
+        result = await sp.handle_command("CONSOLE_SET_DPA", {"enabled": False})
+        assert result["status"] == "SUCCESS" and result["scoped"]["phase"] == "quarantined"
+        if sp._dpa_task:
+            sp._dpa_task.cancel()
+        (tmp_path / "dpa.json").write_text("corrupt")
+        restarted = _make_spoke(monkeypatch, tmp_path)
+        restarted._dpa_cfg._role.update(enabled=True, telnet_enabled=True, telnet_bind="0.0.0.0")
+        await restarted._dpa_apply()
+        assert restarted._dpa is None and restarted._dpa_ssh is None
+
+    asyncio.run(run())
 
 
 def test_disable_closes_sessions_from_before_and_after_reconfiguration(monkeypatch, tmp_path):

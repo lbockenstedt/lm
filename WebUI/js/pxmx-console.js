@@ -3446,6 +3446,16 @@ function openConsoleDpaModal() {
         <input id="dpa-allow" placeholder="source IPs/CIDRs, comma-separated (blank = any)" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-1"></div>
       ${_vaultCredSelectHtml('dpa-vault-credential')}
       <p class="text-xs text-slate-500">Enable DPA to choose or change its Vault password.</p>
+      <div id="dpa-scoped-controls" class="hidden p-3 border border-slate-200 rounded-md">
+        <p class="text-xs text-slate-600">For a shared console, assign each port to a tenant first. Select that tenant's Vault password above, then bind the port. Each tenant needs a different password. Existing DPA sessions disconnect when a binding changes.</p>
+        <select id="dpa-scoped-port" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-2" title="Choose a port explicitly assigned to a tenant"></select>
+        <button id="dpa-scoped-bind" type="button" disabled class="mt-2 px-4 py-2 text-sm border border-brand rounded-full text-primary-text" title="Enable tenant-scoped SSH access for the selected port and revoke existing DPA sessions">Bind tenant port</button>
+        <button id="dpa-scoped-unbind" type="button" disabled class="mt-2 px-4 py-2 text-sm border border-slate-300 rounded-full" title="Revoke the selected port's DPA binding and disconnect existing DPA sessions">Remove binding</button>
+        <p class="text-xs text-slate-600 mt-3">After a failed or timed-out change, revoke the tenant to clear any pending ownership. The console must be online.</p>
+        <select id="dpa-scoped-tenant" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-2" title="Choose a registered tenant to revoke"></select>
+        <button id="dpa-scoped-revoke" type="button" disabled class="mt-2 px-4 py-2 text-sm border border-slate-300 rounded-full" title="Remove all DPA bindings for this tenant and disconnect all DPA sessions on this console">Revoke tenant DPA</button>
+      </div>
+      <p class="text-xs text-amber-700">A console-wide password or key grants access to every port. Do not use it on a shared console; configure tenant ports instead.</p>
       <div><label class="text-xs text-slate-500 font-bold">Authorized SSH keys</label>
         <textarea id="dpa-keys" rows="3" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm font-mono mt-1 text-xs" placeholder="authorized SSH public keys, one per line"></textarea></div>
       <div class="pt-3 flex justify-end gap-3">
@@ -3457,6 +3467,12 @@ function openConsoleDpaModal() {
 
   const spokeSelect = modal.querySelector('#dpa-spoke');
   modal.querySelector('#dpa-enabled').addEventListener('change', _consoleDpaSyncVault);
+  modal.querySelector('#dpa-enabled').addEventListener('change', _consoleDpaScopedSaveState);
+  modal.querySelector('#dpa-scoped-bind').addEventListener('click', _consoleDpaBindScoped);
+  modal.querySelector('#dpa-scoped-unbind').addEventListener('click', _consoleDpaUnbindScoped);
+  modal.querySelector('#dpa-scoped-revoke').addEventListener('click', _consoleDpaRevokeScoped);
+  modal.querySelector('#dpa-scoped-port').addEventListener('change', _consoleDpaScopedSelection);
+  modal.querySelector('#dpa-scoped-tenant').addEventListener('change', _consoleDpaScopedSelection);
   _consoleDpaSyncVault();
   // Every connected console server (admin list from the hub), so a server with
   // no port visible under the current tenant can still have DPA enabled.
@@ -3479,6 +3495,8 @@ async function _consoleDpaLoad(spokeId) {
   const saveButton = document.getElementById('dpa-save');
   spokeSelect.disabled = true;
   saveButton.disabled = true;
+  modal._dpaReady = false;
+  _consoleDpaScopedSelection();
   try {
     const res = await fetch(`/api/console/dpa?spoke_id=${encodeURIComponent(spokeId)}`, {credentials:'same-origin'});
     if (!res.ok) {
@@ -3491,7 +3509,36 @@ async function _consoleDpaLoad(spokeId) {
 
     const config = data.config;
     const status = data.runtime || {};
-
+    modal._dpaGeneration = data.scoped ? data.scoped.generation : null;
+    modal._dpaScoped = !!data.scoped;
+    modal._dpaScopedSupported = !!data.scoped_supported && isAdmin();
+    modal._dpaBindings = data.scoped?.bindings || {};
+    const scopedControls = modal.querySelector('#dpa-scoped-controls');
+    scopedControls.classList.toggle('hidden', !isAdmin() || !data.scoped_supported);
+    const scopedPort = modal.querySelector('#dpa-scoped-port');
+    scopedPort.replaceChildren();
+    const scopedTenant = modal.querySelector('#dpa-scoped-tenant');
+    scopedTenant.replaceChildren();
+    (data.registered_tenant_options || []).forEach(tenant => {
+      const option = document.createElement('option');
+      option.value = tenant.tenant_id;
+      option.textContent = tenant.name;
+      scopedTenant.appendChild(option);
+    });
+    _consolePorts.filter(p => p.spoke_id === spokeId && p.tenant_override).forEach(p => {
+      const option = document.createElement('option');
+      option.value = p.port_id;
+      option.textContent = p.alias || p.probe?.identity?.hostname || p.product || p.device || p.port_id;
+      scopedPort.appendChild(option);
+    });
+    Object.keys(modal._dpaBindings).filter(id => !Array.from(scopedPort.options).some(o => o.value === id))
+      .forEach(id => {
+        const option = document.createElement('option');
+        option.value = id;
+        option.textContent = 'Unavailable port';
+        option.dataset.unavailable = '1';
+        scopedPort.appendChild(option);
+      });
     document.getElementById('dpa-enabled').checked = !!config.enabled;
     _consoleDpaSyncVault();
     document.getElementById('dpa-ssh-enabled').checked = !!config.ssh_enabled;
@@ -3507,7 +3554,9 @@ async function _consoleDpaLoad(spokeId) {
       {required: true, always: true});
     if (document.getElementById('console-dpa-modal') !== modal) return;
 
-    let statusText = `Password: ${config.has_password ? 'set' : 'not set'} · Advertised host: ${escapeHtml(status.advertise_host || '?')} · Listeners: ssh ${status.ssh_listeners}, telnet ${status.telnet_listeners}`;
+    let statusText = data.scoped ? `Tenant-scoped DPA: ${data.scoped.phase} · ` :
+      `Password: ${config.has_password ? 'set' : 'not set'} · `;
+    statusText += `Advertised host: ${escapeHtml(status.advertise_host || '?')} · Listeners: ssh ${status.ssh_listeners}, telnet ${status.telnet_listeners}`;
     if (status.host_key_fingerprint) {
       statusText += ` · Host key: ${escapeHtml(status.host_key_fingerprint)}`;
     }
@@ -3516,12 +3565,120 @@ async function _consoleDpaLoad(spokeId) {
     }
 
     statusEl.innerHTML = statusText;
-    saveButton.disabled = false;
+    _consoleDpaScopedSaveState();
+    modal._dpaReady = true;
   } catch (e) {
     statusEl.textContent = 'Load failed: ' + e.message;
   } finally {
     spokeSelect.disabled = false;
+    if (document.getElementById('console-dpa-modal') === modal) _consoleDpaScopedSelection();
   }
+}
+
+// Only existing bindings and registered tenants can be revoked.
+function _consoleDpaScopedSelection() {
+  const modal = document.getElementById('console-dpa-modal');
+  if (!modal) return;
+  const selector = modal.querySelector('#dpa-scoped-port');
+  const port = selector.value;
+  modal.querySelector('#dpa-scoped-bind').disabled = !modal._dpaReady || !port || selector.selectedOptions[0]?.dataset.unavailable === '1';
+  modal.querySelector('#dpa-scoped-unbind').disabled = !modal._dpaReady || !port || !modal._dpaBindings?.[port];
+  modal.querySelector('#dpa-scoped-revoke').disabled = !modal._dpaReady || !modal.querySelector('#dpa-scoped-tenant').value;
+}
+
+// Scoped consoles can be disabled here, but their credentials are bound per port.
+function _consoleDpaScopedSaveState() {
+  const modal = document.getElementById('console-dpa-modal');
+  if (!modal) return;
+  modal.querySelector('#dpa-save').disabled =
+    !!modal._dpaScoped && modal.querySelector('#dpa-enabled').checked;
+  if (modal._dpaScopedSupported) modal.querySelector('#dpa-vault-credential').disabled = false;
+}
+
+// Bind a tenant-assigned port using the selected Vault password.
+async function _consoleDpaBindScoped() {
+  const modal = document.getElementById('console-dpa-modal');
+  if (!modal || _vaultCredMissing('dpa-vault-credential')) return;
+  const port = modal.querySelector('#dpa-scoped-port').value;
+  const ref = _collectVaultCred('dpa-vault-credential');
+  if (!port || !ref) { showToast('Choose a tenant port and Vault credential.', 'error'); return; }
+  modal._dpaReady = false;
+  _consoleDpaScopedSelection();
+  const body = {
+    spoke_id: modal.querySelector('#dpa-spoke').value, port_id: port,
+    generation: modal._dpaGeneration, vault_credential: ref,
+    ssh_bind: modal.querySelector('#dpa-ssh-bind').value.trim(),
+    advertise_host: modal.querySelector('#dpa-advertise-host').value.trim(),
+    allow: modal.querySelector('#dpa-allow').value.split(/[, ]+/).filter(Boolean),
+  };
+  const base = parseInt(modal.querySelector('#dpa-ssh-base').value, 10);
+  if (base) body.ssh_base = base;
+  try {
+    const res = await fetch('/api/console/dpa-scoped', {
+      method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const result = await res.json();
+    if (!res.ok) {
+      showToast(result.detail || 'Shared DPA configuration failed', 'error');
+    } else {
+      showToast('Tenant DPA port configured', 'success');
+      loadConsoleData();
+    }
+    if (document.getElementById('console-dpa-modal') === modal) await _consoleDpaLoad(body.spoke_id);
+  } catch (e) {
+    showToast('Shared DPA configuration failed: ' + e.message, 'error');
+    if (document.getElementById('console-dpa-modal') === modal) await _consoleDpaLoad(body.spoke_id);
+  }
+}
+
+// Remove a binding before changing the port's tenant.
+async function _consoleDpaUnbindScoped() {
+  const modal = document.getElementById('console-dpa-modal');
+  if (!modal) return;
+  modal._dpaReady = false;
+  _consoleDpaScopedSelection();
+  const body = {
+    spoke_id: modal.querySelector('#dpa-spoke').value,
+    port_id: modal.querySelector('#dpa-scoped-port').value,
+    generation: modal._dpaGeneration,
+  };
+  try {
+    const res = await fetch('/api/console/dpa-scoped/unbind', {
+      method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const result = await res.json();
+    if (!res.ok) showToast(result.detail || 'DPA binding removal failed', 'error');
+    else { showToast('DPA binding removed', 'success'); loadConsoleData(); }
+  } catch (e) {
+    showToast('DPA binding removal failed: ' + e.message, 'error');
+  }
+  if (document.getElementById('console-dpa-modal') === modal) await _consoleDpaLoad(body.spoke_id);
+}
+
+// Fence pending changes and revoke all bindings for the selected tenant.
+async function _consoleDpaRevokeScoped() {
+  const modal = document.getElementById('console-dpa-modal');
+  if (!modal) return;
+  const tenant = modal.querySelector('#dpa-scoped-tenant').value;
+  if (!tenant) return;
+  modal._dpaReady = false;
+  _consoleDpaScopedSelection();
+  const body = {spoke_id: modal.querySelector('#dpa-spoke').value, tenant_id: tenant};
+  showToast('Revoking tenant DPA access…', 'info');
+  try {
+    const res = await fetch('/api/console/dpa-scoped/revoke', {
+      method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const result = await res.json();
+    if (!res.ok) showToast(result.detail || 'Tenant DPA revocation failed', 'error');
+    else { showToast('Tenant DPA access revoked', 'success'); loadConsoleData(); }
+  } catch (e) {
+    showToast('Tenant DPA revocation failed: ' + e.message, 'error');
+  }
+  if (document.getElementById('console-dpa-modal') === modal) await _consoleDpaLoad(body.spoke_id);
 }
 
 // A disabled DPA configuration cannot change its Vault password.

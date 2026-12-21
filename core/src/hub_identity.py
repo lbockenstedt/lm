@@ -769,6 +769,11 @@ class HubIdentityMixin:
         # Nothing to migrate.
         if old_id == new_id:
             return
+        # A re-key must not orphan a conservative DPA ownership record.
+        import console_dpa_guard
+        guard = console_dpa_guard.guard_for(self)
+        if guard.tenants(old_id) or guard.tenants(new_id):
+            raise ValueError("Revoke shared DPA bindings before changing the console identity")
         # Persisted module-keyed state (approved_modules / known_modules /
         # module_names / module_metadata / agent_display_names). The in-memory
         # self.approved_modules + self.known_modules are the SAME objects as the
@@ -857,8 +862,12 @@ class HubIdentityMixin:
             logger.warning("[identity] %s already guid-armed to %s; ignoring %s",
                            spoke_id, existing, install_uuid)
             return
-        # Record the alias.
-        self.spoke_id_alias[spoke_id] = install_uuid
+        # Keep the existing identity reachable so an administrator can revoke DPA.
+        import console_dpa_guard
+        guard = console_dpa_guard.guard_for(self)
+        if guard.tenants(spoke_id) or guard.tenants(install_uuid):
+            logger.info("[identity] deferring guid migration while shared DPA bindings remain")
+            return
         # Bulk re-key name→guid (state + in-memory + keys). The active-connection
         # pop inside is a safe no-op at arm time (no ws installed yet). Agent
         # composite heartbeat keys are NOT re-keyed (rekey_agent_composite=False):
@@ -868,6 +877,8 @@ class HubIdentityMixin:
         # stay name-keyed until B2.
         self._migrate_spoke_identity(spoke_id, install_uuid,
                                      rekey_agent_composite=False)
+        # Publish the alias only after migration succeeds.
+        self.spoke_id_alias[spoke_id] = install_uuid
         # The uuid now indexes to itself (the guid).
         self.install_uuid_index[install_uuid] = install_uuid
         # spoke_last_seen is module-keyed offline-only contact metadata; re-key

@@ -6,6 +6,7 @@ import logging
 import os
 # Wall-clock timestamps for sessions and caches.
 import time
+import console_dpa_guard
 
 # Shared Hub helpers: websocket types, tenant access rules and common stdlib modules.
 from api import (
@@ -1889,6 +1890,37 @@ def register(app, hub, ctx):
         except Exception as exc:  # noqa: BLE001
             logger.debug("console DPA: port cache refresh for %s failed: %s", sid, exc)
 
+    dpa_guard_tasks = set()
+
+    async def _run_guarded_dpa(operation):
+        """Keep registry mutations serialized even when the HTTP caller disconnects."""
+        async def run():
+            """Hold the ownership lock until the entire spoke operation finishes."""
+            try:
+                guard = console_dpa_guard.guard_for(app.state.hub)
+                async with guard.lock:
+                    return await operation(guard)
+            except (console_dpa_guard.ConsoleDpaGuardError, OSError) as exc:
+                logger.error("Shared DPA ownership guard failed: %s", exc)
+                raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
+
+        task = asyncio.create_task(run())
+        dpa_guard_tasks.add(task)
+
+        def finished(done):
+            """Release the retained task and retrieve abandoned exceptions."""
+            dpa_guard_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    def _dpa_guard_spoke(hub, sid):
+        """Use the canonical spoke id for durable ownership records."""
+        primary = getattr(hub, "_primary_key", None)
+        return primary(sid) if callable(primary) else sid
+
     # Read the DPA config for one console server.
     @app.get("/api/console/dpa")
     async def console_dpa_get(request: Request):
@@ -1907,7 +1939,21 @@ def register(app, hub, ctx):
         # Ask the spoke for its DPA config.
         r = await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0)
         _assert_dpa_owner(hub, sid, owner)
-        return {"spoke_id": sid, **_dpa_public_result(hub, sid, _console_dpa_result(r))}
+        result = _console_dpa_result(r)
+        if result.get("scoped") is not None and not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="Shared DPA requires a global administrator")
+        if _is_admin(sess):
+            try:
+                guard = console_dpa_guard.guard_for(hub)
+                registered = guard.tenants(_dpa_guard_spoke(hub, sid))
+                result = {**result, "registered_tenants": registered,
+                          "registered_tenant_options": [
+                              {"tenant_id": tenant,
+                               "name": (hub.state.get_tenant(tenant) or {}).get("name") or "Unavailable tenant"}
+                              for tenant in registered]}
+            except console_dpa_guard.ConsoleDpaGuardError as exc:
+                raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
+        return {"spoke_id": sid, **_dpa_public_result(hub, sid, result)}
 
     # Update the DPA config on one console server.
     @app.post("/api/console/dpa")
@@ -1936,6 +1982,8 @@ def register(app, hub, ctx):
         current = _console_dpa_result(
             await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
         _assert_dpa_owner(hub, sid, owner)
+        if current.get("scoped") is not None and not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="Shared DPA requires a global administrator")
         config = current.get("config")
         if not isinstance(config, dict):
             raise HTTPException(status_code=502, detail="Could not read the console's DPA configuration")
@@ -1971,6 +2019,191 @@ def register(app, hub, ctx):
         await _console_dpa_refresh_ports(hub, sid)
         _assert_dpa_owner(hub, sid, owner)
         return result
+
+    @app.post("/api/console/dpa-scoped")
+    async def console_dpa_scoped(request: Request):
+        """Serialize scoped binds with tenant deletion and revocation."""
+        return await _run_guarded_dpa(lambda guard: _console_dpa_scoped(request, guard))
+
+    async def _console_dpa_scoped(request: Request, guard):
+        """Bind one explicitly assigned port to its tenant's Vault password."""
+        sess = _session_user(request)
+        if not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="global admin only")
+        hub = app.state.hub
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        if "password" in body or body.get("clear_password"):
+            raise HTTPException(status_code=400, detail="Select a password from the Credential Vault")
+        sid = _console_dpa_spoke(hub, body)
+        port_id = body.get("port_id")
+        generation = body.get("generation")
+        if not sid or not isinstance(port_id, str) or not port_id.strip():
+            raise HTTPException(status_code=400, detail="A connected console and port are required")
+        if "generation" not in body or (generation is not None and type(generation) is not int):
+            raise HTTPException(status_code=400, detail="Scoped DPA generation is required")
+        owner = hub.state.get_spoke_tenant(sid)
+        current = _console_dpa_result(await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        _assert_dpa_owner(hub, sid, owner)
+        if current.get("scoped_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before configuring shared DPA")
+        scope = current.get("scoped")
+        if (scope.get("generation") if isinstance(scope, dict) else None) != generation:
+            raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
+        reply = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
+        _assert_dpa_owner(hub, sid, owner)
+        envelope = reply.get("payload") if isinstance(reply, dict) else None
+        if (not isinstance(reply, dict) or reply.get("status") not in (None, "SUCCESS")
+                or (isinstance(envelope, dict) and envelope.get("status") not in (None, "SUCCESS"))):
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
+        try:
+            ports = _console_unwrap(reply)
+        except (AttributeError, TypeError) as exc:
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership") from exc
+        if (not isinstance(ports, dict) or ports.get("status") != "SUCCESS"
+                or not isinstance(ports.get("ports"), list)
+                or any(not isinstance(p, dict) for p in ports["ports"])):
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
+        matches = [p for p in ports["ports"] if isinstance(p, dict) and p.get("port_id") == port_id]
+        if len(matches) != 1:
+            raise HTTPException(status_code=409, detail="Console port is missing or ambiguous")
+        tenant = matches[0].get("tenant_id")
+        if not isinstance(tenant, str) or not tenant.strip() or access.tenant_is_shared(tenant):
+            raise HTTPException(status_code=400, detail="Assign this port to a tenant before configuring DPA")
+        try:
+            owner_tenant = hub.state.tenant_key(tenant)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Port tenant is ambiguous") from exc
+        if owner_tenant is None or hub.state.get_tenant(owner_tenant) is None:
+            raise HTTPException(status_code=409, detail="Port tenant no longer exists")
+        ref = body.get("vault_credential")
+        bucket = ref.get("bucket") if isinstance(ref, dict) else None
+        if not isinstance(bucket, str) or not access.same_tenant(bucket, tenant):
+            raise HTTPException(status_code=400, detail="Select a Vault password belonging to the port's tenant")
+        import instance_vault
+        record = {"vault_credential": ref}
+        await instance_vault.validate_ref(hub, record, sess, is_admin=True, storage_key="console_dpa")
+        resolved = await instance_vault.overlay(hub, record, "console_dpa")
+        password = resolved.get("password")
+        if not isinstance(password, str) or len(password) < 8:
+            raise HTTPException(status_code=400, detail="Vault password must be at least 8 characters")
+        _assert_dpa_owner(hub, sid, owner)
+        config = {k: body[k] for k in ("ssh_bind", "ssh_base", "allow", "advertise_host") if k in body}
+        guarded_sid = _dpa_guard_spoke(hub, sid)
+        guard.reserve(guarded_sid, owner_tenant)
+        try:
+            await asyncio.to_thread(guard.remember, guarded_sid, owner_tenant)
+        finally:
+            guard.release(guarded_sid, owner_tenant)
+        _assert_dpa_owner(hub, sid, owner)
+        result = _console_dpa_result(await hub.request_response(sid, "CONSOLE_BIND_SCOPED_DPA", {
+            "expected_generation": generation, "port_id": port_id, "tenant_id": tenant,
+            "vault_credential": ref, "password": password, "config": config,
+        }, timeout=90.0))
+        _assert_dpa_owner(hub, sid, owner)
+        await _console_dpa_refresh_ports(hub, sid)
+        _assert_dpa_owner(hub, sid, owner)
+        return {"spoke_id": sid, **result}
+
+    @app.post("/api/console/dpa-scoped/unbind")
+    async def console_dpa_scoped_unbind(request: Request):
+        """Serialize port unbind with tenant deletion and other scoped changes."""
+        return await _run_guarded_dpa(lambda guard: _console_dpa_scoped_unbind(request, guard))
+
+    async def _console_dpa_scoped_unbind(request: Request, guard):
+        """Revoke and remove one scoped DPA port binding."""
+        sess = _session_user(request)
+        if not _is_admin(sess):
+            raise HTTPException(status_code=403, detail="global admin only")
+        hub = app.state.hub
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        sid = _console_dpa_spoke(hub, body)
+        port_id, generation = body.get("port_id"), body.get("generation")
+        if not sid or not isinstance(port_id, str) or not port_id.strip() or type(generation) is not int:
+            raise HTTPException(status_code=400, detail="Console, port and scoped DPA generation are required")
+        owner = hub.state.get_spoke_tenant(sid)
+        current = _console_dpa_result(await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        _assert_dpa_owner(hub, sid, owner)
+        scope = current.get("scoped")
+        if current.get("scoped_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before configuring shared DPA")
+        if not isinstance(scope, dict) or scope.get("generation") != generation:
+            raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
+        binding = scope.get("bindings", {}).get(port_id, {})
+        tenant = binding.get("tenant_id") if isinstance(binding, dict) else None
+        result = _console_dpa_result(await hub.request_response(sid, "CONSOLE_UNBIND_SCOPED_DPA", {
+            "expected_generation": generation, "port_id": port_id,
+        }, timeout=90.0))
+        _assert_dpa_owner(hub, sid, owner)
+        updated = result.get("scoped")
+        bindings = updated.get("bindings") if isinstance(updated, dict) else None
+        if isinstance(tenant, str) and isinstance(bindings, dict):
+            for registered in guard.tenants(_dpa_guard_spoke(hub, sid)):
+                if (access.same_tenant(registered, tenant) and not any(
+                        isinstance(item, dict) and access.same_tenant(registered, item.get("tenant_id"))
+                        for item in bindings.values())):
+                    await asyncio.to_thread(guard.forget, _dpa_guard_spoke(hub, sid), registered)
+        await _console_dpa_refresh_ports(hub, sid)
+        _assert_dpa_owner(hub, sid, owner)
+        return {"spoke_id": sid, **result}
+
+    @app.post("/api/console/dpa-scoped/revoke")
+    async def console_dpa_scoped_revoke(request: Request):
+        """Revoke a tenant and clear a conservative pending ownership record."""
+        return await _run_guarded_dpa(lambda guard: _console_dpa_scoped_revoke(request, guard))
+
+    async def _console_dpa_scoped_revoke(request: Request, guard):
+        """Fence stale scoped binds before removing the hub's ownership record."""
+        if not _is_admin(_session_user(request)):
+            raise HTTPException(status_code=403, detail="global admin only")
+        hub = app.state.hub
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid request") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        sid = _console_dpa_spoke(hub, body)
+        tenant = body.get("tenant_id")
+        if not sid or not isinstance(tenant, str) or tenant not in guard.tenants(_dpa_guard_spoke(hub, sid)):
+            raise HTTPException(status_code=400, detail="Select a registered tenant and connected console")
+        owner = hub.state.get_spoke_tenant(sid)
+        current = _console_dpa_result(await hub.request_response(sid, "CONSOLE_GET_DPA", {}, timeout=15.0))
+        _assert_dpa_owner(hub, sid, owner)
+        if current.get("scoped_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before revoking shared DPA")
+        scope = current.get("scoped")
+        bindings = scope.get("bindings") if isinstance(scope, dict) else {}
+        if not isinstance(bindings, dict):
+            raise HTTPException(status_code=502, detail="Invalid shared DPA state")
+        tenants = {tenant}
+        for binding in bindings.values():
+            bound = binding.get("tenant_id") if isinstance(binding, dict) else None
+            if isinstance(bound, str) and access.same_tenant(tenant, bound):
+                tenants.add(bound)
+        result = _console_dpa_result(await hub.request_response(sid, "CONSOLE_REVOKE_SCOPED_DPA", {
+            "expected_generation": scope.get("generation") if isinstance(scope, dict) else None,
+            "tenants": sorted(tenants),
+        }, timeout=90.0))
+        _assert_dpa_owner(hub, sid, owner)
+        updated = result.get("scoped")
+        remaining = updated.get("bindings") if isinstance(updated, dict) else None
+        if not isinstance(remaining, dict) or any(
+                not isinstance(binding, dict) or access.same_tenant(tenant, binding.get("tenant_id"))
+                for binding in remaining.values()):
+            raise HTTPException(status_code=502, detail="Console did not confirm tenant revocation")
+        await asyncio.to_thread(guard.forget, _dpa_guard_spoke(hub, sid), tenant)
+        await _console_dpa_refresh_ports(hub, sid)
+        return {"spoke_id": sid, **result}
 
     # Pin or clear one port's DPA TCP port.
     @app.post("/api/console/dpa-port")
@@ -2053,7 +2286,9 @@ def register(app, hub, ctx):
         r = await hub.request_response(sid, "CONSOLE_SET_TENANT", {
             "port_id": body.get("port_id"), "tenant_id": body.get("tenant_id", ""),
         }, timeout=15.0)
-        return _console_unwrap(r)
+        result = _console_dpa_result(r)
+        await _console_dpa_refresh_ports(hub, sid)
+        return result
 
     # Serial-connection health report.
     @app.get("/api/console/diagnostics")

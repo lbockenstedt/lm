@@ -5,6 +5,9 @@ every ~30s). Pre-fix, enabling DPA (or pinning a port) and then reloading the
 page kept serving the pre-change snapshot, so the "🔐 DPA host:port" badge
 didn't appear until the next background refresh — looking like DPA was broken.
 """
+import asyncio
+
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -17,9 +20,20 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _stub_access(monkeypatch):
+def _stub_access(monkeypatch, tmp_path):
     _FakeAccess.same_tenant = staticmethod(access.same_tenant)
     monkeypatch.setattr(console, "access", _FakeAccess)
+    state_class = type(_Hub().state)
+    monkeypatch.setattr(state_class, "tenant_key", lambda self, tenant: tenant, raising=False)
+    monkeypatch.setattr(state_class, "get_tenant", lambda self, tenant: {}, raising=False)
+
+    def guard_for(hub):
+        if not hasattr(hub, "_console_dpa_guard"):
+            hub._console_dpa_guard = console.console_dpa_guard.ConsoleDpaGuard(
+                tmp_path / str(id(hub)) / "owners.json")
+        return hub._console_dpa_guard
+
+    monkeypatch.setattr(console.console_dpa_guard, "guard_for", guard_for)
     async def get_secret(hub, bucket, name):
         return {"password": "test-password"}
     monkeypatch.setattr(cred_vault, "automation_get", get_secret)
@@ -33,13 +47,19 @@ class _DpaHub(_Hub):
         self.payloads = []
         self.credential = None
         self.vault_supported = True
+        self.scoped_supported = False
+        self.scoped = None
+        self.port_tenant = ""
+        self.reject_bind = False
+        self.reject_revoke = False
 
     async def request_response(self, sid, cmd, payload, timeout=15.0, signing_secret=None):
         self._rr_calls.append((sid, cmd))
         if cmd == "CONSOLE_GET_DPA":
             return {"payload": {"data": {"status": "SUCCESS", "config": {
                 "enabled": self.dpa_on, "vault_credential_supported": self.vault_supported,
-                "vault_credential": self.credential}}}}
+                "vault_credential": self.credential}, "scoped_supported": self.scoped_supported,
+                "scoped": self.scoped}}}
         if cmd == "CONSOLE_SET_DPA":
             self.payloads.append(payload)
             self.dpa_on = bool(payload.get("enabled"))
@@ -48,9 +68,28 @@ class _DpaHub(_Hub):
                 "vault_credential": self.credential}, "runtime": {}}}}
         if cmd == "CONSOLE_SET_DPA_PORT":
             return {"payload": {"data": {"status": "SUCCESS", "port": payload.get("port")}}}
+        if cmd == "CONSOLE_BIND_SCOPED_DPA":
+            self.payloads.append(payload)
+            if self.reject_bind:
+                return {"payload": {"data": {"status": "ERROR", "message": "bind failed"}}}
+            self.scoped = {"phase": "active", "generation": (payload.get("expected_generation") or 0) + 2,
+                           "bindings": {payload["port_id"]: {"tenant_id": payload["tenant_id"]}}}
+            return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
+        if cmd == "CONSOLE_UNBIND_SCOPED_DPA":
+            self.payloads.append(payload)
+            self.scoped = {"phase": "active", "generation": payload["expected_generation"] + 2, "bindings": {}}
+            return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
+        if cmd == "CONSOLE_REVOKE_SCOPED_DPA":
+            self.payloads.append(payload)
+            if self.reject_revoke:
+                return {"payload": {"data": {"status": "ERROR", "message": "revoke failed"}}}
+            self.scoped = {"phase": "quarantined", "generation": (payload["expected_generation"] or 0) + 2,
+                           "bindings": {}}
+            return {"payload": {"data": {"status": "SUCCESS", "scoped": self.scoped}}}
         dpa = {"host": "10.0.0.5", "ssh_port": 3002, "proto": "ssh"} if self.dpa_on else None
         return {"payload": {"data": {"status": "SUCCESS",
-                                     "ports": [{"port_id": "p1", "device": "/dev/ttyUSB0", "dpa": dpa}]}}}
+                                     "ports": [{"port_id": "p1", "device": "/dev/ttyUSB0",
+                                                "tenant_id": self.port_tenant, "dpa": dpa}]}}}
 
     async def refresh_console_ports_cache(self, sids=None, timeout=None):
         self.refreshed.append(list(sids))
@@ -83,6 +122,136 @@ def test_enabling_dpa_shows_badge_on_next_page_load():
 
     after = c.get("/api/console/ports").json()["ports"]
     assert after[0]["dpa"] == {"host": "10.0.0.5", "ssh_port": 3002, "proto": "ssh"}
+
+
+def test_scoped_dpa_uses_only_the_port_tenants_vault_password():
+    """Only a live, assigned port with a matching Vault bucket is sent to the spoke."""
+    hub = _DpaHub()
+    hub.scoped_supported = True
+    hub.port_tenant = "tenant-a"
+    client = _client(hub)
+    body = {"spoke_id": "c1", "port_id": "p1", "generation": None,
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"}}
+    for bad in ({**body, "vault_credential": {"bucket": "tenant-b", "name": "dpa"}},
+                {**body, "password": "insecure-inline"},
+                {**body, "port_id": "missing"}):
+        assert client.post("/api/console/dpa-scoped", json=bad).status_code in (400, 409)
+    assert not hub.payloads
+    response = client.post("/api/console/dpa-scoped", json=body)
+    assert response.status_code == 200
+    assert hub.payloads[-1]["tenant_id"] == "tenant-a"
+    assert hub.payloads[-1]["password"] == "test-password"
+    assert hub._console_dpa_guard.tenants("c1") == ["tenant-a"]
+    assert "test-password" not in response.text
+    from log_redaction import _redact
+    assert "test-password" not in str(_redact("CONSOLE_BIND_SCOPED_DPA", hub.payloads[-1]))
+    assert client.post("/api/console/dpa-scoped", json=body).status_code == 409
+    unbind = {"spoke_id": "c1", "port_id": "p1", "generation": response.json()["scoped"]["generation"]}
+    assert client.post("/api/console/dpa-scoped/unbind", json=unbind).status_code == 200
+    assert hub._console_dpa_guard.tenants("c1") == []
+    assert client.post("/api/console/dpa-scoped/unbind", json=unbind).status_code == 409
+
+
+def test_scoped_dpa_requires_capability_and_global_admin(monkeypatch):
+    monkeypatch.setattr(console, "access", _TaAccess)
+    hub = _DpaHub()
+    hub.port_tenant = "tenant-a"
+    body = {"spoke_id": "c1", "port_id": "p1", "generation": None,
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"}}
+    assert _client(hub).post("/api/console/dpa-scoped", json=body).status_code == 409
+    hub.scoped_supported = True
+    hub.scoped = {"phase": "active", "generation": 2, "bindings": {}}
+    hub.state._tenants = {"c1": "tenant-a"}
+    ctx = _ctx()
+    ctx._is_admin = lambda sess: False
+    ctx._is_tenant_admin = lambda sess: True
+    ctx._session_user = lambda request: {"user": {"tenants": ["tenant-a"]}}
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    client = TestClient(app)
+    assert client.post("/api/console/dpa-scoped", json=body).status_code == 403
+    assert client.get("/api/console/dpa?spoke_id=c1").status_code == 403
+
+
+def test_failed_scoped_bind_remains_registered_until_spoke_fences_it():
+    """A timed-out or rejected bind must not permit premature tenant deletion."""
+    hub = _DpaHub()
+    hub.scoped_supported = True
+    hub.port_tenant = "tenant-a"
+    hub.reject_bind = True
+    client = _client(hub)
+    body = {"spoke_id": "c1", "port_id": "p1", "generation": None,
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"}}
+    assert client.post("/api/console/dpa-scoped", json=body).status_code == 400
+    assert hub._console_dpa_guard.tenants("c1") == ["tenant-a"]
+    status = client.get("/api/console/dpa?spoke_id=c1").json()
+    assert status["registered_tenant_options"] == [
+        {"tenant_id": "tenant-a", "name": "Unavailable tenant"}]
+    response = client.post("/api/console/dpa-scoped/revoke", json={
+        "spoke_id": "c1", "tenant_id": "tenant-a",
+    })
+    assert response.status_code == 200
+    assert hub.payloads[-1]["expected_generation"] is None
+    assert hub.payloads[-1]["tenants"] == ["tenant-a"]
+    assert hub._console_dpa_guard.tenants("c1") == []
+
+
+def test_scoped_revoke_rejects_malformed_json():
+    hub = _DpaHub()
+    response = _client(hub).post("/api/console/dpa-scoped/revoke", content="{",
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 400
+
+
+def test_scoped_revoke_keeps_owner_on_spoke_failure_or_disconnect():
+    """Unconfirmed revocation must not permit deletion or parent reassignment."""
+    hub = _DpaHub()
+    hub.scoped_supported = True
+    client = _client(hub)
+    guard = console.console_dpa_guard.guard_for(hub)
+    guard.remember("c1", "tenant-a")
+    hub.reject_revoke = True
+    body = {"spoke_id": "c1", "tenant_id": "tenant-a"}
+    assert client.post("/api/console/dpa-scoped/revoke", json=body).status_code == 400
+    assert guard.consoles("tenant-a") == ["c1"]
+    hub._connected = []
+    assert client.post("/api/console/dpa-scoped/revoke", json=body).status_code == 400
+    assert guard.consoles("tenant-a") == ["c1"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_bind_keeps_owner_until_the_spoke_finishes():
+    """A disconnected HTTP caller cannot release the guard around a live bind."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowHub(_DpaHub):
+        async def request_response(self, sid, cmd, payload, timeout=15.0, signing_secret=None):
+            if cmd == "CONSOLE_BIND_SCOPED_DPA":
+                entered.set()
+                await release.wait()
+            return await super().request_response(sid, cmd, payload, timeout, signing_secret)
+
+    hub = SlowHub()
+    hub.scoped_supported = True
+    hub.port_tenant = "tenant-a"
+    transport = httpx.ASGITransport(app=_client(hub).app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        task = asyncio.create_task(client.post("/api/console/dpa-scoped", json={
+            "spoke_id": "c1", "port_id": "p1", "generation": None,
+            "vault_credential": {"bucket": "tenant-a", "name": "dpa"},
+        }))
+        await asyncio.wait_for(entered.wait(), 5)
+        guard = hub._console_dpa_guard
+        assert guard.consoles("tenant-a") == ["c1"]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert guard.lock.locked()
+        release.set()
+        async with guard.lock:
+            assert guard.consoles("tenant-a") == ["c1"]
+            assert hub.scoped["bindings"]["p1"]["tenant_id"] == "tenant-a"
 
 
 def test_port_override_refreshes_cache():

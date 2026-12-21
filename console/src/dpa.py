@@ -210,7 +210,9 @@ class DpaManager:
                  proto: str = "telnet",
                  store_key: str = "dpa_port",
                  listen: Optional[Callable[..., Awaitable[Any]]] = None,
-                 active_bridges: Optional[set[asyncio.Task]] = None):
+                 active_bridges: Optional[set[asyncio.Task]] = None,
+                 validate_session: Optional[Callable[[str], Awaitable[Optional[str]]]] = None,
+                 validate_opened: Optional[Callable[[str, str], Awaitable[bool]]] = None):
         # Persistent per-port store (settings and port assignments) and the injected callables.
         self.store = store
         self.enumerate_ports = enumerate_ports
@@ -245,6 +247,8 @@ class DpaManager:
         self._pinned: set = set()                              # listening on an override
         self._stopped = False  # stop() is final: a stale caller can't resurrect listeners
         self._active_bridges = active_bridges if active_bridges is not None else set()
+        self.validate_session = validate_session
+        self.validate_opened = validate_opened
 
     def assignment(self, port_id: str) -> Optional[int]:
         """The TCP port currently listening for ``port_id`` (None if not up)."""
@@ -475,7 +479,11 @@ class DpaManager:
         # Loop used to post serial-thread data onto the event loop.
         loop = self._loop or asyncio.get_event_loop()
         # Resolve the serial device; tell the client and hang up if it is gone.
-        dev = self.port_device(port_id)
+        dev = (await self.validate_session(port_id) if self.validate_session is not None
+               else self.port_device(port_id))
+        if self._stopped:
+            _safe_close(writer)
+            return
         if not dev:
             _write(writer, b"\r\nDPA: serial port not available.\r\n")
             _safe_close(writer)
@@ -496,6 +504,17 @@ class DpaManager:
         # onto the loop via an asyncio.Queue. Empty bytes == serial EOF.
         q: "asyncio.Queue[bytes]" = asyncio.Queue()
 
+        async def _still_authorized():
+            """Fence both traffic directions against changed port ownership."""
+            if self._stopped:
+                return False
+            if self.validate_session is None:
+                return True
+            current = await self.validate_session(port_id)
+            if self._stopped or current != dev:
+                return False
+            return self.validate_opened is None or await self.validate_opened(sid, port_id)
+
         def _sink(data: bytes) -> None:
             """Called on the serial reader thread; hand data to the event loop's queue thread-
             safely.
@@ -512,6 +531,8 @@ class DpaManager:
                 data = await q.get()
                 if not data:  # serial ended / handle died
                     _write(writer, b"\r\n*** DPA: serial connection closed ***\r\n")
+                    return
+                if not await _still_authorized():
                     return
                 # Send it to the client; a failed flush means the client has gone.
                 _write(writer, data)
@@ -532,6 +553,8 @@ class DpaManager:
                     return
                 if not chunk:      # client closed
                     return
+                if not await _still_authorized():
+                    return
                 # Telnet: remove control sequences; SSH: bytes are already raw.
                 if telnet:
                     clean, state = strip_telnet(chunk, state)
@@ -543,9 +566,17 @@ class DpaManager:
 
         pumps = []
         try:
+            if self.validate_opened is not None and not await self.validate_opened(sid, port_id):
+                _write(writer, b"\r\nDPA: serial identity could not be verified.\r\n")
+                return
             self.register_sink(sid, _sink)
             if on_break is not None and hasattr(reader, "set_break_handler"):
-                reader.set_break_handler(lambda: on_break(sid))
+                async def _authorized_break():
+                    """Do not send BREAK after the binding has changed."""
+                    if await _still_authorized():
+                        on_break(sid)
+
+                reader.set_break_handler(lambda: asyncio.create_task(_authorized_break()))
             name = self.port_name(port_id) or port_id
             role = "read-write" if info.get("writer") else "read-only (another session holds the writer)"
             if telnet:

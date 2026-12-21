@@ -886,7 +886,7 @@ class _BindHub:
         return 0
 
 
-def test_binding_a_nac_spoke_to_another_tenant_drops_the_nac_caches():
+def test_binding_a_nac_spoke_to_another_tenant_drops_the_nac_caches(tmp_path):
     """A NAC spoke no record configures serves the tenant it is bound to, so
     binding it to another tenant drops the cached NAC reads. Re-binding the
     same tenant (every PSK reconnect does) keeps them, and so does binding
@@ -896,6 +896,7 @@ def test_binding_a_nac_spoke_to_another_tenant_drops_the_nac_caches():
     hub = _BindHub({"cppm-1": "nac", "pxmx-1": "pxmx"},
                    {"cppm-1": {"tenant_id": "tenantA"}, "pxmx-1": {"tenant_id": "tenantA"},
                     "cppm-off": {"tenant_id": "tenantA", "module_type": "nac"}})
+    hub.state.system_path = str(tmp_path / "system.json")
     hub.bind_spoke_tenant("cppm-1", "TENANTA")
     hub.bind_spoke_tenant("pxmx-1", "tenantB")
     assert hub.dropped == []
@@ -905,6 +906,22 @@ def test_binding_a_nac_spoke_to_another_tenant_drops_the_nac_caches():
     hub.dropped.clear()
     hub.bind_spoke_tenant("cppm-off", "tenantB")
     assert hub.dropped == list(NAC_CACHE_NAMESPACES)
+
+
+def test_console_with_scoped_dpa_cannot_change_parent_tenant(tmp_path):
+    """A console cannot move while the old tenant may retain DPA access."""
+    import console_dpa_guard
+    import pytest
+    hub = _BindHub({"console-1": "console"}, {"console-1": {"tenant_id": "tenantA"}})
+    hub.state.system_path = str(tmp_path / "system.json")
+    guard = console_dpa_guard.guard_for(hub)
+    guard.remember("console-1", "tenantA")
+    with pytest.raises(ValueError, match="Revoke shared DPA"):
+        hub.bind_spoke_tenant("console-1", "tenantB")
+    assert hub.state.get_spoke_tenant("console-1") == "tenantA"
+    guard.forget("console-1", "tenantA")
+    hub.bind_spoke_tenant("console-1", "tenantB")
+    assert hub.state.get_spoke_tenant("console-1") == "tenantB"
 
 
 def test_for_tenant_matches_the_spoke_tag_in_any_case():

@@ -210,10 +210,15 @@ class DpaConfigStore:
         cfg["vault_credential_supported"] = True
         return cfg
 
-    def update(self, data: Dict[str, Any]) -> Tuple[bool, str]:
+    def update(self, data: Dict[str, Any], *, scoped: bool = False) -> Tuple[bool, str]:
         """Validate + persist a partial update. Returns ``(ok, error)``."""
         # Start from the currently saved settings; only keys present in data change.
         new = dict(self._saved)
+        if scoped:
+            if "password" in data or "vault_credential" in data:
+                return False, "scoped credentials must be configured per tenant"
+            new.update(scoped_required=True, telnet_enabled=False, authorized_keys="", password_hash="")
+            new.pop("vault_credential", None)
         # Booleans: coerce whatever was sent to True/False.
         for k in _BOOL:
             if k in data:
@@ -281,8 +286,12 @@ class DpaConfigStore:
             new["vault_credential"] = {"bucket": ref["bucket"].strip(), "name": ref["name"].strip()}
         # Validate the combined result as it would actually take effect.
         merged = {**DEFAULTS, **self._role, **new}
-        if merged.get("enabled") and (not merged.get("password_hash") or not merged.get("vault_credential")):
+        if merged.get("enabled") and not scoped and (
+                not merged.get("password_hash") or not merged.get("vault_credential")):
             return False, "enable DPA with a Credential Vault password"
+        if scoped and merged.get("enabled") and (
+                not merged.get("ssh_enabled") or merged.get("telnet_enabled") or merged.get("authorized_keys")):
+            return False, "scoped DPA requires SSH without Telnet or global keys"
         # When both transports are on, their 200-port ranges must not overlap.
         if merged.get("telnet_enabled") and merged.get("ssh_enabled"):
             tb, sb = int(merged["telnet_base"]), int(merged["ssh_base"])
