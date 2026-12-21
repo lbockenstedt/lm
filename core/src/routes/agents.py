@@ -858,7 +858,7 @@ def register(app, hub, ctx):
                 raise HTTPException(status_code=400, detail="command is required")
             if command.upper() == "LOAD_ROLE" and isinstance(payload, dict):
                 _guard_legacy_dpa(payload.get("role"), payload.get("config"))
-            if command.upper() == "CONSOLE_SET_DPA":
+            if command.upper() in ("CONSOLE_SET_DPA", "CONSOLE_SET_DPA_PORT"):
                 raise HTTPException(status_code=400, detail="Use Console DPA settings to configure DPA")
             # Long-running agent ops (curl+install/manage.py) blow past the 5s
             # default request_response timeout — give them the 120s window used by

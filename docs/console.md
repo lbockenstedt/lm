@@ -295,6 +295,7 @@ picks the console server, and sets:
 
 - **Enable Direct Port Access**: the master knob. It is persisted on the console host in
   `<state>/dpa.json`, so it survives agent restarts, and it applies live, with no role reload.
+  Disabling it closes active DPA sessions and SSH connections; other settings changes preserve sessions.
 - **SSH** (recommended), with bind (default `0.0.0.0`) and base port (default 3001).
   Select an automation-readable **Credential Vault** secret containing a `password`
   of at least 8 characters. The console host stores only its hash, never the password.

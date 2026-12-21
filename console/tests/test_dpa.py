@@ -218,6 +218,74 @@ def test_bridge_readonly_client_cannot_write():
     asyncio.new_event_loop().run_until_complete(run())
 
 
+def test_bridge_cancellation_during_banner_releases_session():
+    """Cancellation during the first drain must release the serial session."""
+    async def run():
+        sessions = _FakeSessions()
+        mgr, sinks = _make_manager(sessions, [])
+        draining = asyncio.Event()
+
+        class BlockingWriter(_FakeWriter):
+            async def drain(self):
+                draining.set()
+                await asyncio.Event().wait()
+
+        writer = BlockingWriter()
+        task = asyncio.create_task(mgr.bridge(_FakeReader([]), writer, "p1"))
+        await asyncio.wait_for(draining.wait(), 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert sessions.closed == [sessions.opened[0]]
+        assert not sinks
+        assert writer.closed
+
+    asyncio.run(run())
+
+
+def test_bridge_cleanup_failure_remains_visible_to_shutdown():
+    """Failed serial cleanup must remain visible to later disable attempts."""
+    async def run():
+        sessions = _FakeSessions()
+        mgr, _ = _make_manager(sessions, [])
+
+        def fail_close(_sid):
+            raise OSError("serial detach failed")
+
+        mgr.close_session = fail_close
+        task = asyncio.create_task(mgr.bridge(_FakeReader([]), _FakeWriter(), "p1"))
+        await asyncio.gather(task, return_exceptions=True)
+        assert task in mgr._active_bridges
+        assert isinstance(task.exception(), dpa.DpaCleanupError)
+        assert isinstance(task.exception().__cause__, OSError)
+
+    asyncio.run(run())
+
+
+def test_bridge_cleanup_failure_can_be_retried():
+    """A transient detach failure can be retried using the original session id."""
+    async def run():
+        sessions = _FakeSessions()
+        mgr, _ = _make_manager(sessions, [])
+        attempts = 0
+
+        def close_once_fails(sid):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("serial detach failed")
+            sessions.close(sid)
+
+        mgr.close_session = close_once_fails
+        task = asyncio.create_task(mgr.bridge(_FakeReader([]), _FakeWriter(), "p1"))
+        await asyncio.gather(task, return_exceptions=True)
+        error = task.exception()
+        assert isinstance(error, dpa.DpaCleanupError)
+        error.retry()
+        assert sessions.closed == [sessions.opened[0]]
+
+    asyncio.run(run())
+
+
 def test_bridge_no_device_refuses():
     async def run():
         sessions = _FakeSessions()

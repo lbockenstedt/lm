@@ -134,6 +134,24 @@ def test_tenant_admin_gets_dpa_on_own_console_servers_only(monkeypatch):
         assert c.post("/api/console/dpa", json={"spoke_id": sid, "enabled": True}).status_code == 403
 
 
+def test_dpa_port_requires_console_administrator(monkeypatch):
+    """Port owners cannot reconfigure DPA listeners on a shared console."""
+    monkeypatch.setattr(console, "access", _TaAccess)
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "shared"}
+    ctx = _ctx()
+    ctx._is_admin = lambda sess: False
+    ctx._is_tenant_admin = lambda sess: True
+    ctx._session_user = lambda request: {"user": {"tenant_id": "dxp", "tenants": ["dxp"]}}
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    response = TestClient(app).post("/api/console/dpa-port",
+                                    json={"spoke_id": "c1", "port_id": "p1", "port": 4000})
+    assert response.status_code == 403
+    assert ("c1", "CONSOLE_SET_DPA_PORT") not in hub._rr_calls
+
+
 def test_enabling_requires_reachable_vault_password():
     hub = _DpaHub()
     hub.state._tenants = {"c1": "dxp"}
@@ -217,3 +235,68 @@ def test_dpa_responses_hide_former_tenant_reference(monkeypatch):
         assert "former-secret" not in response.text
     hub.credential = {"bucket": "dxp", "name": "current-secret"}
     assert c.get("/api/console/dpa?spoke_id=c1").json()["config"]["vault_credential"] == hub.credential
+
+
+@pytest.mark.parametrize(("method", "move_at"), [
+    ("get", "CONSOLE_GET_DPA"),
+    ("post", "CONSOLE_GET_DPA"),
+    ("post", "CONSOLE_SET_DPA"),
+    ("post", "CONSOLE_LIST_PORTS"),
+])
+def test_dpa_rejects_response_if_console_changes_tenant(monkeypatch, method, move_at):
+    """A request authorized before reassignment must not return another tenant's DPA data."""
+    monkeypatch.setattr(console, "access", _TaAccess)
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "dxp"}
+    hub.state.system_state = {}
+    hub.credential = {"bucket": "other", "name": "new-tenant-secret"}
+    original = hub.request_response
+
+    async def move_during_request(sid, cmd, payload, **kwargs):
+        result = await original(sid, cmd, payload, **kwargs)
+        if cmd == move_at:
+            hub.state._tenants["c1"] = "other"
+        return result
+
+    hub.request_response = move_during_request
+    ctx = _ctx()
+    ctx._is_admin = lambda sess: False
+    ctx._is_tenant_admin = lambda sess: True
+    ctx._session_user = lambda request: {"user": {"tenant_id": "dxp", "tenants": ["dxp"]}}
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    client = TestClient(app)
+    response = (client.get("/api/console/dpa?spoke_id=c1") if method == "get"
+                else client.post("/api/console/dpa", json={"spoke_id": "c1", "enabled": False}))
+    assert response.status_code == 409
+    assert "new-tenant-secret" not in response.text
+    if move_at == "CONSOLE_GET_DPA":
+        assert not hub.payloads
+
+
+def test_dpa_does_not_send_password_after_console_changes_tenant(monkeypatch):
+    """A Vault lookup admitted for the former tenant cannot initiate a DPA save."""
+    monkeypatch.setattr(console, "access", _TaAccess)
+    hub = _DpaHub()
+    hub.state._tenants = {"c1": "dxp"}
+    hub.state.system_state = {}
+
+    async def move_during_vault_read(hub, bucket, name):
+        hub.state._tenants["c1"] = "other"
+        return {"password": "test-password"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", move_during_vault_read)
+    ctx = _ctx()
+    ctx._is_admin = lambda sess: False
+    ctx._is_tenant_admin = lambda sess: True
+    ctx._session_user = lambda request: {"user": {"tenant_id": "dxp", "tenants": ["dxp"]}}
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    response = TestClient(app).post("/api/console/dpa", json={
+        "spoke_id": "c1", "enabled": True,
+        "vault_credential": {"bucket": "dxp", "name": "dpa"},
+    })
+    assert response.status_code == 409
+    assert not hub.payloads

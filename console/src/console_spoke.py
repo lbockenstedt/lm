@@ -42,7 +42,7 @@ try:
                              check_line_responsive, FACTORY_DEFAULT_CREDENTIALS,
                              os_up_marker, scrub_identity, vendor_should_replace, vendor_is_upgrade,
                              is_cx_misfiled_as_procurve, detect_vendor, is_placeholder_hostname)
-    from dpa import DpaManager
+    from dpa import DpaCleanupError, DpaManager
     from dpa_config import DpaConfigStore, detect_advertise_host
     import dpa_ssh
 except ImportError:  # loaded as a package (agent role loader) or from repo root
@@ -58,7 +58,7 @@ except ImportError:  # loaded as a package (agent role loader) or from repo root
                               check_line_responsive, FACTORY_DEFAULT_CREDENTIALS,
                               os_up_marker, scrub_identity, vendor_should_replace, vendor_is_upgrade,
                               is_cx_misfiled_as_procurve, detect_vendor, is_placeholder_hostname)
-    from .dpa import DpaManager  # type: ignore
+    from .dpa import DpaCleanupError, DpaManager  # type: ignore
     from .dpa_config import DpaConfigStore, detect_advertise_host  # type: ignore
     from . import dpa_ssh  # type: ignore
 
@@ -70,6 +70,11 @@ logger = logging.getLogger("ConsoleSpoke")
 # can be an adapter resetting, a sibling unplugged for a moment or a partial listing, and the
 # delete cannot be undone; a cable that really moved stays missing. Its alias/tenant carry over at once.
 _ORPHAN_GRACE_S = 15 * 60.0
+_DPA_SHUTDOWN_TIMEOUT = 15.0
+
+
+class DpaShutdownError(RuntimeError):
+    """DPA clients could not all be confirmed disconnected."""
 
 
 def _real_hostname(value: Any) -> str:
@@ -196,6 +201,10 @@ class ConsoleSpoke(BaseSpoke):
         self._dpa_cfg = DpaConfigStore(self.store.path.parent / "dpa.json", config)
         self._dpa: Optional[DpaManager] = None      # telnet transport
         self._dpa_ssh: Optional[DpaManager] = None  # ssh transport
+        self._dpa_bridges: set = set()
+        self._dpa_revocation_pending = False
+        self._dpa_updates: set = set()
+        self._dpa_connections: set = set()
         self._dpa_ssh_status: Dict[str, Any] = {"available": None, "error": None,
                                                 "fingerprint": None}
         self._dpa_advertise_auto = ""
@@ -535,14 +544,10 @@ class ConsoleSpoke(BaseSpoke):
         if cmd == "CONSOLE_SET_DPA":
             # Runtime DPA knob (Console page → Direct Port Access). Persisted on
             # this host so it survives agent restarts; applied immediately.
-            async with self._dpa_lock():
-                ok, err = await asyncio.to_thread(self._dpa_cfg.update, data or {})
-            if not ok:
-                return {"status": "ERROR", "message": err}
-            logger.info("console: DPA config updated (enabled=%s)", self._dpa_cfg.effective()["enabled"])
-            await self._dpa_apply()
-            self._ensure_dpa_task()  # hot-plug reconcile loop (no-op if off/running)
-            return {"status": "SUCCESS", **self._dpa_describe()}
+            task = asyncio.create_task(self._dpa_update(data or {}))
+            self._dpa_updates.add(task)
+            task.add_done_callback(self._dpa_update_done)
+            return await asyncio.shield(task)
 
         # Set one port's DPA options.
         if cmd == "CONSOLE_SET_DPA_PORT":
@@ -1675,6 +1680,7 @@ class ConsoleSpoke(BaseSpoke):
             span=int(self.config.get("console_dpa_span", 200)),
             allow=allow, loop=loop,
             proto=proto, store_key="dpa_ssh_port" if proto == "ssh" else "dpa_port",
+            active_bridges=self._dpa_bridges,
         )
 
     def _dpa_send_break(self, sid: str) -> None:
@@ -1689,65 +1695,141 @@ class ConsoleSpoke(BaseSpoke):
             self._dpa_apply_lock = asyncio.Lock()
         return self._dpa_apply_lock
 
+    def _dpa_update_done(self, task: asyncio.Task) -> None:
+        """Retain updates through caller cancellation and report abandoned failures."""
+        self._dpa_updates.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            error = task.exception()
+            logger.error("console DPA update failed", exc_info=(type(error), error, error.__traceback__))
+
+    async def _dpa_update(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist and apply one update while holding the lock across both steps."""
+        async with self._dpa_lock():
+            ok, err = await asyncio.to_thread(self._dpa_cfg.update, data)
+            if not ok:
+                return {"status": "ERROR", "message": err}
+            logger.info("console: DPA config updated (enabled=%s)", self._dpa_cfg.effective()["enabled"])
+            try:
+                await self._dpa_apply_locked()
+            except DpaShutdownError as exc:
+                logger.exception("console: DPA shutdown incomplete")
+                return {"status": "ERROR", "message": str(exc)}
+            self._ensure_dpa_task()
+            return {"status": "SUCCESS", **self._dpa_describe()}
+
     async def _dpa_apply(self) -> None:
         """(Re)build the transport managers from the effective config and bring
-        listeners up immediately. Live sessions on a torn-down listener stay
-        attached until the client disconnects."""
-        # Under the lock: note the apply and read the effective config.
+        listeners up immediately. Reconfiguration preserves active sessions;
+        disabling DPA closes them."""
         async with self._dpa_lock():
-            self._dpa_applied = True
-            loop = asyncio.get_running_loop()
-            self._loop = self._loop or loop
-            cfg = self._dpa_cfg.effective()
-            # Stop existing listeners.
-            for mgr in (self._dpa, self._dpa_ssh):
-                if mgr is not None:
-                    await mgr.stop()
-            self._dpa = self._dpa_ssh = None
-            # Stop here when DPA is off.
-            if not cfg["enabled"]:
-                logger.info("console: Direct Port Access disabled")
-                return
-            # Detect the host to advertise if none is set.
-            if not cfg.get("advertise_host"):
-                self._dpa_advertise_auto = await asyncio.to_thread(
-                    detect_advertise_host, self._dpa_hub_url())
-            # Telnet manager.
-            if cfg["telnet_enabled"]:
-                self._dpa = self._dpa_manager(proto="telnet", bind=cfg["telnet_bind"],
-                                              base=cfg["telnet_base"], allow=cfg["allow"], loop=loop)
-            # SSH manager: needs the SSH library and a host key.
-            if cfg["ssh_enabled"]:
-                mod, err = await asyncio.to_thread(dpa_ssh.ensure_asyncssh)
-                self._dpa_ssh_status = {"available": mod is not None, "error": err, "fingerprint": None}
-                if mod is not None:
-                    try:
-                        key = await asyncio.to_thread(dpa_ssh.load_or_create_host_key, mod,
-                                                      self.store.path.parent / "dpa_ssh_host_key")
-                    except Exception as e:  # noqa: BLE001
-                        self._dpa_ssh_status.update(available=False, error=f"host key: {e}")
-                        key = None
-                    if key is not None:
-                        self._dpa_ssh_status["fingerprint"] = dpa_ssh.host_key_fingerprint(key)
-                        mgr = self._dpa_manager(proto="ssh", bind=cfg["ssh_bind"],
-                                                base=cfg["ssh_base"], allow=cfg["allow"], loop=loop)
-                        mgr.listen = dpa_ssh.make_listen(
-                            mgr, mod, key, auth=self._dpa_cfg.effective,
-                            send_break=self._dpa_send_break)
-                        self._dpa_ssh = mgr
-                else:
-                    logger.warning("console: DPA SSH unavailable: %s", err)
-            # Bring listeners up.
-            for mgr in (self._dpa_ssh, self._dpa):
-                if mgr is not None:
-                    try:
-                        await mgr.reconcile()
-                    except Exception:  # noqa: BLE001
-                        logger.exception("console DPA %s reconcile failed", mgr.proto)
-            logger.info("console: Direct Port Access enabled (ssh=%s on %s:%d+, telnet=%s on %s:%d+, host=%s)",
-                        self._dpa_ssh is not None, cfg["ssh_bind"], cfg["ssh_base"],
-                        self._dpa is not None, cfg["telnet_bind"], cfg["telnet_base"],
-                        self._dpa_advertise_host() or "?")
+            await self._dpa_apply_locked()
+
+    async def _close_dpa_clients(self) -> None:
+        """Close all DPA clients, and fail if any disconnect cannot be confirmed."""
+        errors = []
+        closed = []
+        for conn in list(self._dpa_connections):
+            try:
+                conn.close()
+                closed.append(conn)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        bridges = list(self._dpa_bridges)
+        for bridge in bridges:
+            bridge.cancel()
+        if bridges:
+            done, pending = await asyncio.wait(bridges, timeout=_DPA_SHUTDOWN_TIMEOUT)
+            if pending:
+                errors.append(TimeoutError("DPA sessions did not stop"))
+            for task in done:
+                if not task.cancelled() and task.exception() is not None:
+                    error = task.exception()
+                    if isinstance(error, DpaCleanupError):
+                        try:
+                            error.retry()
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(exc)
+                        else:
+                            self._dpa_bridges.discard(task)
+                    else:
+                        errors.append(error)
+        waiters = [asyncio.create_task(conn.wait_closed()) for conn in closed]
+        if waiters:
+            done, pending = await asyncio.wait(waiters, timeout=_DPA_SHUTDOWN_TIMEOUT)
+            if pending:
+                errors.append(TimeoutError("DPA SSH connections did not close"))
+                for task in pending:
+                    task.cancel()
+            for task in done:
+                if not task.cancelled() and task.exception() is not None:
+                    errors.append(task.exception())
+        if errors:
+            raise DpaShutdownError("DPA shutdown incomplete; retry or inspect console logs") from errors[0]
+
+    async def _dpa_apply_locked(self) -> None:
+        """Apply the effective DPA configuration while holding the DPA lock."""
+        self._dpa_applied = True
+        loop = asyncio.get_running_loop()
+        self._loop = self._loop or loop
+        cfg = self._dpa_cfg.effective()
+        managers = [mgr for mgr in (self._dpa, self._dpa_ssh) if mgr is not None]
+        for mgr in managers:
+            mgr.begin_stop()
+        if not cfg["enabled"]:
+            self._dpa_revocation_pending = True
+        try:
+            if self._dpa_revocation_pending:
+                await self._close_dpa_clients()
+                self._dpa_revocation_pending = False
+        finally:
+            try:
+                await asyncio.gather(*(mgr.stop() for mgr in managers))
+            finally:
+                self._dpa = self._dpa_ssh = None
+        # Stop here when DPA is off.
+        if not cfg["enabled"]:
+            logger.info("console: Direct Port Access disabled")
+            return
+        # Detect the host to advertise if none is set.
+        if not cfg.get("advertise_host"):
+            self._dpa_advertise_auto = await asyncio.to_thread(
+                detect_advertise_host, self._dpa_hub_url())
+        # Telnet manager.
+        if cfg["telnet_enabled"]:
+            self._dpa = self._dpa_manager(proto="telnet", bind=cfg["telnet_bind"],
+                                          base=cfg["telnet_base"], allow=cfg["allow"], loop=loop)
+        # SSH manager: needs the SSH library and a host key.
+        if cfg["ssh_enabled"]:
+            mod, err = await asyncio.to_thread(dpa_ssh.ensure_asyncssh)
+            self._dpa_ssh_status = {"available": mod is not None, "error": err, "fingerprint": None}
+            if mod is not None:
+                try:
+                    key = await asyncio.to_thread(dpa_ssh.load_or_create_host_key, mod,
+                                                  self.store.path.parent / "dpa_ssh_host_key")
+                except Exception as e:  # noqa: BLE001
+                    self._dpa_ssh_status.update(available=False, error=f"host key: {e}")
+                    key = None
+                if key is not None:
+                    self._dpa_ssh_status["fingerprint"] = dpa_ssh.host_key_fingerprint(key)
+                    mgr = self._dpa_manager(proto="ssh", bind=cfg["ssh_bind"],
+                                            base=cfg["ssh_base"], allow=cfg["allow"], loop=loop)
+                    mgr.listen = dpa_ssh.make_listen(
+                        mgr, mod, key, auth=self._dpa_cfg.effective,
+                        send_break=self._dpa_send_break, connections=self._dpa_connections)
+                    self._dpa_ssh = mgr
+            else:
+                logger.warning("console: DPA SSH unavailable: %s", err)
+        # Bring listeners up.
+        for mgr in (self._dpa_ssh, self._dpa):
+            if mgr is not None:
+                try:
+                    await mgr.reconcile()
+                except Exception:  # noqa: BLE001
+                    logger.exception("console DPA %s reconcile failed", mgr.proto)
+        logger.info("console: Direct Port Access enabled (ssh=%s on %s:%d+, telnet=%s on %s:%d+, host=%s)",
+                    self._dpa_ssh is not None, cfg["ssh_bind"], cfg["ssh_base"],
+                    self._dpa is not None, cfg["telnet_bind"], cfg["telnet_base"],
+                    self._dpa_advertise_host() or "?")
 
     async def _dpa_set_port(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Set or clear one port's fixed DPA TCP port.
@@ -1825,6 +1907,11 @@ class ConsoleSpoke(BaseSpoke):
         # Reconcile listeners in a loop.
         while True:
             async with self._dpa_lock():  # never race a live CONSOLE_SET_DPA rebuild
+                if self._dpa_revocation_pending:
+                    try:
+                        await self._dpa_apply_locked()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("console DPA revocation retry failed")
                 for mgr in (self._dpa_ssh, self._dpa):
                     if mgr is None:
                         continue

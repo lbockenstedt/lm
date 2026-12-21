@@ -150,7 +150,7 @@ def test_arbitrary_agent_command_cannot_enable_legacy_dpa():
 def test_arbitrary_agent_command_cannot_bypass_dpa_vault():
     hub = _Hub(spoke_tenant="acme")
     c = _client(hub, _sess("admin", []))
-    for command in ("CONSOLE_SET_DPA", "console_set_dpa"):
+    for command in ("CONSOLE_SET_DPA", "console_set_dpa", "CONSOLE_SET_DPA_PORT"):
         r = c.post("/api/agent/spoke-1/command", json={
             "command": command, "data": {"enabled": True, "password": "not-from-vault",
                                          "vault_credential": {"bucket": "acme", "name": "fake"}}})
