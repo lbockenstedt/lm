@@ -3454,6 +3454,7 @@ function openConsoleDpaModal() {
         <p class="text-xs text-slate-600 mt-3">After a failed or timed-out change, revoke the tenant to clear any pending ownership. The console must be online.</p>
         <select id="dpa-scoped-tenant" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-2" title="Choose a registered tenant to revoke"></select>
         <button id="dpa-scoped-revoke" type="button" disabled class="mt-2 px-4 py-2 text-sm border border-slate-300 rounded-full" title="Remove all DPA bindings for this tenant and disconnect all DPA sessions on this console">Revoke tenant DPA</button>
+        <div id="dpa-scoped-pool"></div>
       </div>
       <p class="text-xs text-amber-700">A console-wide password or key grants access to every port. Do not use it on a shared console; configure tenant ports instead.</p>
       <div><label class="text-xs text-slate-500 font-bold">Authorized SSH keys</label>
@@ -3513,13 +3514,14 @@ async function _consoleDpaLoad(spokeId) {
     modal._dpaScoped = !!data.scoped;
     modal._dpaScopedSupported = !!data.scoped_supported && isAdmin();
     modal._dpaBindings = data.scoped?.bindings || {};
+    modal._dpaPoolCanClear = !!data.scoped && !Object.keys(modal._dpaBindings).length;
     const scopedControls = modal.querySelector('#dpa-scoped-controls');
     scopedControls.classList.toggle('hidden', !isAdmin() || !data.scoped_supported);
     const scopedPort = modal.querySelector('#dpa-scoped-port');
     scopedPort.replaceChildren();
     const scopedTenant = modal.querySelector('#dpa-scoped-tenant');
     scopedTenant.replaceChildren();
-    (data.registered_tenant_options || []).forEach(tenant => {
+    (data.registered_tenant_options || []).filter(tenant => tenant.tenant_id !== data.scoped?.pool_tenant).forEach(tenant => {
       const option = document.createElement('option');
       option.value = tenant.tenant_id;
       option.textContent = tenant.name;
@@ -3554,6 +3556,19 @@ async function _consoleDpaLoad(spokeId) {
       {required: true, always: true});
     if (document.getElementById('console-dpa-modal') !== modal) return;
 
+    const poolRoot = modal.querySelector('#dpa-scoped-pool');
+    poolRoot.replaceChildren();
+    if (isAdmin() && data.shared_pool_owner && data.scoped_pool_supported && data.scoped) {
+      if (!lmViews.consoleDpaPool) throw new Error('Shared pool controls unavailable; reload the page');
+      lmViews.consoleDpaPool(poolRoot, modal, {
+        credential: () => _vaultCredMissing('dpa-pool-credential') ? null : _collectVaultCred('dpa-pool-credential'),
+        updateSelection: _consoleDpaScopedSelection, toast: showToast, confirm: showConfirmToast,
+        refreshPorts: loadConsoleData, reload: _consoleDpaLoad,
+      });
+      await _fillVaultCredSelect('dpa-pool-credential', data.scoped.pool_credential, {required: true, always: true});
+      if (document.getElementById('console-dpa-modal') !== modal) return;
+    }
+
     let statusText = data.scoped ? `Tenant-scoped DPA: ${data.scoped.phase} · ` :
       `Password: ${config.has_password ? 'set' : 'not set'} · `;
     statusText += `Advertised host: ${escapeHtml(status.advertise_host || '?')} · Listeners: ssh ${status.ssh_listeners}, telnet ${status.telnet_listeners}`;
@@ -3584,6 +3599,10 @@ function _consoleDpaScopedSelection() {
   modal.querySelector('#dpa-scoped-bind').disabled = !modal._dpaReady || !port || selector.selectedOptions[0]?.dataset.unavailable === '1';
   modal.querySelector('#dpa-scoped-unbind').disabled = !modal._dpaReady || !port || !modal._dpaBindings?.[port];
   modal.querySelector('#dpa-scoped-revoke').disabled = !modal._dpaReady || !modal.querySelector('#dpa-scoped-tenant').value;
+  const poolSave = modal.querySelector('[data-action="savePool"]');
+  const poolClear = modal.querySelector('[data-action="clearPool"]');
+  if (poolSave) poolSave.disabled = !modal._dpaReady;
+  if (poolClear) poolClear.disabled = !modal._dpaReady || !modal._dpaPoolCanClear;
 }
 
 // Scoped consoles can be disabled here, but their credentials are bound per port.

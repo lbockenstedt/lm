@@ -1959,7 +1959,8 @@ def register(app, hub, ctx):
                               for tenant in registered]}
             except console_dpa_guard.ConsoleDpaGuardError as exc:
                 raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
-        return {"spoke_id": sid, **_dpa_public_result(hub, sid, result)}
+        return {"spoke_id": sid, "shared_pool_owner": bool(owner and access.tenant_is_shared(owner)),
+                **_dpa_public_result(hub, sid, result)}
 
     # Update the DPA config on one console server.
     @app.post("/api/console/dpa")

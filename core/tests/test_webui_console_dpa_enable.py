@@ -94,6 +94,44 @@ def test_shared_dpa_sends_selected_port_vault_and_generation():
     subprocess.run(["node", "-e", js], check=True)
 
 
+def test_shared_pool_actions_send_only_vault_references():
+    """Pool changes use the displayed generation and never send a plaintext password."""
+    path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
+                                        "WebUI", "js", "views", "console-dpa-pool.js"))
+    js = """
+    const fs = require('fs');
+    const source = fs.readFileSync(process.argv[1], 'utf8').replace(/^import .*;\\n/gm, '');
+    const lmViews = {};
+    let actions, sent, reloads = 0, confirmed = 0;
+    const root = {innerHTML: '', querySelectorAll: () => [{}, {}]};
+    const modal = {_dpaReady: true, _dpaGeneration: 7,
+      querySelector: () => ({value: 'console-1'})};
+    const document = {getElementById: () => modal};
+    const fetch = async (url, init) => {
+      sent = {url, body: JSON.parse(init.body)};
+      return {ok: true, json: async () => ({})};
+    };
+    const hooks = {credential: () => ({bucket: '__admin__', name: 'pool'}),
+      confirm: async () => {confirmed++; return true;}, updateSelection: () => {},
+      toast: () => {}, refreshPorts: () => {}, reload: async () => {reloads++;}};
+    new Function('lmViews', 'safeHtml', 'delegate', 'document', 'fetch', source)(
+      lmViews, strings => strings.join(''), (_root, a) => {actions = a;}, document, fetch);
+    lmViews.consoleDpaPool(root, modal, hooks);
+    (async () => {
+      await actions.savePool();
+      if (sent.url !== '/api/console/dpa-scoped/pool' || sent.body.generation !== 7 ||
+          sent.body.vault_credential.bucket !== '__admin__' || 'password' in sent.body ||
+          reloads !== 1) throw Error('incorrect pool request');
+      modal._dpaReady = true;
+      await actions.clearPool();
+      if (sent.url !== '/api/console/dpa-scoped/pool/clear' ||
+          'vault_credential' in sent.body || confirmed !== 1 || reloads !== 2)
+        throw Error('incorrect pool clear request');
+    })().catch(e => {console.error(e); process.exitCode = 1;});
+    """
+    subprocess.run(["node", "-e", js, path], check=True)
+
+
 def test_shared_dpa_selection_is_available_to_modal_and_recovery():
     """Port and tenant actions remain disabled until a valid selection exists."""
     assert "addEventListener('change', _consoleDpaScopedSelection)" in _fn("openConsoleDpaModal")
