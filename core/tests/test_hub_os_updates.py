@@ -23,7 +23,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from hub_os_updates import HubOsUpdatesMixin  # noqa: E402
+from hub_os_updates import HubOsUpdatesMixin, _maybe_delivered  # noqa: E402
 import os_update  # noqa: E402
 
 
@@ -2282,11 +2282,11 @@ async def test_real_check_marks_only_strict_replies(monkeypatch, raw, strict):
     assert row["_strict_ok"] is strict
 
 
-def _real_requests_hub(monkeypatch, reboot=None, enable_raises=False):
+def _real_requests_hub(monkeypatch, reboot=None, enable_error=None):
     """Real ``_osu_maintenance`` and ``_osu_reboot`` over a faked ``request_response``. Maintenance
-    calls succeed with no guests held, except an enable that raises when ``enable_raises``. The
-    reboot request raises when ``reboot`` is an exception, else answers ``reboot``. Returns the
-    hub and every (command, action, agent_id) sent."""
+    calls succeed with no guests held, except an enable that raises ``enable_error`` when it is
+    set. The reboot request raises when ``reboot`` is an exception, else answers ``reboot``. Returns
+    the hub and every (command, action, agent_id) sent."""
     hub, _events = _cluster_hub(monkeypatch, [[]])
     delattr(hub, "_osu_maintenance")
     delattr(hub, "_osu_reboot")
@@ -2298,8 +2298,8 @@ def _real_requests_hub(monkeypatch, reboot=None, enable_raises=False):
             if isinstance(reboot, Exception):
                 raise reboot
             return reboot
-        if enable_raises and cmd == "AGENT_OS_MAINTENANCE" and data.get("action", "").startswith("enable"):
-            raise RuntimeError("socket gone")
+        if enable_error is not None and cmd == "AGENT_OS_MAINTENANCE" and data.get("action", "").startswith("enable"):
+            raise enable_error
         return {"payload": {"data": {"status": "SUCCESS", "ha_guests": [], "local_guests": [],
                                      "draining": False, "maintenance": True}}}
     hub.request_response = _request
@@ -2377,7 +2377,7 @@ async def test_reboot_not_connected_is_unsent_so_the_hand_back_runs(monkeypatch)
 async def test_enable_request_that_raises_drives_no_disable_or_reboot(monkeypatch):
     """A generic exception from the enable request is not proof it never ran on the agent. It is
     marked uncertain, so no disable or reboot goes out and the next node is skipped."""
-    hub, sent = _real_requests_hub(monkeypatch, enable_raises=True)
+    hub, sent = _real_requests_hub(monkeypatch, enable_error=RuntimeError("socket gone"))
     await _run_two_agents(hub)
     assert not any(cmd == "AGENT_OS_REBOOT" for cmd, _, _ in sent)
     assert ("AGENT_OS_MAINTENANCE", "disable", "pve1") not in sent
@@ -2386,6 +2386,131 @@ async def test_enable_request_that_raises_drives_no_disable_or_reboot(monkeypatc
     assert first["reboot_state"] == "drained"
     assert "enable outcome unknown" in first["auto_reboot"]
     assert second["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_error", [
+    RuntimeError("Spoke sp is not connected"),
+    ConnectionError("Spoke sp connection closed/blocked mid-send: Spoke sp is not connected"),
+    TimeoutError("Timed out waiting for spoke response"),
+    # Subclasses with the exact pre-send text: uncertain, so the node stays drained.
+    ConnectionResetError("Spoke sp is not connected"),
+    BrokenPipeError("Spoke sp is not connected"),
+])
+async def test_enable_not_provably_unsent_stops_the_run_and_is_drained(monkeypatch, enable_error):
+    """An enable that may have been sent (the exact wording from a RuntimeError, a mid-send error
+    quoting that wording, or a timeout) is uncertain. The node reads as drained, no disable or
+    reboot goes out, and the rest of the run stops."""
+    hub, sent = _real_requests_hub(monkeypatch, enable_error=enable_error)
+    await _run_two_agents(hub)
+    assert not any(cmd == "AGENT_OS_REBOOT" for cmd, _, _ in sent)
+    assert ("AGENT_OS_MAINTENANCE", "disable", "pve1") not in sent
+    assert not any(agent == "pve2" for _, _, agent in sent)
+    first, second = hub._osu_state()["run"]["items"]
+    assert first["reboot_state"] == "drained"
+    assert "enable outcome unknown" in first["auto_reboot"]
+    assert second["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_enable_refused_before_send_reports_not_started_without_disable_or_reboot(monkeypatch):
+    """The transport's exact pre-send refusal for the spoke proves the enable never went out. The
+    node is reported as not started, not as drained: no disable and no reboot are sent, and the
+    message says nothing was sent."""
+    hub, sent = _real_requests_hub(monkeypatch, enable_error=ConnectionError("Spoke sp is not connected"))
+    await _run_two_agents(hub)
+    assert not any(cmd == "AGENT_OS_REBOOT" for cmd, _, _ in sent)
+    assert ("AGENT_OS_MAINTENANCE", "disable", "pve1") not in sent
+    assert any(cmd == "AGENT_OS_MAINTENANCE" and action.startswith("enable") and agent == "pve2"
+               for cmd, action, agent in sent)
+    first = hub._osu_state()["run"]["items"][0]
+    assert first["reboot_state"] == "not_started"
+    assert "the spoke is not connected, so nothing was sent" in first["auto_reboot"]
+    assert "outcome unknown" not in first["auto_reboot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, preflight_id, wire_action", [
+    ("enable", "", "enable"),
+    ("enable", "pf1", "enable-preflight:pf1"),
+])
+async def test_enable_refused_before_send_is_normalized_for_each_enable_wire_action(
+        monkeypatch, action, preflight_id, wire_action):
+    """The exact pre-send refusal for the spoke is normalized, with no ``maintenance_maybe_enabled``,
+    for both a plain enable and a cluster enable-preflight. The wire action is the real one sent."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_maintenance")
+    sent = []
+
+    async def _request(target, cmd, data, timeout=None):
+        sent.append(data["action"])
+        raise ConnectionError("Spoke sp is not connected")
+    hub.request_response = _request
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "sp", "agent_id": "pve1"}
+    if preflight_id:
+        n["_preflight_id"] = preflight_id
+    r = await hub._osu_maintenance(n, action)
+    assert sent == [wire_action]
+    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [
+    ConnectionError("Spoke other is not connected"),
+    RuntimeError("Spoke sp is not connected"),
+    ConnectionError("Spoke sp connection closed/blocked mid-send: Spoke sp is not connected"),
+    TimeoutError("Timed out waiting for spoke response"),
+    RuntimeError("boom"),
+    # Subclasses with the exact pre-send text are not the transport's ConnectionError: uncertain.
+    ConnectionResetError("Spoke sp is not connected"),
+    BrokenPipeError("Spoke sp is not connected"),
+])
+async def test_enable_not_provably_unsent_keeps_its_message_and_is_uncertain(monkeypatch, exc):
+    """Only the exact pre-send refusal for the spoke is unsent. A wrong target, the same words in a
+    RuntimeError, a mid-send error that quotes them, a timeout or a generic error keep their own
+    message and stay uncertain."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_maintenance")
+
+    async def _request(target, cmd, data, timeout=None):
+        raise exc
+    hub.request_response = _request
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "sp", "agent_id": "pve1"}
+    r = await hub._osu_maintenance(n, "enable")
+    assert r["message"] == str(exc)
+    assert r["maintenance_maybe_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_enable_refused_for_an_identifier_containing_timeout_is_still_unsent(monkeypatch):
+    """A spoke id that contains "timeout" must not make the pre-send refusal look like a possible
+    delivery: the normalized message has no timeout wording, so it is not marked uncertain."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_maintenance")
+
+    async def _request(target, cmd, data, timeout=None):
+        raise ConnectionError("Spoke timeout-sp is not connected")
+    hub.request_response = _request
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "timeout-sp", "agent_id": "pve1"}
+    r = await hub._osu_maintenance(n, "enable")
+    assert r == {"status": "ERROR", "message": "the spoke is not connected, so nothing was sent"}
+    assert "maintenance_maybe_enabled" not in r
+    assert not _maybe_delivered(r["message"])
+
+
+@pytest.mark.asyncio
+async def test_disable_refused_before_send_keeps_its_original_message(monkeypatch):
+    """Only enables are normalized. A refused disable keeps the transport's own message and is not
+    marked uncertain, as before."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_maintenance")
+
+    async def _request(target, cmd, data, timeout=None):
+        raise ConnectionError("Spoke sp is not connected")
+    hub.request_response = _request
+    n = {"kind": "agent", "id": "pve1", "label": "pve1", "spoke_id": "sp", "agent_id": "pve1"}
+    r = await hub._osu_maintenance(n, "disable")
+    assert r == {"status": "ERROR", "message": "Spoke sp is not connected"}
 
 
 @pytest.mark.asyncio
