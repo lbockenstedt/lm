@@ -69,6 +69,26 @@ def test_get_node_stats_falls_back_to_disk_cache_when_no_agents():
     assert r["nodes"][0]["node"] == "pve9"
 
 
+def test_get_node_stats_marks_empty_offline_cache_stale():
+    """An offline agent's empty cached inventory is not a fresh answer."""
+    cp = _FakeCP({}, disk_cache={"agent-1": {"nodes": []}})
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["nodes"] == []
+    assert result["stale"] is True
+    assert "_pxmx_empty_cache_agents" not in result
+    requested = _run(agg.get_node_stats(cp, {"include_empty_cache_owners": True}))
+    assert requested["_pxmx_empty_cache_agents"] == [{"agent_id": "agent-1", "node": ""}]
+
+
+def test_get_node_stats_fresh_empty_inventory_is_not_stale():
+    """A connected agent's empty inventory is not an offline snapshot."""
+    cp = _FakeCP({"agent-1": {"nodes": []}}, {"agent-1": {"nodes": []}})
+    result = _run(agg.get_node_stats(cp, {"include_empty_cache_owners": True}))
+    assert result["nodes"] == []
+    assert result.get("stale") is not True
+    assert "_pxmx_empty_cache_agents" not in result
+
+
 def test_get_node_stats_dedupes_cluster_mates_by_node_hostname():
     """4 cluster-mate agents each self-report the FULL cluster's node
     membership (real pvesh /cluster/resources behavior) — must collapse to
@@ -154,6 +174,27 @@ def test_list_vms_freshest_cluster_mate_wins_on_conflict():
 def test_list_vms_no_control_plane():
     r = _run(agg.list_vms(None, {}))
     assert r == {"status": "ERROR", "error": "Control plane not initialised"}
+
+
+def test_list_vms_marks_empty_offline_cache_stale():
+    """An offline agent's empty cached VM list is not a live query."""
+    cp = _FakeCP({}, disk_cache={"agent-1": {"vms": []}})
+    result = _run(agg.list_vms(cp, {}))
+    assert result["vms"] == []
+    assert result["stale"] is True
+    assert result["source"] == "disk_cache"
+    assert "_pxmx_empty_cache_agents" not in result
+    requested = _run(agg.list_vms(cp, {"include_empty_cache_owners": True}))
+    assert requested["_pxmx_empty_cache_agents"] == [{"agent_id": "agent-1", "node": ""}]
+
+
+def test_list_vms_fresh_empty_inventory_is_not_stale():
+    """A connected agent's empty VM list is not an offline snapshot."""
+    cp = _FakeCP({"agent-1": {"vms": []}}, {"agent-1": {"vms": []}})
+    result = _run(agg.list_vms(cp, {"include_empty_cache_owners": True}))
+    assert result["vms"] == []
+    assert result.get("stale") is not True
+    assert "_pxmx_empty_cache_agents" not in result
 
 
 def test_list_vms_pinned_agent_unreachable_surfaces_error():
