@@ -2128,13 +2128,13 @@ function _hubHealthHtml(d) {
     else if (anyHiRtt || anyBuf) hint = '🌐 Loop is healthy but some spokes show high RTT or a growing write buffer → NETWORK / transport path (the hub is in Azure) to those spokes.';
     else hint = '🟢 Loop healthy and transport clean — no backpressure right now. (Catch it live during a stall for the clearest signal.)';
     const rows = conns.map(c => `<tr class="border-b border-slate-100">
-        <td class="px-3 py-1.5">${esc(c.spoke)}</td>
+        <td class="px-3 py-1.5">${esc(String(c.spoke || '').toUpperCase())}</td>
         <td class="px-3 py-1.5 font-mono text-xs">${esc(c.remote_ip||'—')}</td>
         <td class="px-3 py-1.5 text-center ${(c.rtt_ms||0)>150?'text-red-600 font-bold':'text-slate-700'}">${c.rtt_ms!=null?c.rtt_ms+' ms':'—'}</td>
         <td class="px-3 py-1.5 text-center ${(c.write_buffer_bytes||0)>65536?'text-red-600 font-bold':'text-slate-700'}">${_fmtBytes(c.write_buffer_bytes)}</td>
         <td class="px-3 py-1.5 text-center text-slate-700">${c.mps}</td>
       </tr>`).join('') || `<tr><td colspan="5" class="px-3 py-3 text-slate-500 italic">No connected spokes.</td></tr>`;
-    const talkers = (d.top_talkers||[]).slice(0,6).map(t => `${esc(t.spoke)} (${t.mps}/s)`).join(', ') || '—';
+    const talkers = (d.top_talkers||[]).slice(0,6).map(t => `${esc(String(t.spoke || '').toUpperCase())} (${t.mps}/s)`).join(', ') || '—';
     return `<div class="space-y-4">
       <div class="flex items-center justify-end">
         <span class="text-xs px-2 py-1 rounded-full ${vClass}">${verdict}</span>
@@ -2210,7 +2210,7 @@ function _spokeRegistryDiagHtml(d) {
             return `<div class="flex items-start justify-between gap-3 text-xs p-2 rounded bg-slate-50">
                 <div><span class="font-bold text-slate-600">${escapeHtml(t)}</span>
                     <span class="text-slate-500"> → </span>
-                    <span class="font-medium text-slate-700">${escapeHtml(b.elected ? nameOf(b.elected) : 'none')}</span></div>
+                    <span class="font-medium text-slate-700">${escapeHtml(b.elected ? String(nameOf(b.elected)).toUpperCase() : 'none')}</span></div>
                 <div class="text-right whitespace-nowrap text-slate-500">
                     ${(b.candidates || []).length} connected Client-Sim spoke(s)</div>
             </div>`;
@@ -2289,7 +2289,7 @@ function _spokeRegistryDiagHtml(d) {
             <div class="space-y-1">` + orphans.map(o =>
             `<label class="flex items-start gap-2 text-xs p-2 rounded bg-amber-50 border border-amber-200 cursor-pointer">
                 <input type="checkbox" class="srd-orph mt-0.5" value="${escapeHtml(o.spoke_id)}" onchange="srdSyncOrphCount()" title="Select orphaned telemetry entry to purge">
-                <span class="flex-1"><span class="font-medium text-slate-700">${escapeHtml(_spokeLabelFor(o.spoke_id))}</span>
+                <span class="flex-1"><span class="font-medium text-slate-700">${escapeHtml(String(_spokeLabelFor(o.spoke_id) || '').toUpperCase())}</span>
                     <span class="text-slate-500"> — tenant ${escapeHtml(o.tenant_id || 'none')}, claims ${o.host_count} host(s)</span>
                     ${(o.hosts || []).length ? `<span class="block text-slate-500 mt-0.5">${(o.hosts || []).map(escapeHtml).join(', ')}</span>` : ''}
                 </span>
@@ -2580,9 +2580,10 @@ function _alertDiagHtml(d) {
     const dur = s => s == null ? '—' : s >= 3600 ? `${(s/3600).toFixed(1)}h`
         : s >= 60 ? `${Math.floor(s/60)}m` : `${s}s`;
     const ago = ts => ts == null ? '—' : dur(Math.max(0, Math.floor(Date.now()/1000 - ts)));
-    // Show the friendly name; keep the raw id one hover away.
+    // Show the friendly name; keep the raw id one hover away. Uppercased for
+    // display consistency with the rest of the fleet UI (_nodeLabel convention).
     const names = d.names || {};
-    const named = id => `<span title="${esc(id)}">${esc(names[id] || id)}</span>`;
+    const named = id => `<span title="${esc(id)}">${esc(String(names[id] || id).toUpperCase())}</span>`;
 
     // Headline verdict: the dot is red iff any error-tier alert is active, and a
     // false positive means red for a fleet that is actually healthy.
@@ -2607,7 +2608,7 @@ function _alertDiagHtml(d) {
 
     const alertRows = alerts.length ? alerts.map(a => `
         <tr class="border-b border-slate-100">
-            <td class="px-3 py-1.5 font-medium" title="${esc(a.spoke_id)}">${esc(a.name || a.spoke_id)}</td>
+            <td class="px-3 py-1.5 font-medium" title="${esc(a.spoke_id)}">${esc(String(a.name || a.spoke_id).toUpperCase())}</td>
             <td class="px-3 py-1.5 text-xs text-slate-600">${esc(_ALERT_SOURCE_LABEL[a.source] || a.source)}</td>
             <td class="px-3 py-1.5 text-center"><span class="text-xs font-bold ${a.tier === 'error' ? 'text-red-600' : 'text-amber-600'}">${esc(a.tier)}</span></td>
             <td class="px-3 py-1.5 text-center text-xs text-slate-600">${dur(a.duration_s)}</td>

@@ -2039,7 +2039,7 @@ async function loadDiscoveredUsb() {
     wrap.innerHTML = devs.map(d => {
         const vp = d.vidpid;
         _discoveredUsbByName[vp] = d.name || vp;
-        const seen = (d.seen_on || []).map(s => `${esc(s.tenant_name)} / ${esc(s.spoke_name)}`).join(', ') || '—';
+        const seen = (d.seen_on || []).map(s => `${esc(s.tenant_name)} / ${esc(String(s.spoke_name || '').toUpperCase())}`).join(', ') || '—';
         let badge;
         if (d.is_global) badge = '<span class="px-2 py-0.5 rounded text-xs font-bold bg-green-100 text-green-700">Certified globally</span>';
         else if (d.is_global_ignored) badge = '<span class="px-2 py-0.5 rounded text-xs font-bold bg-slate-200 text-slate-600">Ignored globally</span>';
