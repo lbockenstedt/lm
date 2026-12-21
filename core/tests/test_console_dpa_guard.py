@@ -22,6 +22,97 @@ def test_guard_keeps_possible_owners_until_fenced(tmp_path):
     assert ConsoleDpaGuard(path).consoles("tenant-a") == ["console-2"]
 
 
+def test_deletion_journal_survives_restart_until_every_console_confirms(tmp_path):
+    """Keep the deleted name reserved until the last console has fenced it."""
+    path = tmp_path / "owners.json"
+    guard = ConsoleDpaGuard(path)
+    guard.remember("console-1", "tenant-a")
+    guard.begin_deletion("tenant-a", ["console-2", "console-1", "console-1"])
+    guard = ConsoleDpaGuard(path)
+    assert guard.deleting(" TENANT-A ")
+    assert guard.pending_deletions("console-1") == []
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.acknowledge_deletion("console-1", "tenant-a")
+    guard.commit_deletion("tenant-a")
+    guard.acknowledge_deletion("console-1", "tenant-a")
+    guard = ConsoleDpaGuard(path)
+    assert guard.consoles("tenant-a") == []
+    assert guard.pending_deletions("console-2") == ["tenant-a"]
+    assert guard.deleting("tenant-a")
+    guard.acknowledge_deletion("console-2", "tenant-a")
+    assert not ConsoleDpaGuard(path).deleting("tenant-a")
+
+
+def test_guard_loads_previous_registry_format(tmp_path):
+    """An existing version-2 registry gains a journal without losing owners."""
+    path = tmp_path / "owners.json"
+    path.write_text(json.dumps({"version": 2, "revision": "old", "owners": {"con": ["a"]}}))
+    path.with_name(path.name + ".initialized").write_text("old")
+    guard = ConsoleDpaGuard(path)
+    guard.begin_deletion("a", ["con"])
+    guard.commit_deletion("a")
+    assert ConsoleDpaGuard(path).pending_deletions("con") == ["a"]
+
+
+def test_prepared_deletion_can_only_be_cancelled_before_commit(tmp_path):
+    """Restart recovery can distinguish an intent from a durable deletion."""
+    path = tmp_path / "owners.json"
+    guard = ConsoleDpaGuard(path)
+    guard.begin_deletion("tenant-a", ["con"])
+    guard = ConsoleDpaGuard(path)
+    assert guard.prepared_deletions() == ["tenant-a"]
+    guard.cancel_deletion("tenant-a")
+    assert not guard.deleting("tenant-a")
+    guard.begin_deletion("tenant-a", ["con"])
+    guard.commit_deletion("tenant-a")
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.cancel_deletion("tenant-a")
+
+
+def test_deletion_journal_failure_blocks_further_operations(monkeypatch, tmp_path):
+    """An uncertain journal write never permits a tenant name to be reused."""
+    guard = ConsoleDpaGuard(tmp_path / "owners.json")
+
+    def fail(_data):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(guard, "_write", fail)
+    with pytest.raises(OSError):
+        guard.begin_deletion("tenant-a", ["con"])
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.deleting("tenant-a")
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.pending_deletions("con")
+
+
+def test_deletion_reservation_covers_the_journal_write(tmp_path):
+    """A concurrent creator cannot reuse the name while persistence is in flight."""
+    guard = ConsoleDpaGuard(tmp_path / "owners.json")
+    guard.reserve_deletion("tenant-a")
+    assert guard.deleting(" TENANT-A ")
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.reserve_deletion("TENANT-A")
+    guard.begin_deletion("tenant-a", ["con"])
+    guard.release_deletion("tenant-a")
+    assert guard.deleting("tenant-a")
+
+
+@pytest.mark.parametrize("entry", [
+    {"deleted": "yes", "consoles": ["con"]},
+    {"deleted": True, "consoles": ["con", "con"]},
+    {"deleted": True, "consoles": [None]},
+    {"deleted": True},
+])
+def test_invalid_deletion_journal_fails_closed(tmp_path, entry):
+    """Malformed pending work cannot be mistaken for an empty journal."""
+    path = tmp_path / "owners.json"
+    path.write_text(json.dumps({"version": 3, "revision": "r", "owners": {},
+                                "deletions": {"tenant-a": entry}}))
+    path.with_name(path.name + ".initialized").write_text("r")
+    with pytest.raises(ConsoleDpaGuardError):
+        ConsoleDpaGuard(path)
+
+
 @pytest.mark.parametrize("data", ["invalid", "{}", json.dumps({"version": 1, "owners": {"x": [None]}})])
 def test_guard_rejects_corruption_instead_of_forgetting_owners(tmp_path, data):
     path = tmp_path / "owners.json"

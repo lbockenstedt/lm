@@ -810,6 +810,9 @@ class StateManager:
             raise ValueError("tenant id is blank")
         # Merge into the stored tenant this id names, or create it.
         key = self.tenant_key(tenant_id)
+        if key is None:
+            from console_dpa_guard import check_tenant_creation
+            check_tenant_creation(self, tenant_id)
         tenants.setdefault(tenant_id if key is None else key, {}).update(data)
         self._mark_dirty()
         # Refresh the caches now, unless a batch refreshes them at its end.

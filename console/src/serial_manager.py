@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+import uuid
 # Path for state files; typing helpers.
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional
@@ -836,6 +837,31 @@ class CaptureLog:
             except Exception as e:  # noqa: BLE001
                 logger.debug("capture append failed for %s: %s", self.port_id, e)
 
+    def archive(self, fallback: bytes = b"") -> None:
+        """Preserve the current recording separately before an ownership change."""
+        with self._lock:
+            if not self.path.exists() and not fallback:
+                self._size = 0
+                return
+            history = self.path.parent / "history"
+            history.mkdir(parents=True, exist_ok=True)
+            target = history / f"{self.path.stem}-{uuid.uuid4().hex}.log"
+            if self.path.exists():
+                os.replace(self.path, target)
+            else:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(fallback)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            self._size = 0
+            for directory in (history, self.path.parent):
+                fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+
     def _compact_locked(self) -> None:
         """Rewrite the file down to the last ``max_bytes`` (atomic)."""
         # Read only the last max_bytes.
@@ -929,6 +955,7 @@ class PortChannel:
         self._capture_log: Optional[CaptureLog] = (
             CaptureLog(port_id, _capture_max_bytes()) if _capture_max_bytes() else None)
         self.capture = bytearray()
+        self._capture_lock = threading.RLock()
         # Seeded from the persisted telemetry so a restart doesn't report a
         # long-known device as "never seen" / 0 bytes until it next speaks.
         # Activity counters, seeded from the saved telemetry.
@@ -984,12 +1011,12 @@ class PortChannel:
         survives a restart. The in-memory tail stays bounded at ``CAPTURE_MAX``
         (used for gleaning); the durable scrollback lives on disk."""
         # Add to the in-memory tail and trim it.
-        self.capture += data
-        if len(self.capture) > self.CAPTURE_MAX:
-            del self.capture[:-self.CAPTURE_MAX]
-        # Mirror to disk.
-        if self._capture_log is not None:
-            self._capture_log.append(data)
+        with self._capture_lock:
+            self.capture += data
+            if len(self.capture) > self.CAPTURE_MAX:
+                del self.capture[:-self.CAPTURE_MAX]
+            if self._capture_log is not None:
+                self._capture_log.append(data)
         # Update counters and save telemetry (debounced).
         self.bytes_seen += len(data)
         self.last_activity = time.time()
@@ -1174,7 +1201,8 @@ class PortChannel:
     def capture_tail(self, n: Optional[int] = None) -> bytes:
         """Last ``n`` bytes of the LIVE in-memory capture (all if None)."""
         # Copy, then slice.
-        buf = bytes(self.capture)
+        with self._capture_lock:
+            buf = bytes(self.capture)
         return buf[-n:] if n else buf
 
     def persisted_tail(self, n: Optional[int] = None) -> bytes:
@@ -1183,12 +1211,24 @@ class PortChannel:
         persistence is disabled. Used for warm-start scrollback so a viewer that
         connects — even after a spoke restart — sees recent device output."""
         # Prefer the on-disk log.
-        if self._capture_log is not None:
-            data = self._capture_log.load_tail(n or self._capture_log.max_bytes)
-            if data:
-                return data
-        # Fall back to memory.
-        return self.capture_tail(n)
+        with self._capture_lock:
+            if self._capture_log is not None:
+                data = self._capture_log.load_tail(n or self._capture_log.max_bytes)
+                if data:
+                    return data
+            return self.capture_tail(n)
+
+    def archive_capture(self, change_owner) -> None:
+        """Preserve the old recording and change owner before accepting new bytes."""
+        with self._capture_lock:
+            if self._capture_log is not None:
+                self._capture_log.archive()
+            else:
+                log = CaptureLog(self.port_id, 0)
+                log.archive()
+                log.archive(bytes(self.capture))
+            self.capture.clear()
+            change_owner()
 
     def snapshot(self) -> Dict[str, Any]:
         """Live telemetry for the port listing. ``last_activity``/``capture_bytes``

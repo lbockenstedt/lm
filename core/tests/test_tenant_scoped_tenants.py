@@ -32,13 +32,17 @@ from state.manager import StateManager
 @pytest.fixture(autouse=True)
 def _dpa_guard(monkeypatch, tmp_path):
     """Keep the shared DPA registry in this test's isolated state directory."""
+    def guard_for_state(state):
+        if not hasattr(state, "_console_dpa_guard"):
+            state._console_dpa_guard = tenants_users.console_dpa_guard.ConsoleDpaGuard(
+                tmp_path / str(id(state)) / "owners.json")
+        return state._console_dpa_guard
+
     def guard_for(hub):
-        if not hasattr(hub, "_console_dpa_guard"):
-            hub._console_dpa_guard = tenants_users.console_dpa_guard.ConsoleDpaGuard(
-                tmp_path / str(id(hub)) / "owners.json")
-        return hub._console_dpa_guard
+        return guard_for_state(hub.state)
 
     monkeypatch.setattr(tenants_users.console_dpa_guard, "guard_for", guard_for)
+    monkeypatch.setattr(tenants_users.console_dpa_guard, "guard_for_state", guard_for_state)
 
 
 # ── session builders ───────────────────────────────────────────────────────
@@ -815,6 +819,24 @@ def test_create_refuses_another_spelling_of_a_stored_tenant(keep_tenant_cache):
     # A new tenant is still created.
     assert c.post("/setup/tenants", json={"tenant_id": "beta"}).status_code == 200
     assert set(hub.state.tenant_state["tenants"]) == {"acme", "beta"}
+
+
+def test_pending_console_deletion_blocks_name_reuse_without_changing_shared_tenant(keep_tenant_cache):
+    """A recreated name cannot inherit a disconnected console's old bindings."""
+    c, hub, holder = _build({"shared": {"shared": True}})
+    holder.current = _global_admin()
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.begin_deletion("acme", ["console-1"])
+    guard.commit_deletion("acme")
+
+    assert c.post("/setup/tenants", json={"tenant_id": "ACME"}).status_code == 409
+    response = c.post("/setup/tenant", json={
+        "tenant_id": "acme", "config": {"shared": True},
+    })
+    assert response.status_code == 409
+    assert hub.state.tenant_state["tenants"]["shared"]["shared"] is True
+    guard.acknowledge_deletion("console-1", "acme")
+    assert c.post("/setup/tenants", json={"tenant_id": "acme"}).status_code == 200
 
 
 @pytest.mark.parametrize("spelling", ["ACME", "Acme"])

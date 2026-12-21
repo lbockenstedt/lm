@@ -423,6 +423,66 @@ def test_channel_records_capture_and_rolls(monkeypatch):
     assert chan.capture_tail(4) == b"7890"
 
 
+def test_capture_owner_change_archives_old_bytes_before_accepting_new_ones(monkeypatch, tmp_path):
+    """Keep prior capture on disk without replaying it to the next owner."""
+    import threading
+
+    _use_fake_serial(monkeypatch)
+    chan = m.PortChannel("p1", "/dev/ttyUSB0", {"baud": 9600}, lambda sid, d: None)
+    chan._capture_log = m.CaptureLog("p1", max_bytes=1000, path=tmp_path / "p1.log")
+    chan._record(b"previous tenant")
+    started = threading.Event()
+    done = threading.Event()
+
+    def record():
+        started.set()
+        chan._record(b"next tenant")
+        done.set()
+
+    thread = threading.Thread(target=record)
+
+    def change_owner():
+        thread.start()
+        assert started.wait(1)
+        assert not done.is_set()
+
+    chan.archive_capture(change_owner)
+    thread.join(2)
+    assert done.is_set()
+    assert chan.persisted_tail() == b"next tenant"
+    archives = list((tmp_path / "history").glob("p1-*.log"))
+    assert len(archives) == 1
+    assert archives[0].read_bytes() == b"previous tenant"
+
+
+def test_capture_archive_failure_does_not_change_owner(monkeypatch, tmp_path):
+    """A failed archive must not run the owner change."""
+    _use_fake_serial(monkeypatch)
+    chan = m.PortChannel("p1", "/dev/ttyUSB0", {"baud": 9600}, lambda sid, d: None)
+    chan._capture_log = m.CaptureLog("p1", max_bytes=1000, path=tmp_path / "p1.log")
+    chan._record(b"previous tenant")
+    monkeypatch.setattr(m.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("disk")))
+    changed = []
+    with pytest.raises(OSError):
+        chan.archive_capture(lambda: changed.append(True))
+    assert changed == []
+    assert chan.persisted_tail() == b"previous tenant"
+
+
+def test_capture_owner_change_preserves_memory_when_disk_capture_is_disabled(monkeypatch, tmp_path):
+    """Keep both a legacy disk capture and the current in-memory tail."""
+    _use_fake_serial(monkeypatch)
+    monkeypatch.setattr(m, "_capture_dir", lambda: tmp_path)
+    (tmp_path / "p1.log").write_bytes(b"older on-disk capture")
+    chan = m.PortChannel("p1", "/dev/ttyUSB0", {"baud": 9600}, lambda sid, d: None)
+    chan._record(b"current in-memory capture")
+    chan.archive_capture(lambda: None)
+    assert chan.capture_tail() == b""
+    assert {path.read_bytes() for path in (tmp_path / "history").glob("p1-*.log")} == {
+        b"older on-disk capture", b"current in-memory capture",
+    }
+
+
 def test_channel_paced_write_streams_full_paste_in_order(monkeypatch):
     _use_fake_serial(monkeypatch)
     # Zero delays so the test is fast; correctness = all bytes, in order.

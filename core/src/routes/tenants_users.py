@@ -411,7 +411,7 @@ def register(app, hub, ctx):
                 "added": added, "updated": updated, "skipped": skipped,
                 "message": (f"Synced {len(nb_tenants)} tenant(s) from NetBox: {len(added)} added, "
                             f"{len(updated)} updated"
-                            + (f", {len(skipped)} skipped (tenant id matches several tenants: "
+                            + (f", {len(skipped)} skipped (tenant id unavailable: "
                                f"{', '.join(skipped)})" if skipped else "")),
             }
         # Let HTTP errors through unchanged; wrap anything else as a 500.
@@ -500,7 +500,10 @@ def register(app, hub, ctx):
                     raise HTTPException(status_code=409, detail=(
                         f"Tenant '{key}' already exists (tenant ids are not case-sensitive)"))
 
-                hub.state.update_tenant(tenant_id, {})
+                try:
+                    hub.state.update_tenant(tenant_id, {})
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 hub.state._mark_dirty()
                 refresh_shared_tenant(hub)
             # TENANT == OU (1:1): stand up the tenant's directory OU
@@ -718,6 +721,10 @@ def register(app, hub, ctx):
                     raise HTTPException(status_code=400, detail="Use Royal SSH settings to change royal_sync")
                 _check_shared_access(config)
                 tenant_id = hub.state.tenant_key(tenant_id) or tenant_id
+                try:
+                    console_dpa_guard.check_tenant_creation(hub.state, tenant_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 before = _sharing(hub)
                 _clear_other_shared(hub, tenant_id, config)
                 hub.state.update_tenant(tenant_id, config)
