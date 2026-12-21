@@ -7,6 +7,7 @@ by <module>" (the Hypervisors-page bug this fixes — see
 ``messaging/control_plane.py``'s ``handle_system_command``).
 """
 import asyncio
+import json
 import os
 import sys
 
@@ -35,6 +36,28 @@ class _FakeCP:
     async def send_to_agent(self, cmd, data, agent_id=None, timeout=None):
         self.calls.append((cmd, data, agent_id))
         return {"ok": True, "rc": 0, "stdout": "[]"}
+
+
+class _ScriptedCP(_FakeCP):
+    """Fake control plane returning configured RUN_COMMAND replies per agent."""
+
+    def __init__(self, replies, connected_agents, disk_cache=None):
+        """Keep per-agent reply queues for live inventory queries."""
+        super().__init__(connected_agents, disk_cache)
+        self.replies = {agent_id: list(queue) for agent_id, queue in replies.items()}
+
+    async def send_to_agent(self, cmd, data, agent_id=None, timeout=None):
+        """Return the next scripted response, then a valid empty command result."""
+        self.calls.append((cmd, data, agent_id))
+        queue = self.replies.setdefault(agent_id, [])
+        if queue:
+            return queue.pop(0)
+        return {"ok": True, "rc": 0, "stdout": "[]"}
+
+
+def _runner_response(rows):
+    """Build a successful RUN_COMMAND response containing JSON rows."""
+    return {"ok": True, "rc": 0, "stdout": json.dumps(rows)}
 
 
 # ── get_node_stats ────────────────────────────────────────────────────────
@@ -204,6 +227,196 @@ def test_list_vms_pinned_agent_unreachable_surfaces_error():
     cp.send_to_agent = _fake_send
     r = _run(agg.list_vms(cp, {"agent_id": "dead-agent"}))
     assert r["status"] == "ERROR"
+
+
+def test_get_node_stats_reports_total_agent_query_failure():
+    """A RUN_COMMAND ERROR cannot be converted into a successful empty list."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"status": "ERROR", "message": "agent unavailable"}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
+def test_get_node_stats_uses_saved_rows_when_live_agent_fails():
+    """A failed live query may serve its saved inventory, but only as stale."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"status": "ERROR", "message": "agent unavailable"}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+        {"agent-1": {"cluster_name": "clusterA",
+                      "nodes": [{"node": "saved-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["nodes"][0]["node"] == "saved-node"
+    assert result["stale"] is True
+
+
+def test_get_node_stats_keeps_healthy_nodes_and_marks_mixed_reply_partial():
+    """Healthy rows stay live while a sibling agent failure marks the reply partial."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "healthy": [_runner_response([
+                {"type": "node", "node": "pve1", "status": "online"},
+            ])],
+        },
+        {
+            "failed": {"cluster_name": "failed-cluster"},
+            "healthy": {"cluster_name": "healthy-cluster"},
+        },
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert [node["node"] for node in result["nodes"]] == ["pve1"]
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_get_node_stats_preserves_successful_empty_over_disk_cache():
+    """A complete live empty inventory is not replaced by older cached nodes."""
+    cp = _ScriptedCP(
+        {"agent-1": [_runner_response([]), _runner_response([])]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+        {"agent-1": {"nodes": [{"node": "old-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result == {"status": "SUCCESS", "nodes": []}
+
+
+def test_get_node_stats_uses_only_failed_agents_saved_rows():
+    """A successful empty agent is not repopulated from its older disk snapshot."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "empty": [_runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {
+            "failed": {"cluster_name": "failed-cluster",
+                       "nodes": [{"node": "failed-saved"}]},
+            "empty": {"cluster_name": "empty-cluster",
+                      "nodes": [{"node": "old-empty-node"}]},
+        },
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["stale"] is True
+    assert [node["node"] for node in result["nodes"]] == ["failed-saved"]
+
+
+def test_get_node_stats_keeps_node_row_when_status_query_fails():
+    """The successful node roster stays visible when a detail query fails."""
+    cp = _ScriptedCP(
+        {
+            "agent-1": [
+                _runner_response([]),
+                _runner_response([{"node": "pve1", "status": "online", "maxcpu": 4}]),
+                {"status": "ERROR", "message": "agent unavailable"},
+            ],
+        },
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["nodes"][0]["node"] == "pve1"
+    assert result["nodes"][0]["cpu_cores"] == 4
+    assert result["partial"] is True
+
+
+def test_list_vms_reports_total_agent_query_failure():
+    """Failed agent replies are not counted as successful zero-VM inventories."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"status": "ERROR", "message": "agent unavailable"}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
+def test_list_vms_uses_saved_rows_when_live_agent_fails():
+    """A failed live query may serve its saved VMs, but only as stale."""
+    cp = _ScriptedCP(
+        {"agent-1": [{"status": "ERROR", "message": "agent unavailable"}]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+        {"agent-1": {"cluster_name": "clusterA",
+                      "vms": [{"vmid": 101, "node": "pve1"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["vms"][0]["vmid"] == 101
+    assert result["stale"] is True
+
+
+def test_list_vms_keeps_healthy_vms_and_marks_mixed_reply_partial():
+    """Healthy VMs stay live while a sibling agent failure marks the reply partial."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "healthy": [
+                _runner_response([]),
+                _runner_response([
+                    {"type": "qemu", "node": "pve1", "vmid": 101,
+                     "name": "healthy-vm", "status": "running"},
+                ]),
+            ],
+        },
+        {
+            "failed": {"cluster_name": "failed-cluster"},
+            "healthy": {"cluster_name": "healthy-cluster"},
+        },
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert [vm["name"] for vm in result["vms"]] == ["healthy-vm"]
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_list_vms_preserves_successful_empty_over_disk_cache():
+    """A complete live empty VM list is not replaced by older cached VMs."""
+    cp = _ScriptedCP(
+        {
+            "agent-1": [
+                _runner_response([]),
+                _runner_response([]),
+                _runner_response([]),
+            ],
+        },
+        {"agent-1": {"cluster_name": "clusterA"}},
+        {"agent-1": {"vms": [{"vmid": 101, "node": "pve1"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["vms"] == []
+    assert result["source"] == "live_query"
+    assert "stale" not in result
+
+
+def test_list_vms_uses_only_failed_agents_saved_rows():
+    """A successful empty agent is not repopulated from its older disk snapshot."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {
+            "failed": {"cluster_name": "failed-cluster",
+                       "vms": [{"vmid": 101, "node": "pve1"}]},
+            "empty": {"cluster_name": "empty-cluster",
+                      "vms": [{"vmid": 202, "node": "pve2"}]},
+        },
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["stale"] is True
+    assert [vm["vmid"] for vm in result["vms"]] == [101]
 
 
 # ── handle_system_command wiring (mirrors GET_AGENTS) ────────────────────

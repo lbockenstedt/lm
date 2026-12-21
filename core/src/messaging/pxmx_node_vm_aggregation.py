@@ -33,6 +33,27 @@ except ImportError:  # imported off a stale path (messaging.* top-level, no repo
 logger = logging.getLogger(__name__)
 
 
+def _agent_response_error(response: Any) -> Optional[str]:
+    """Return the error message from a failed agent command envelope."""
+    # Check both the response and its common nested data envelopes.
+    envelopes = [response]
+    if isinstance(response, dict):
+        payload = response.get("payload")
+        if isinstance(payload, dict):
+            envelopes.append(payload.get("data", payload))
+        data = response.get("data")
+        if isinstance(data, dict):
+            envelopes.append(data)
+    # Agent transport failures are not successful empty command results.
+    for envelope in envelopes:
+        if not isinstance(envelope, dict):
+            continue
+        status = str(envelope.get("status") or "").upper()
+        if status in {"ERROR", "FAILED", "FAILURE"}:
+            return str(envelope.get("message") or envelope.get("error") or status.lower())
+    return None
+
+
 def _freshest_by_key(rows: Iterable[Tuple[Any, float, Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """Collapse ``(key, ts, entry)`` rows to one entry per key, keeping the
     entry with the HIGHEST ``ts``. A tie (including two zero/missing
@@ -87,11 +108,17 @@ async def _node_stats_from_agent(cp, agent_id: str) -> Dict[str, Any]:
     try:
         # Primary: /cluster/resources filtered to type==node.
         res = await _send(pve_cmd_builder.cluster_resources_cmd())
+        error = _agent_response_error(res)
+        if error:
+            raise RuntimeError(error)
         nodes = pve_cmd_builder.parse_cluster_resource_nodes(res, cluster)
         if nodes:
             # Best-effort cluster-wide pveversion from the first node.
             try:
                 stat = await _send(pve_cmd_builder.node_status_cmd(nodes[0]["node"]))
+                error = _agent_response_error(stat)
+                if error:
+                    raise RuntimeError(error)
                 pve_ver = pve_cmd_builder.parse_pveversion(stat)
                 if pve_ver:
                     for n in nodes:
@@ -102,19 +129,31 @@ async def _node_stats_from_agent(cp, agent_id: str) -> Dict[str, Any]:
 
         # Fallback: /nodes listing → per-node /status.
         res = await _send(pve_cmd_builder.nodes_list_cmd())
+        error = _agent_response_error(res)
+        if error:
+            raise RuntimeError(error)
         entries = pve_cmd_builder.parse_nodes_list_entries(res)
         nodes = []
+        incomplete = False
         for nrec in entries:
+            stat = {}
             try:
                 stat = await _send(pve_cmd_builder.node_status_cmd(nrec["node"]))
-                nodes.append(pve_cmd_builder.node_from_status(stat, nrec, cluster))
+                error = _agent_response_error(stat)
+                if error:
+                    raise RuntimeError(error)
             except Exception as e:  # one node's /status failing is non-fatal
                 logger.debug("GET_NODE_STATS node %s: %s", nrec.get("node"), e)
-        return {"nodes": nodes, "cluster": cluster}
+                incomplete = True
+            nodes.append(pve_cmd_builder.node_from_status(stat, nrec, cluster))
+        result = {"nodes": nodes, "cluster": cluster}
+        if incomplete:
+            result["partial"] = True
+        return result
     except Exception as e:
-        # send_to_agent raised (agent unreachable) — Agent's total-failure shape.
+        # A failed command is different from a healthy agent with no nodes.
         logger.warning("GET_NODE_STATS agent %s failed: %s", agent_id, e)
-        return {"nodes": [], "error": str(e)}
+        return {"status": "ERROR", "message": str(e)}
 
 
 async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -152,6 +191,8 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 yield key, ts, {**node, "agent_id": aid, "cluster": cluster, "telemetry_ts": ts}
 
     all_nodes: List[Dict] = _freshest_by_key(_node_rows())
+    failed_agents = []
+    partial = False
 
     if not all_nodes:
         # Telemetry not yet received — orchestrate per-agent RUN_COMMAND
@@ -164,11 +205,18 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         results = await asyncio.gather(
             *[_node_stats_from_agent(cp, a) for a in aids],
             return_exceptions=True)
-        # Merge results, skipping failed agents and duplicate nodes.
+        # Merge healthy results; remember failures so an empty partial reply is
+        # never mistaken for a complete, fresh inventory.
         seen_nodes = set()
         for aid, res in zip(aids, results):
             if isinstance(res, Exception) or not isinstance(res, dict):
+                failed_agents.append(aid)
                 continue
+            if (str(res.get("status") or "").upper() in {"ERROR", "FAILED", "FAILURE"}
+                    or res.get("error")):
+                failed_agents.append(aid)
+                continue
+            partial = partial or res.get("partial") is True
             for node in res.get("nodes", []):
                 key = node.get("node") or f"{aid}:{node.get('node', '')}"
                 if key in seen_nodes:
@@ -177,20 +225,25 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 all_nodes.append({**node, "agent_id": aid})
 
     if not all_nodes:
-        # No agents connected — serve last-known data from disk cache
-        # (pxmx only; a cs control plane has no disk_cache and degrades to {}).
+        # Use disk data only when no live agent can establish a complete empty
+        # result; a successful live empty inventory must stay empty.
         disk_cache = getattr(cp, "disk_cache", {})
 
         def _disk_node_rows():
             """Yield (hostname, telemetry time, node entry) for every node in the disk cache."""
             for aid, info in disk_cache.items():
+                # A live empty reply is authoritative for that agent; only
+                # substitute saved rows for agents whose live query failed.
+                if cp.connected_agents and aid not in failed_agents:
+                    continue
                 cluster = info.get("cluster_name", aid)
                 ts = info.get("telemetry_ts", 0) or 0
                 for node in info.get("nodes", []):
                     key = node.get("node") or f"{aid}:{node.get('node', '')}"
                     yield key, ts, {**node, "agent_id": aid, "cluster": cluster, "telemetry_ts": ts}
 
-        all_nodes = _freshest_by_key(_disk_node_rows())
+        if not cp.connected_agents or failed_agents:
+            all_nodes = _freshest_by_key(_disk_node_rows())
         if all_nodes or (disk_cache and not cp.connected_agents):
             result = {"status": "SUCCESS", "nodes": all_nodes, "stale": True}
             if not all_nodes and data.get("include_empty_cache_owners"):
@@ -200,7 +253,13 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 ]
             return result
 
-    return {"status": "SUCCESS", "nodes": all_nodes}
+    if failed_agents and not all_nodes:
+        return {"status": "ERROR", "message": "GET_NODE_STATS inventory is incomplete"}
+
+    result = {"status": "SUCCESS", "nodes": all_nodes}
+    if failed_agents or partial:
+        result["partial"] = True
+    return result
 
 
 # ── VM list (aggregated) ──────────────────────────────────────────────────
@@ -311,23 +370,36 @@ async def _vms_from_agent(cp, agent_id: str) -> Dict[str, Any]:
     # agent-level ERROR dict (not a runner dict). Surface it honestly so the
     # pinned sync records an 'error' status instead of an empty 'success'.
     probe = await _send(pve_cmd_builder.list_pools_cmd())
-    if isinstance(probe, dict) and probe.get("status") == "ERROR":
+    error = _agent_response_error(probe)
+    if error:
         return {"status": "ERROR",
-                "message": probe.get("message", f"agent {agent_id} unreachable")}
+                "message": error or f"agent {agent_id} unreachable"}
 
     try:
         pool_map = await _pool_map_from_agent(cp, agent_id, _send, probe)
 
         # Primary: /cluster/resources filtered to qemu/lxc.
         r = await _send(pve_cmd_builder.cluster_resources_cmd())
+        error = _agent_response_error(r)
+        if error:
+            raise RuntimeError(error)
         vms = pve_cmd_builder.parse_cluster_resource_vms(r, cluster, pool_map)
         if not vms:
             # Fallback: /nodes → per-node /qemu + /lxc.
             rn = await _send(pve_cmd_builder.nodes_list_cmd())
+            error = _agent_response_error(rn)
+            if error:
+                raise RuntimeError(error)
             for node in pve_cmd_builder.node_names(rn):
                 rq = await _send(pve_cmd_builder.node_qemu_cmd(node))
+                error = _agent_response_error(rq)
+                if error:
+                    raise RuntimeError(error)
                 vms += pve_cmd_builder.parse_node_vm_list(rq, node, "qemu", cluster, pool_map)
                 rl = await _send(pve_cmd_builder.node_lxc_cmd(node))
+                error = _agent_response_error(rl)
+                if error:
+                    raise RuntimeError(error)
                 vms += pve_cmd_builder.parse_node_vm_list(rl, node, "lxc", cluster, pool_map)
 
         # Add interface details, then return the list.
@@ -335,7 +407,7 @@ async def _vms_from_agent(cp, agent_id: str) -> Dict[str, Any]:
         return {"vms": vms, "cluster": cluster}
     except Exception as e:
         logger.warning("PXMX_LIST_VMS agent %s failed: %s", agent_id, e)
-        return {"vms": [], "cluster": cluster, "error": str(e)}
+        return {"status": "ERROR", "message": str(e), "vms": [], "cluster": cluster}
 
 
 # How old an agent's AGENT_TELEMETRY snapshot may be and still answer a
@@ -409,11 +481,17 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         if result is None:
             result = await _vms_from_agent(cp, agent_id)
         # Pass errors straight back.
-        if not isinstance(result, dict) or result.get("status") == "ERROR":
+        if (not isinstance(result, dict)
+                or str(result.get("status") or "").upper() in {"ERROR", "FAILED", "FAILURE"}
+                or result.get("error")):
             logger.warning("PXMX_LIST_VMS pinned agent %r unreachable: %s",
                            agent_id, result if isinstance(result, dict) else "non-dict")
-            return result if isinstance(result, dict) else {"status": "ERROR",
-                                                            "message": "agent returned no data"}
+            if isinstance(result, dict) and str(result.get("status") or "").upper() in {
+                    "ERROR", "FAILED", "FAILURE"}:
+                return result
+            return {"status": "ERROR",
+                    "message": (result.get("error") if isinstance(result, dict)
+                                else "agent returned no data")}
         # Tag each VM with its agent, cluster and unique id.
         cluster = result.get("cluster", agent_id)
         vms = []
@@ -477,14 +555,18 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     aids = list(cp.connected_agents or {})
     results = await asyncio.gather(
         *[_vms_from_agent(cp, a) for a in aids], return_exceptions=True)
-    # Merge results, skipping failed agents and duplicate VMs.
+    # Merge healthy results; failed agents make the live answer incomplete.
     all_vms: List[Dict] = []
     seen_vms = set()
+    failed_agents = []
     for aid, res in zip(aids, results):
         if isinstance(res, Exception) or not isinstance(res, dict):
+            failed_agents.append(aid)
             continue
-        if res.get("status") == "ERROR":
-            continue  # unreachable agent — skip, don't sink the aggregate
+        if (str(res.get("status") or "").upper() in {"ERROR", "FAILED", "FAILURE"}
+                or res.get("error")):
+            failed_agents.append(aid)
+            continue
         cluster = res.get("cluster", aid)
         for vm in res.get("vms", []):
             vmid = vm.get("vmid", "?")
@@ -505,20 +587,27 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         all_vms = [v for v in all_vms
                    if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
 
-    # Return the live list if it has anything.
+    # Return healthy contributions and identify that the aggregate is partial.
     if all_vms:
         logger.info("PXMX_LIST_VMS aggregate tag_filter=%r -> %d VMs (live_query, %d agents)",
                     tag_filter, len(all_vms), len(cp.connected_agents))
-        return {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
-                "agent_count": len(cp.connected_agents)}
+        result = {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
+                  "agent_count": len(cp.connected_agents)}
+        if failed_agents:
+            result["partial"] = True
+        return result
 
-    # No agents connected — serve last-known data from disk cache (pxmx only;
-    # a cs control plane has no disk_cache and degrades to empty here).
+    # Use disk data only when no live agent can establish a complete empty
+    # result; a successful live empty inventory must stay empty.
     disk_cache = getattr(cp, "disk_cache", {})
-    if disk_cache:
+    if disk_cache and (not cp.connected_agents or failed_agents):
         def _disk_vm_rows():
             """Yield ((node, vmid), telemetry time, VM entry) for every VM in the disk cache."""
             for aid, info in disk_cache.items():
+                # A live empty reply is authoritative for that agent; only
+                # substitute saved rows for agents whose live query failed.
+                if cp.connected_agents and aid not in failed_agents:
+                    continue
                 cluster = info.get("cluster_name", aid)
                 ts = info.get("telemetry_ts", 0) or 0
                 for vm in info.get("vms", []):
@@ -546,6 +635,9 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                     for aid, info in disk_cache.items()
                 ]
             return result
+
+    if failed_agents:
+        return {"status": "ERROR", "message": "PXMX_LIST_VMS inventory is incomplete"}
 
     # Nothing anywhere: return the empty list.
     return {"status": "SUCCESS", "vms": all_vms, "source": "live_query",

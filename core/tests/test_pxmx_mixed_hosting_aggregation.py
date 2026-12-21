@@ -216,6 +216,36 @@ async def test_vms_one_dead_spoke_does_not_drop_the_other():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_partial_agent_inventory_stays_live_and_visible(kind):
+    """The hub keeps healthy rows without conflating partial with cached data."""
+    row = {"node": "pve1", "unique_id": "cluster/pve1/101", "name": "healthy-vm"}
+    hub = _Hub({"partial": {kind: [row], "partial": True}})
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["partial"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["partial"], {})
+    assert len(out[kind]) == 1
+    assert out[kind][0]["spoke_id"] == "partial"
+    assert out["partial"] is True
+    assert out.get("stale") is not True
+
+
+@pytest.mark.asyncio
+async def test_partial_vm_reply_keeps_rows_and_blocks_missing_vm_deletes():
+    """A partial live reply still upserts healthy rows and marks the spoke incomplete."""
+    hub = _Hub({
+        "partial": {"vms": [
+            {"unique_id": "cluster/pve1/101", "name": "healthy-vm"},
+        ], "partial": True},
+    })
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["partial"], {}, failed=failed)
+    assert [vm["name"] for vm in out["vms"]] == ["healthy-vm"]
+    assert failed == ["partial"]
+
+
+@pytest.mark.asyncio
 async def test_vms_all_spokes_fail_raises_for_warm_fallback():
     hub = _Hub({"pxmx-1": {}, "cs-06": {}}, fail=["pxmx-1", "cs-06"])
     with pytest.raises(Exception):

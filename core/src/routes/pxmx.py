@@ -1503,9 +1503,13 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
                 r.get("stale") is True or any(
                     str(r.get(field, "")).lower() in ("failed", "failure")
                     for field in ("status", "result"))):
-            failed.append(sid)
+            if sid not in failed:
+                failed.append(sid)
             logger.warning("PXMX_LIST_VMS fan-out: spoke %s reported stale or failed inventory", sid)
             continue
+        if failed is not None and isinstance(r, dict) and r.get("partial") is True:
+            if sid not in failed:
+                failed.append(sid)
         # At least one spoke answered.
         any_ok = True
         # A partial inventory is not safe for a caller's replace-delete, even
@@ -1515,7 +1519,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
             if (not isinstance(inventory, list) or not inventory
                     or any(not isinstance(vm, dict) or not str(vm.get("unique_id") or "").strip()
                            for vm in inventory)):
-                failed.append(sid)
+                if sid not in failed:
+                    failed.append(sid)
         # Successful answer: collect its VMs and nodes.
         if isinstance(r, dict):
             if r.get("stale") is True:
