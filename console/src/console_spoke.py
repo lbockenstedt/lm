@@ -1770,11 +1770,20 @@ class ConsoleSpoke(BaseSpoke):
                 self._owner_transition_epochs.pop(port_id, None)
                 self._owner_transition_ports.discard(port_id)
 
-    def _change_port_owner(self, port_id, tenant, revision):
+    def _change_port_owner(self, port_id, tenant, revision, expected=None):
         """Archive capture and banner before durably replacing the port owner."""
         with self._owner_transition_lock:
             if self.sessions.has_user_sessions(port_id):
                 raise ValueError("port is in use")
+            previous = self.store.get(port_id)
+            if expected is not None:
+                marker = previous.get("owner_transition")
+                identity = (previous.get("probe") or {}).get("identity") or {}
+                if (previous.get("tenant_id", "") != expected["owner"]
+                        or previous.get("owner_revision", "") != expected["before"]
+                        or (not expected["owner"] and identity.get("ip", "") != expected["device_ip"])
+                        or (marker is not None and marker != {"tenant": tenant, "revision": revision})):
+                    raise ValueError("port ownership changed")
             self.store.update_durable(port_id, owner_transition={"tenant": tenant, "revision": revision})
             previous = self.store.get(port_id)
             banner = (previous.get("probe") or {}).get("banner") or ""
@@ -2206,6 +2215,30 @@ class ConsoleSpoke(BaseSpoke):
         tenant, operation = data.get("tenant_id"), data.get("operation")
         async with self._dpa_lock():
             state = self._dpa_scoped_state()
+            if (not isinstance(operation, str) or not operation
+                    or not isinstance(tenant, str) or not tenant.strip()):
+                return {"status": "ERROR", "message": "Invalid tenant return operation"}
+            if state and operation in state.get("completed_returns", {}):
+                try:
+                    owners = list(state["credentials"])
+                    owners += [entry.get("tenant_id") for entry in self.store.all_items().values()]
+                    if any(isinstance(owner, str) and owner.strip().casefold() == tenant.strip().casefold()
+                           for owner in owners):
+                        raise ScopedDpaError("Tenant has new console ownership; retry with a new operation")
+                    await asyncio.to_thread(self._dpa_scope_store.confirm_return, operation, tenant,
+                                            data.get("pool_tenant"), data.get("ports"))
+                    if state["phase"] == "active":
+                        for pid, item in state["completed_returns"][operation]["ports"].items():
+                            channel = self.sessions.channel(pid)
+                            if (channel is not None and channel not in self._dpa_fenced_channels
+                                    and pid not in self._owner_transition_errors
+                                    and self._owner_revision(pid) == item["after"]
+                                    and self.store.get(pid).get("tenant_id") == data.get("pool_tenant")):
+                                channel.resume_output()
+                        await self._dpa_apply_locked()
+                except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+                    return {"status": "ERROR", "message": str(exc)}
+                return {"status": "SUCCESS", **self._dpa_describe()}
             if not state or "generation" not in state or state["generation"] != data.get("expected_generation"):
                 return {"status": "ERROR", "message": "Scoped DPA state changed; retry"}
             if state.get("pool_tenant") != data.get("pool_tenant"):
@@ -2217,8 +2250,6 @@ class ConsoleSpoke(BaseSpoke):
             else:
                 ports = data.get("ports")
                 if not isinstance(ports, dict) or any(not isinstance(pid, str) or not pid for pid in ports):
-                    return {"status": "ERROR", "message": "Invalid tenant return plan"}
-                if not isinstance(tenant, str) or not tenant.strip():
                     return {"status": "ERROR", "message": "Invalid tenant return plan"}
                 records = self.store.all_items()
                 owners = [entry.get("tenant_id", "") for entry in records.values()]
@@ -2282,7 +2313,7 @@ class ConsoleSpoke(BaseSpoke):
                         await self.control_plane.send_to_hub("CONSOLE_CLOSED", {"session_id": sid})
                 for pid, item in ports.items():
                     if self._owner_revision(pid) != item["after"]:
-                        await asyncio.to_thread(self._change_port_owner, pid, state["pool_tenant"], item["after"])
+                        await asyncio.to_thread(self._change_port_owner, pid, state["pool_tenant"], item["after"], item)
                     self._owner_transition_errors.discard(pid)
 
                 inventory = await self._enumerate_ports()
@@ -2295,7 +2326,7 @@ class ConsoleSpoke(BaseSpoke):
                 for channel in channels:
                     channel.resume_output()
                 await self._dpa_apply_locked()
-            except (ScopedDpaError, DpaShutdownError, OSError) as exc:
+            except (ScopedDpaError, DpaShutdownError, OSError, ValueError) as exc:
                 logger.warning("console: tenant return failed: %s", exc)
                 return {"status": "ERROR", "message": str(exc)}
             return {"status": "SUCCESS", **self._dpa_describe()}

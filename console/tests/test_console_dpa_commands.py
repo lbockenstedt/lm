@@ -377,11 +377,17 @@ def test_tenant_return_retries_after_hardware_mismatch_and_closes_old_session(mo
         port["device"] = "/dev/ttyUSB0"
         payload["expected_generation"] = pending["generation"]
         completed = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
-        return failed, blocked, completed
+        sp._dpa_scope_store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+        retried = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        changed = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", {**payload, "ports": {}})
+        sp.store.update("p2", tenant_id="tenant-a")
+        reowned = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        return failed, blocked, completed, retried, changed, reowned
 
-    failed, blocked, completed = asyncio.run(run())
+    failed, blocked, completed, retried, changed, reowned = asyncio.run(run())
     assert failed["status"] == blocked["status"] == "ERROR"
-    assert completed["status"] == "SUCCESS"
+    assert completed["status"] == retried["status"] == "SUCCESS"
+    assert changed["status"] == reowned["status"] == "ERROR"
     assert sp.store.get("p1")["tenant_id"] == "shared"
     assert sp.store.get("p1")["owner_revision"] == "new"
     state = store.snapshot()
@@ -392,6 +398,38 @@ def test_tenant_return_retries_after_hardware_mismatch_and_closes_old_session(mo
     assert channel.pending_out() == 0
     assert sent == [("CONSOLE_CLOSED", {"session_id": "old-session"})]
     assert b"old owner" in {p.read_bytes() for p in (tmp_path / "history").glob("p1-*.log")}
+
+
+def test_inferred_return_rechecks_address_under_owner_lock(monkeypatch, tmp_path):
+    """A changed passive identity must not be assigned using an old subnet plan."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    port = {"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "uart"}
+    hardware = dpa_scoped.confirmed_hardware([port], "p1")[0]
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [port])
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "admin", "name": "pool"}, "pool-pass")
+    sp._dpa_scope_store = store
+    sp.store.update("p1", owner_revision="old", probe={"identity": {"ip": "192.0.2.1"}})
+    change_owner = sp._change_port_owner
+
+    def identity_changes(*args):
+        sp.store.update("p1", probe={"identity": {"ip": "192.0.2.2"}})
+        change_owner(*args)
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_change_port_owner", identity_changes)
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+    payload = {"tenant_id": "tenant-a", "pool_tenant": "shared", "operation": "delete-2",
+               "expected_generation": generation, "ports": {
+                   "p1": {"hardware": hardware, "before": "old", "after": "new",
+                          "owner": "", "device_ip": "192.0.2.1"}}}
+    result = asyncio.run(sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload))
+    assert result["status"] == "ERROR"
+    assert sp.store.get("p1").get("tenant_id", "") == ""
+    assert store.snapshot()["phase"] == "quarantined"
 
 
 def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp_path):

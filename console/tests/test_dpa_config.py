@@ -166,6 +166,15 @@ def test_scoped_return_to_pool_is_durable_and_fences_other_mutations(tmp_path):
     assert state["bindings"]["p1"] == {"tenant": "shared", "hardware": "hardware-a"}
     assert state["bindings"]["p2"]["tenant"] == "tenant-b"
     assert "tenant-a" not in state["credentials"]
+    store = dpa_scoped.ScopedDpaStore(path)
+    store.confirm_return("operation-1", "tenant-a", "shared", plan)
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="receipt"):
+        store.confirm_return("operation-1", "tenant-a", "shared", {})
+    with pytest.raises(dpa_scoped.ScopedDpaError, match="already completed"):
+        store.prepare_return(generation, "tenant-a", "operation-1", plan)
+    generation = store.quarantine(generation)
+    assert store.snapshot()["completed_returns"]["operation-1"]["ports"] == plan
+    generation = store.activate_pool(generation)
     with pytest.raises(dpa_scoped.ScopedDpaError, match="not previously used"):
         store.validate_binding("p1", "hardware-a", "tenant-c",
                                {"bucket": "tenant-c", "name": "dpa"}, "tenant-password")
