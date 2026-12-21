@@ -246,6 +246,16 @@ async def test_partial_vm_reply_keeps_rows_and_blocks_missing_vm_deletes():
 
 
 @pytest.mark.asyncio
+async def test_empty_partial_vm_reply_is_still_marked_incomplete():
+    """An empty partial live reply is still incomplete, so missing VMs are not deleted."""
+    hub = _Hub({"partial": {"vms": [], "partial": True}})
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["partial"], {}, failed=failed)
+    assert out["vms"] == []
+    assert failed == ["partial"]
+
+
+@pytest.mark.asyncio
 async def test_vms_all_spokes_fail_raises_for_warm_fallback():
     hub = _Hub({"pxmx-1": {}, "cs-06": {}}, fail=["pxmx-1", "cs-06"])
     with pytest.raises(Exception):

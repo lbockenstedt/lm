@@ -197,6 +197,7 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
 
     all_nodes: List[Dict] = _freshest_by_key(_node_rows())
     failed_agents = []
+    live_ok = 0  # agents whose live reply was healthy, even when their inventory is empty
     partial = False
 
     if not all_nodes:
@@ -221,6 +222,7 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                     or res.get("error")):
                 failed_agents.append(aid)
                 continue
+            live_ok += 1
             partial = partial or res.get("partial") is True
             for node in res.get("nodes", []):
                 key = node.get("node") or f"{aid}:{node.get('node', '')}"
@@ -258,7 +260,9 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 ]
             return result
 
-    if failed_agents and not all_nodes:
+    # Error only when no live agent answered: a healthy empty reply beside a
+    # failed one is a partial live answer, not a total query failure.
+    if failed_agents and not all_nodes and not live_ok:
         return {"status": "ERROR", "message": "GET_NODE_STATS inventory is incomplete"}
 
     result = {"status": "SUCCESS", "nodes": all_nodes}
@@ -564,6 +568,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     all_vms: List[Dict] = []
     seen_vms = set()
     failed_agents = []
+    live_ok = 0  # agents whose live reply was healthy, even when their VM list is empty
     for aid, res in zip(aids, results):
         if isinstance(res, Exception) or not isinstance(res, dict):
             failed_agents.append(aid)
@@ -572,6 +577,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 or res.get("error")):
             failed_agents.append(aid)
             continue
+        live_ok += 1
         cluster = res.get("cluster", aid)
         for vm in res.get("vms", []):
             vmid = vm.get("vmid", "?")
@@ -641,9 +647,14 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                 ]
             return result
 
-    if failed_agents:
+    # Error only when no live agent answered; otherwise the empty list is a
+    # partial live answer (a failed agent may own VMs we could not fetch).
+    if failed_agents and not live_ok:
         return {"status": "ERROR", "message": "PXMX_LIST_VMS inventory is incomplete"}
 
-    # Nothing anywhere: return the empty list.
-    return {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
-            "agent_count": len(cp.connected_agents)}
+    # Nothing anywhere: return the empty list, marked partial if any agent failed.
+    result = {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
+              "agent_count": len(cp.connected_agents)}
+    if failed_agents:
+        result["partial"] = True
+    return result

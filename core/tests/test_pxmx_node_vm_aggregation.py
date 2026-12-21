@@ -445,6 +445,48 @@ def test_list_vms_uses_only_failed_agents_saved_rows():
     assert [vm["vmid"] for vm in result["vms"]] == [101]
 
 
+def test_get_node_stats_mixed_empty_success_and_failure_is_partial_not_error():
+    """A healthy empty inventory plus a failed agent is a partial live answer.
+
+    The successful-empty agent's older disk snapshot must not be substituted."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "empty": [_runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "nodes": [{"node": "old-empty-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["nodes"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_list_vms_mixed_empty_success_and_failure_is_partial_not_error():
+    """A healthy empty VM list plus a failed agent is a partial live answer.
+
+    The successful-empty agent's older disk snapshot must not be substituted."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "vms": [{"vmid": 202, "node": "pve2"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["vms"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
 # ── handle_system_command wiring (mirrors GET_AGENTS) ────────────────────
 
 class _CPWithDispatch(BaseControlPlane):
