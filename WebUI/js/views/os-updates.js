@@ -811,11 +811,15 @@ function _osuNeedsReboot(n) { return !!n.reboot_required && !_osuRebootScheduled
 
 // How the node's automatic reboot ended when it did not end cleanly, as the hub reports it
 // (reboot_state): the node was never rebooted, the reboot failed, the command went out but no answer
-// came back (the node may be rebooting), or the node is left in HA maintenance mode (rebooted or
-// not). Each needs a different follow-up, so each has its own badge.
+// came back (the node may be rebooting), or the last run could not confirm the node was taken out of
+// HA maintenance mode (rebooted or not). Each needs a different follow-up, so each has its own badge.
 const _OSU_REBOOT_BADGES = {
     not_started: 'not rebooted', failed: 'reboot failed',
-    unconfirmed: 'reboot not confirmed', drained: 'left in maintenance',
+    unconfirmed: 'reboot not confirmed', drained: 'maintenance unverified',
+};
+// The drained badge's explanation: it describes the last run's result, not the current HA state.
+const _OSU_REBOOT_TITLES = {
+    drained: 'The last run could not confirm this node was taken out of maintenance mode, so it needs verification. This is not the current HA state.',
 };
 function _osuRebootProblem(item) {
     const s = item && item.reboot_state;
@@ -865,7 +869,7 @@ function _osuClassify(n, run, busy) {
     if (st === 'snapshotting' || st === 'applying' || st === 'rebooting') { group = 'patching'; badge = _osuBadge(`${st}…`, 'blue'); }
     // The node's automatic reboot did not end cleanly (see _OSU_REBOOT_BADGES): a person has to look,
     // even when the patch itself worked and no reboot is still due.
-    else if ((st === 'done' || st === 'failed') && _osuRebootProblem(item)) { group = 'attention'; badge = _osuBadge(_OSU_REBOOT_BADGES[item.reboot_state], 'red'); }
+    else if ((st === 'done' || st === 'failed') && _osuRebootProblem(item)) { group = 'attention'; badge = _osuBadge(_OSU_REBOOT_BADGES[item.reboot_state], 'red', _OSU_REBOOT_TITLES[item.reboot_state]); }
     else if (st === 'failed' || st === 'interrupted') { group = 'attention'; badge = _osuBadge(st, 'red'); }
     else if (st === 'queued') { group = 'patching'; badge = _osuBadge('queued', 'slate'); }
     // Never patched this run (cancelled, or the window ended): still pending, and the user asked for it.
@@ -1064,6 +1068,8 @@ function _osuRowHtml(c, busy) {
     else if (item && item.status === 'done' && item.mode === 'packages') msg.push(safeHtml`<div class="text-xs text-slate-500 mt-1">upgraded ${(item.packages || []).join(', ')}</div>`);
     if (item && item.snapshot) msg.push(safeHtml`<div class="text-xs text-slate-500 mt-1">snapshot: ${item.snapshot}</div>`);
     if (item && item.auto_reboot) msg.push(safeHtml`<div class="text-xs ${_osuRebootProblem(item) || item.auto_reboot.startsWith('failed') ? 'text-red-600' : 'text-slate-500'} mt-1">reboot: ${item.auto_reboot}</div>`);
+    // A reconciled warning keeps the failure it replaced, so the page still shows what the last run said.
+    if (item && item.previous_auto_reboot) msg.push(safeHtml`<div class="text-xs text-slate-500 mt-1">last run: ${item.previous_auto_reboot}</div>`);
     const meta = [n.kind, n.flavor, n.pve_cluster && n.pve_cluster.name ? 'PVE cluster ' + n.pve_cluster.name : ''].filter(Boolean).join(' · ');
     return safeHtml`<div id="osu-node-${key}" class="py-3 flex flex-wrap items-start gap-x-4 gap-y-2">
         <div class="w-5 pt-0.5">${nodeBox}</div>

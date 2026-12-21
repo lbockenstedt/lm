@@ -153,6 +153,9 @@ _MAINT_POLL_S = 15.0
 _MAINT_MIGRATE_TIMEOUT_S = 60 * 60.0
 _MAINT_PREFLIGHT_TIMEOUT_S = 2 * 60 * 60.0
 _MAINT_PREFLIGHT_FEATURE = "maintenance-preflight-v1"
+# A PXMX agent that advertises this feature reports ``maintenance_status`` in its update check and
+# proves a disable with a live HA reply. Every peer must have it before any clustered node is drained.
+_MAINT_SAFETY_FEATURE = "maintenance-safety-v1"
 _REBOOT_GRACE_S = 90.0          # shutdown -r +1, plus time to go down
 _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 # How a run item's automatic reboot ended (``reboot_state``; ``auto_reboot`` is the text). They
@@ -215,6 +218,48 @@ def _maint_state_ok(r: Dict[str, Any]) -> bool:
             and isinstance(r.get("local_guests"), list) and isinstance(r.get("draining"), bool)
             and all(isinstance(guest, str) and guest
                     for guest in r["ha_guests"] + r["local_guests"]))
+
+
+def _maint_cleared(r: Dict[str, Any]) -> bool:
+    """True only when a maintenance reply proves the node is out of maintenance mode: a trusted
+    reply (``_maint_state_ok``), ``maintenance`` strictly False, ``draining`` strictly False, and
+    ``busy`` absent or strictly False (a mutation still underway is not clear). A bare SUCCESS is
+    not proof, so a malformed, true or unknown state never counts as cleared."""
+    return (_maint_state_ok(r) and r.get("maintenance") is False and r.get("draining") is False
+            and r.get("busy", False) is False)
+
+
+def _maint_disable_outcome(r: Dict[str, Any]) -> "tuple[bool, str]":
+    """``(cleared, text)`` for a maintenance disable reply. Only ``_maint_cleared`` is cleared; a
+    SUCCESS that does not prove it is named as unverified, never reported as cleared."""
+    if _maint_cleared(r):
+        return True, "maintenance mode cleared"
+    if r.get("status") == "SUCCESS":
+        msg = "the reply did not prove maintenance mode is off"
+    else:
+        # Only the hub's own skip (updating AND draining) means nothing was sent; a draining
+        # agent's real error keeps its own message.
+        msg = _NOT_SENT_UPDATING if r.get("updating") and r.get("draining") else r.get("message", "")
+    return False, f"maintenance mode NOT cleared: {msg}"
+
+
+def _maint_status_of(d: Dict[str, Any]) -> Dict[str, Any]:
+    """The live ``maintenance_status`` of an OS_UPDATE_CHECK reply, kept only from a dict and only
+    with its status, maintenance, draining, busy and message fields as the agent sent them (raw,
+    never coerced). A reply without the dict yields nothing, so an old agent is not "clear"."""
+    ms = d.get("maintenance_status")
+    if not isinstance(ms, dict):
+        return {}
+    return {"maintenance_status": {k: ms[k] for k in
+                                   ("status", "maintenance", "draining", "busy", "message") if k in ms}}
+
+
+def _maint_verified_clear(ms: Any) -> bool:
+    """True when a live ``maintenance_status`` proves maintenance mode is off: SUCCESS, with
+    maintenance and draining strictly False and busy present and strictly False. A missing or
+    non-bool field is not proof."""
+    return (isinstance(ms, dict) and ms.get("status") == "SUCCESS" and ms.get("maintenance") is False
+            and ms.get("draining") is False and ms.get("busy") is False)
 
 
 def _legacy_reboot_state(text: str) -> str:
@@ -574,6 +619,7 @@ class HubOsUpdatesMixin:
             "features": d.get("features") or [],
             "apply_blocker": d.get("apply_blocker") or "",
             "pve_cluster": d.get("pve_cluster") or {},
+            **_maint_status_of(d),
             "checked_at": time.time(),
             # Popped by osu_check_fleet and the other stores; never in the snapshot or the state.
             "_boot_id": str(d.get("boot_id") or ""),
@@ -596,10 +642,12 @@ class HubOsUpdatesMixin:
         # Move each node's package inventory into the state's inventory map.
         st = self._osu_state()
         inventory = st.setdefault("inventory", {})
+        strict_ok: Dict[str, bool] = {}
         for n in nodes:
             key = f"{n['kind']}:{n['id']}"
             n.pop("_boot_id", None)  # internal to the reboot check; never stored
-            n.pop("_strict_ok", None)
+            # Captured before the pop: the drained-run reconciliation needs the strict reading.
+            strict_ok[key] = n.pop("_strict_ok", None) is True
             inv = n.pop("_inventory", None)
             if inv is None:
                 continue  # unreachable/unmanaged: keep the last inventory we had
@@ -609,6 +657,8 @@ class HubOsUpdatesMixin:
                 inventory.pop(key, None)  # node too old to report one
         # Fresh results by node key.
         fresh = {f"{n['kind']}:{n['id']}": n for n in nodes}
+        # A verified-clear fresh check settles a last run's "left in maintenance" warning.
+        self._osu_reconcile_drained(st.get("run") or {}, fresh, strict_ok, time.time())
         # A node not connected right now (a check just after a hub restart,
         # before the fleet reconnects) keeps its last result; the snapshot only
         # shows live nodes, so it reappears with data once it reconnects.
@@ -625,6 +675,31 @@ class HubOsUpdatesMixin:
         await asyncio.to_thread(self._osu_feeds_for, inventory)
         asyncio.ensure_future(self.osu_warm_cache())
         return self.osu_snapshot()
+
+    def _osu_reconcile_drained(self, run: Dict[str, Any], fresh: Dict[str, Dict[str, Any]],
+                               strict_ok: Dict[str, bool], now: float) -> None:
+        """Settle a last run's "left in maintenance" warning from a fresh check. Only a strict clean
+        OS check plus a live maintenance_status that proves maintenance is off clears it. This is
+        read-only: it never disables, reboots, or changes the failed patch status and message. The
+        reboot itself is still open, so it is never reported as a success."""
+        for item in run.get("items") or []:
+            if item.get("reboot_state") != _REBOOT_DRAINED:
+                continue
+            key = item.get("key")
+            node = fresh.get(key)
+            if node is None or not strict_ok.get(key) or not _maint_verified_clear(
+                    node.get("maintenance_status")):
+                continue
+            # Keep the old failure text; the new text says what is verified and what is still open.
+            item["previous_auto_reboot"] = item.get("auto_reboot", "")
+            if node.get("reboot_required") is True:
+                item["auto_reboot"] = "maintenance verified clear; reboot still required"
+                item["reboot_state"] = _REBOOT_NOT_STARTED
+            else:
+                item["auto_reboot"] = "maintenance verified clear; no reboot currently required"
+                item["reboot_state"] = _REBOOT_OK
+            item["maintenance_verified_at"] = now
+            logger.info("OS-UPDATE: %s maintenance verified clear by a fresh check", key)
 
     # ── auto-check schedule (WebUI-configurable) ────────────────────────────
     def _osu_autocheck_cfg(self) -> Dict[str, Any]:
@@ -1829,8 +1904,8 @@ class HubOsUpdatesMixin:
         # without the operator having to hit Check again.
         try:
             await self.osu_check_fleet(refresh=False)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 — the run is over; a failed refresh must still be seen
+            logger.error("OS-UPDATE: refresh after the run failed: %s", exc, exc_info=True)
 
 
     def _osu_failure_cause(self, n: Dict[str, Any], message: str) -> str:
@@ -1885,7 +1960,8 @@ class HubOsUpdatesMixin:
         if (not cluster or not node or type(count) is not int or count < 2
                 or len(peers) != count or len(set(names)) != count or node not in names
                 or any(not isinstance(name, str) or not name for name in names)
-                or any(_MAINT_PREFLIGHT_FEATURE not in (p.get("features") or []) for p in peers)):
+                or any(_MAINT_PREFLIGHT_FEATURE not in (p.get("features") or []) for p in peers)
+                or any(_MAINT_SAFETY_FEATURE not in (p.get("features") or []) for p in peers)):
             raise RuntimeError("every cluster node needs a connected, updated Proxmox agent")
         owner = spoke_owner_tenant(self, n.get("spoke_id"))
 
@@ -1971,12 +2047,7 @@ class HubOsUpdatesMixin:
         ``(cleared, text)``: the disable can fail too, which leaves the node
         drained and must not be reported as cleared."""
         r = await self._osu_maintenance(n, "disable")
-        if r.get("status") == "SUCCESS":
-            return True, "maintenance mode cleared"
-        # Only the hub's own skip (updating AND draining) means nothing was sent; a draining
-        # agent's real error keeps its own message.
-        msg = _NOT_SENT_UPDATING if r.get("updating") and r.get("draining") else r.get("message", "")
-        return False, f"maintenance mode NOT cleared: {msg}"
+        return _maint_disable_outcome(r)
 
     async def _osu_cluster_reboot(self, n: Dict[str, Any], run: Dict[str, Any],
                                   actor: str = _AUTOREBOOT_ACTOR, *,
@@ -2014,9 +2085,25 @@ class HubOsUpdatesMixin:
         reboot state)``; the states are listed at ``_REBOOT_OK``."""
         # Show progress and log.
         key, label = f"{n['kind']}:{n['id']}", n["label"]
-        preflight_id = await self._osu_preflight_cluster(n, run) if apply_item is not None else ""
+        # Only a cluster node (pve_cluster set) is preflighted: its peers can hold locks. A standalone
+        # Proxmox host has no peers, so its Reboot button keeps the legacy maintenance route, with no
+        # preflight and no "_preflight_id".
+        preflight_id = ""
+        if n.get("pve_cluster"):
+            # Every clustered reboot, the Reboot button included, first proves through the preflight that
+            # every peer is clear (no active or aborted drain left by an earlier run). A refused preflight
+            # sends no enable, so the node is not drained and nothing is handed back.
+            try:
+                preflight_id = await self._osu_preflight_cluster(n, run)
+            except Exception as exc:  # noqa: BLE001 — refused before any maintenance request was sent
+                logger.error("OS-UPDATE: %s preflight refused, not rebooted: %s", label, exc)
+                if apply_item is not None:
+                    apply_item.update(message=str(exc), cause=str(exc), apply_succeeded=False)
+                return (f"failed: preflight: {exc} — maintenance mode not entered, not rebooted, rest of "
+                        "the run stopped"), True, _REBOOT_NOT_STARTED
         if preflight_id:
             n = {**n, "_preflight_id": preflight_id}
+        if preflight_id and apply_item is not None:
             preflight_completed = time.monotonic()
             # Stop the roll too: the next clustered node must not be patched past a failed snapshot.
             if not await self._osu_prepatch_snapshot(n, run, apply_item):
@@ -2215,14 +2302,12 @@ class HubOsUpdatesMixin:
             await asyncio.sleep(_MAINT_POLL_S)
         # Clear maintenance mode and report.
         r = await self._osu_maintenance(n, "disable")
-        cleared = r.get("status") == "SUCCESS"
+        cleared, left = _maint_disable_outcome(r)
         logger.log(logging.INFO if cleared else logging.ERROR,
-                   "OS-UPDATE: %s back from its reboot; maintenance mode %s",
-                   label, "cleared" if cleared else "NOT cleared")
+                   "OS-UPDATE: %s back from its reboot; %s", label, left)
         if not cleared:
             # The node is rebooted but still drained: the next node must not go down meanwhile.
-            return (f"rebooted, but maintenance mode NOT cleared: {r.get('message', '')}", True,
-                    _REBOOT_DRAINED)
+            return (f"rebooted, but {left}", True, _REBOOT_DRAINED)
         return "rebooted (cluster maintenance mode)", False, _REBOOT_OK
 
     async def _osu_auto_reboot(self, run: Dict[str, Any]) -> None:
