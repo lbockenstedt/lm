@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from messaging import pxmx_node_vm_aggregation as inventory
 from routes import pxmx
 
 
@@ -134,6 +135,39 @@ async def test_empty_cache_warning_respects_current_owner_and_hidden_hosts(
     assert (out.get("stale") is True) is expected
     assert "_pxmx_empty_cache_agents" not in out
     assert "_pxmx_stale_spokes" not in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant,hidden,expected", [
+    ("tenant-a", set(), True),
+    ("tenant-a", {"host-a"}, False),
+    ("tenant-b", set(), False),
+])
+async def test_tag_filtered_cache_owners_remain_tenant_and_hidden_scoped(tenant, hidden, expected):
+    """Filtered owners must still pass current tenant and hidden-host checks."""
+    cp = SimpleNamespace(connected_agents={}, disk_cache={
+        "agent-a": {"hostname": "host-a", "vms": []},
+        "agent-b": {"hostname": "host-b", "vms": [
+            {"node": "host-b", "vmid": 1, "tags": ["other"]}]},
+    })
+    reply = await inventory.list_vms(cp, {
+        "tag_filter": "wanted", "include_empty_cache_owners": True,
+    })
+    hub = _Hub({"cached": reply})
+    hub.state = SimpleNamespace(system_state={
+        "agent_config": {
+            "agent-a": {"client_simulation": {"tenant_pinned": True, "tenant_id": "tenant-a"}},
+            "agent-b": {"client_simulation": {"tenant_pinned": True, "tenant_id": "tenant-b"}},
+        },
+        "module_metadata": {},
+    })
+    hub.get_spoke_for_agent = lambda agent, fallback_hypervisor=False: "cached"
+    out = await pxmx._aggregate_pxmx_vms(hub, ["cached"], {}, tenant=tenant)
+    out = pxmx._filter_pxmx_inventory(hub, out, tenant, ["cached"])
+    out = pxmx._pxmx_hide_empty_cache_agents(out, hidden)
+    out = pxmx._pxmx_visible_stale(out, ("vms",))
+    assert (out.get("stale") is True) is expected
+    assert "_pxmx_empty_cache_agents" not in out
 
 
 @pytest.mark.asyncio
