@@ -220,19 +220,23 @@ def _maint_state_ok(r: Dict[str, Any]) -> bool:
                     for guest in r["ha_guests"] + r["local_guests"]))
 
 
-def _maint_cleared(r: Dict[str, Any]) -> bool:
+def _maint_cleared(r: Dict[str, Any], *, allow_missing_busy: bool = False) -> bool:
     """True only when a maintenance reply proves the node is out of maintenance mode: a trusted
     reply (``_maint_state_ok``), ``maintenance`` strictly False, ``draining`` strictly False, and
-    ``busy`` absent or strictly False (a mutation still underway is not clear). A bare SUCCESS is
-    not proof, so a malformed, true or unknown state never counts as cleared."""
+    ``busy`` strictly False (a mutation still underway is not clear). A bare SUCCESS is not proof,
+    so a malformed, true, null or unknown state never counts as cleared. ``allow_missing_busy``
+    (keyword only; the caller sets it only for a legacy standalone Proxmox target) also accepts a
+    reply with no ``busy`` field at all. A present ``busy`` is always checked strictly, never coerced."""
+    busy_ok = r.get("busy") is False or (allow_missing_busy and "busy" not in r)
     return (_maint_state_ok(r) and r.get("maintenance") is False and r.get("draining") is False
-            and r.get("busy", False) is False)
+            and busy_ok)
 
 
-def _maint_disable_outcome(r: Dict[str, Any]) -> "tuple[bool, str]":
-    """``(cleared, text)`` for a maintenance disable reply. Only ``_maint_cleared`` is cleared; a
-    SUCCESS that does not prove it is named as unverified, never reported as cleared."""
-    if _maint_cleared(r):
+def _maint_disable_outcome(r: Dict[str, Any], *, allow_missing_busy: bool = False) -> "tuple[bool, str]":
+    """``(cleared, text)`` for a maintenance disable reply. Only ``_maint_cleared`` (with the same
+    ``allow_missing_busy`` choice) is cleared; a SUCCESS that does not prove it is named as
+    unverified, never reported as cleared."""
+    if _maint_cleared(r, allow_missing_busy=allow_missing_busy):
         return True, "maintenance mode cleared"
     if r.get("status") == "SUCCESS":
         msg = "the reply did not prove maintenance mode is off"
@@ -2043,11 +2047,16 @@ class HubOsUpdatesMixin:
                     logger.warning("OS-UPDATE: preflight cancellation unconfirmed: %s", exc)
 
     async def _osu_leave_maintenance(self, n: Dict[str, Any]) -> "tuple[bool, str]":
-        """Turn maintenance mode off after a failed cluster reboot. Returns
-        ``(cleared, text)``: the disable can fail too, which leaves the node
-        drained and must not be reported as cleared."""
+        """Turn maintenance mode off and return ``(cleared, text)``. The disable can fail too,
+        which leaves the node drained and must not be reported as cleared. Only a legacy standalone
+        Proxmox target (no ``pve_cluster`` and no maintenance-safety-v1 feature) may omit ``busy``
+        from its clear reply; every other target, and every present ``busy`` value, must be strictly
+        False. Every path that hands a node back uses this one policy."""
+        # Why: old standalone agents never sent busy; clustered and safety-capable ones must prove it.
+        legacy_standalone = (not n.get("pve_cluster")
+                             and _MAINT_SAFETY_FEATURE not in (n.get("features") or []))
         r = await self._osu_maintenance(n, "disable")
-        return _maint_disable_outcome(r)
+        return _maint_disable_outcome(r, allow_missing_busy=legacy_standalone)
 
     async def _osu_cluster_reboot(self, n: Dict[str, Any], run: Dict[str, Any],
                                   actor: str = _AUTOREBOOT_ACTOR, *,
@@ -2301,8 +2310,7 @@ class HubOsUpdatesMixin:
                         "rest of the run stopped"), True, _REBOOT_DRAINED
             await asyncio.sleep(_MAINT_POLL_S)
         # Clear maintenance mode and report.
-        r = await self._osu_maintenance(n, "disable")
-        cleared, left = _maint_disable_outcome(r)
+        cleared, left = await self._osu_leave_maintenance(n)
         logger.log(logging.INFO if cleared else logging.ERROR,
                    "OS-UPDATE: %s back from its reboot; %s", label, left)
         if not cleared:
