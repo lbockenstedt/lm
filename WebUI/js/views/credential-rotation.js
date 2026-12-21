@@ -165,7 +165,7 @@ function renderRotation(root, bucket, secrets) {
                 const noTarget = pendingModules.length > 0
                     && pendingModules.every(module => module.reason_code === 'no_connected_target');
                 showToast(pending
-                    ? (noTarget ? 'Saved; no matching connected agent. Device passwords are unchanged.'
+                    ? (noTarget ? 'Saved; at least one module has no matching connected agent. Device passwords are unchanged.'
                         : 'Saved; module credential refresh is pending. Device passwords are unchanged.')
                     : 'Rotation action completed', result.module_refresh?.status === 'pending' ? 'warning' : 'success');
                 await load();

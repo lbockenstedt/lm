@@ -259,6 +259,35 @@ def test_rotation_controls_stage_write_only_values_and_escape_report():
     ]
 
 
+def test_rotation_reports_no_target_without_obscuring_other_module_delivery():
+    """A missing target for one module does not imply all agents are offline."""
+    module = (WEBUI / "js/views/credential-rotation.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'credvault';
+        globalThis.lmViews = {{}};
+        const toasts = [];
+        globalThis.showToast = (...args) => toasts.push(args);
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        globalThis.fetch = async (_url, options) => ({{ok: true, json: async () =>
+            options.method === 'GET'
+                ? {{policy: {{}}, groups: [], counts: {{}}, targets: []}}
+                : {{module_refresh: {{status: 'pending', modules: {{
+                    nw: {{status: 'pending', reason_code: 'no_connected_target'}},
+                    console: {{status: 'queued'}}
+                }}}}}}}});
+        await import({json.dumps(module)});
+        lmViews.credentialRotation(root, 't1', []);
+        await new Promise(setImmediate);
+        root._lmActions.policy({{elements: {{period: {{value: '60'}}, enabled: {{checked: true}}}},
+            querySelectorAll: () => []}});
+        await new Promise(setImmediate);
+        console.log(JSON.stringify(toasts));
+    """)
+    assert result == [["Saved; at least one module has no matching connected agent. "
+                       "Device passwords are unchanged.", "warning"]]
+
+
 def test_rotation_ignores_stale_bucket_reply():
     """Switching buckets discards a slow prior response."""
     module = (WEBUI / "js/views/credential-rotation.js").as_uri()
