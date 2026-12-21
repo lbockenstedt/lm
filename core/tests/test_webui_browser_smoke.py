@@ -255,6 +255,7 @@ def test_llm_dashboard_shows_worker_status_badges_and_tooltips(hub_url_and_sessi
             }))
             page.goto(base + "/")
             page.wait_for_function("window.lmCoreLoaded && typeof currentUser !== 'undefined' && !!currentUser")
+            page.wait_for_function(APP_READY)
             # The nav entry is a button: it must carry its icon and span the nav like its div siblings.
             # The fake hub cannot serve the status poll, so build the dynamic nav directly.
             page.evaluate("_rebuildMainNav([], [])")
@@ -313,6 +314,7 @@ def test_llm_dashboard_saves_appbuilder_work_rule(hub_url_and_session):
                 {"id": "acme", "name": "Acme"}, {"id": "shared", "name": "Shared", "shared": True}]}))
             page.goto(base + "/")
             page.wait_for_function("window.lmCoreLoaded && typeof currentUser !== 'undefined' && !!currentUser")
+            page.wait_for_function(APP_READY)
             page.evaluate("_rebuildMainNav([], [])")
             page.locator("#nav-llm").click()
             page.get_by_text("AppBuilder work", exact=True).wait_for()
