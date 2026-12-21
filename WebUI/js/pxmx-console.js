@@ -3444,22 +3444,20 @@ function openConsoleDpaModal() {
         <div class="text-xs text-slate-500 mt-1">Address shown to users in the ssh command (leave blank to auto-detect)</div></div>
       <div><label class="text-xs text-slate-500 font-bold">Allow from</label>
         <input id="dpa-allow" placeholder="source IPs/CIDRs, comma-separated (blank = any)" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-1"></div>
-      <div><label class="text-xs text-slate-500 font-bold">Password</label>
-        <input id="dpa-password" type="password" autocomplete="new-password" placeholder="leave blank to keep current" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm mt-1">
-        <div><label class="flex items-center space-x-2 mt-1">
-          <input type="checkbox" id="dpa-clear-password" class="rounded">
-          <span class="text-sm">Remove password</span>
-        </label></div></div>
+      ${_vaultCredSelectHtml('dpa-vault-credential')}
+      <p class="text-xs text-slate-500">Enable DPA to choose or change its Vault password.</p>
       <div><label class="text-xs text-slate-500 font-bold">Authorized SSH keys</label>
         <textarea id="dpa-keys" rows="3" class="w-full border border-slate-300 rounded-md px-3 py-2 text-sm font-mono mt-1 text-xs" placeholder="authorized SSH public keys, one per line"></textarea></div>
       <div class="pt-3 flex justify-end gap-3">
         <button onclick="this.closest('#console-dpa-modal').remove()" class="px-4 py-2 text-sm text-slate-600">Cancel</button>
-        <button onclick="saveConsoleDpa()" class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand px-6 py-2 rounded-full text-sm font-bold">Save</button>
+        <button id="dpa-save" onclick="saveConsoleDpa()" disabled class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand px-6 py-2 rounded-full text-sm font-bold">Save</button>
       </div>
     </div></div>`;
   document.body.appendChild(modal);
 
   const spokeSelect = modal.querySelector('#dpa-spoke');
+  modal.querySelector('#dpa-enabled').addEventListener('change', _consoleDpaSyncVault);
+  _consoleDpaSyncVault();
   // Every connected console server (admin list from the hub), so a server with
   // no port visible under the current tenant can still have DPA enabled.
   _consoleDpaSpokes.forEach(({ spoke_id, name }) => {
@@ -3475,7 +3473,12 @@ function openConsoleDpaModal() {
 }
 
 async function _consoleDpaLoad(spokeId) {
+  const modal = document.getElementById('console-dpa-modal');
   const statusEl = document.getElementById('dpa-status');
+  const spokeSelect = document.getElementById('dpa-spoke');
+  const saveButton = document.getElementById('dpa-save');
+  spokeSelect.disabled = true;
+  saveButton.disabled = true;
   try {
     const res = await fetch(`/api/console/dpa?spoke_id=${encodeURIComponent(spokeId)}`, {credentials:'same-origin'});
     if (!res.ok) {
@@ -3484,11 +3487,13 @@ async function _consoleDpaLoad(spokeId) {
       return;
     }
     const data = await res.json();
+    if (document.getElementById('console-dpa-modal') !== modal) return;
 
     const config = data.config;
     const status = data.runtime || {};
 
     document.getElementById('dpa-enabled').checked = !!config.enabled;
+    _consoleDpaSyncVault();
     document.getElementById('dpa-ssh-enabled').checked = !!config.ssh_enabled;
     document.getElementById('dpa-telnet-enabled').checked = !!config.telnet_enabled;
     document.getElementById('dpa-ssh-bind').value = config.ssh_bind || '';
@@ -3497,9 +3502,10 @@ async function _consoleDpaLoad(spokeId) {
     document.getElementById('dpa-telnet-base').value = config.telnet_base ? String(config.telnet_base) : '';
     document.getElementById('dpa-advertise-host').value = config.advertise_host || '';
     document.getElementById('dpa-allow').value = (config.allow || []).join(', ');
-    document.getElementById('dpa-password').value = '';
-    document.getElementById('dpa-clear-password').checked = false;
     document.getElementById('dpa-keys').value = config.authorized_keys || '';
+    await _fillVaultCredSelect('dpa-vault-credential', config.vault_credential,
+      {required: true, always: true});
+    if (document.getElementById('console-dpa-modal') !== modal) return;
 
     let statusText = `Password: ${config.has_password ? 'set' : 'not set'} · Advertised host: ${escapeHtml(status.advertise_host || '?')} · Listeners: ssh ${status.ssh_listeners}, telnet ${status.telnet_listeners}`;
     if (status.host_key_fingerprint) {
@@ -3510,9 +3516,18 @@ async function _consoleDpaLoad(spokeId) {
     }
 
     statusEl.innerHTML = statusText;
+    saveButton.disabled = false;
   } catch (e) {
     statusEl.textContent = 'Load failed: ' + e.message;
+  } finally {
+    spokeSelect.disabled = false;
   }
+}
+
+// A disabled DPA configuration cannot change its Vault password.
+function _consoleDpaSyncVault() {
+  document.getElementById('dpa-vault-credential').disabled =
+    !document.getElementById('dpa-enabled').checked;
 }
 
 async function saveConsoleDpa() {
@@ -3543,14 +3558,8 @@ async function saveConsoleDpa() {
   if (sshBase && !isNaN(sshBase)) body.ssh_base = sshBase;
   if (telnetBase && !isNaN(telnetBase)) body.telnet_base = telnetBase;
 
-  const passwordValue = document.getElementById('dpa-password').value;
-  if (passwordValue) {
-    body.password = passwordValue;
-  }
-
-  if (document.getElementById('dpa-clear-password').checked) {
-    body.clear_password = true;
-  }
+  if (enabled && _vaultCredMissing('dpa-vault-credential')) return;
+  if (enabled) body.vault_credential = _collectVaultCred('dpa-vault-credential');
 
   try {
     const res = await fetch('/api/console/dpa', {

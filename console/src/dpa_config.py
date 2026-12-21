@@ -207,6 +207,7 @@ class DpaConfigStore:
         # Never expose the hash; just say whether a password is set.
         cfg = self.effective()
         cfg["has_password"] = bool(cfg.pop("password_hash", ""))
+        cfg["vault_credential_supported"] = True
         return cfg
 
     def update(self, data: Dict[str, Any]) -> Tuple[bool, str]:
@@ -264,11 +265,24 @@ class DpaConfigStore:
         # A new password: enforce a minimum length and store only its scrypt hash.
         pw = data.get("password")
         if pw:
+            if "vault_credential" not in data:
+                return False, "a Credential Vault password is required"
             if len(str(pw)) < 8:
                 return False, "password must be at least 8 characters"
             new["password_hash"] = hash_password(str(pw))
+        if "vault_credential" in data:
+            ref = data["vault_credential"]
+            if (not isinstance(ref, dict) or set(ref) != {"bucket", "name"}
+                    or not all(isinstance(ref[k], str) and ref[k].strip()
+                               for k in ("bucket", "name"))):
+                return False, "a Credential Vault password is required"
+            if ref != new.get("vault_credential") and not pw:
+                return False, "changing the vault credential requires its password"
+            new["vault_credential"] = {"bucket": ref["bucket"].strip(), "name": ref["name"].strip()}
         # Validate the combined result as it would actually take effect.
         merged = {**DEFAULTS, **self._role, **new}
+        if merged.get("enabled") and (not merged.get("password_hash") or not merged.get("vault_credential")):
+            return False, "enable DPA with a Credential Vault password"
         # When both transports are on, their 200-port ranges must not overlap.
         if merged.get("telnet_enabled") and merged.get("ssh_enabled"):
             tb, sb = int(merged["telnet_base"]), int(merged["ssh_base"])

@@ -16,6 +16,12 @@ import le_cert_access as _lca
 import syslog_archive
 
 
+def _guard_legacy_dpa(role, config):
+    """New role loads must configure DPA through the vault-backed Console page."""
+    if role == "console" and isinstance(config, dict) and config.get("console_dpa_enabled"):
+        raise HTTPException(status_code=400, detail="Load the console role first, then enable DPA on the Console page")
+
+
 def _agent_role_preflight(hub, spoke_id):
     """Shared connected + authenticated preflight for the role-management routes
     (admin ``/api/agent/*`` and tenant ``/tenant/agent/*``). Raises 503 with an
@@ -262,6 +268,9 @@ async def _load_roles_impl(hub, spoke_id, data):
         _requested = [(r.get("role") if isinstance(r, dict) else r) for r in roles]
     elif data.get("role"):
         _requested = [data["role"]]
+    for entry in roles if isinstance(roles, list) and roles else [data]:
+        if isinstance(entry, dict):
+            _guard_legacy_dpa(entry.get("role"), entry.get("config"))
     # Refuse the whole request if any requested role would clash on a listener port.
     await _guard_listener_conflicts(hub, spoke_id, [r for r in _requested if r])
     # Batch request: load each role in turn, collecting a result per role.
@@ -847,6 +856,10 @@ def register(app, hub, ctx):
             payload = data.get("data", {})
             if not command:
                 raise HTTPException(status_code=400, detail="command is required")
+            if command.upper() == "LOAD_ROLE" and isinstance(payload, dict):
+                _guard_legacy_dpa(payload.get("role"), payload.get("config"))
+            if command.upper() in ("CONSOLE_SET_DPA", "CONSOLE_SET_DPA_PORT"):
+                raise HTTPException(status_code=400, detail="Use Console DPA settings to configure DPA")
             # Long-running agent ops (curl+install/manage.py) blow past the 5s
             # default request_response timeout — give them the 120s window used by
             # load-role. NETBOX_RESET_ADMIN_PASSWORD fetches install.sh + runs a
