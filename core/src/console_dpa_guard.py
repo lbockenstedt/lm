@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -27,14 +28,20 @@ class ConsoleDpaGuard:
         except FileNotFoundError:
             if self.marker.exists():
                 raise ConsoleDpaGuardError("Shared DPA ownership registry is missing")
-            data = {"version": 1, "owners": {}}
+            data = {"version": 2, "revision": None, "owners": {}}
         except (OSError, ValueError) as exc:
             raise ConsoleDpaGuardError("Shared DPA ownership registry is unreadable") from exc
         else:
-            if not self.marker.exists():
-                raise ConsoleDpaGuardError("Shared DPA ownership marker is missing")
-        if (not isinstance(data, dict) or set(data) != {"version", "owners"}
-                or data["version"] != 1 or not isinstance(data["owners"], dict)
+            try:
+                marker = self.marker.read_text().strip()
+            except OSError as exc:
+                raise ConsoleDpaGuardError("Shared DPA ownership marker is unreadable") from exc
+            if not isinstance(data, dict) or not marker or data.get("revision") != marker:
+                raise ConsoleDpaGuardError("Shared DPA ownership registry was restored or changed")
+        if (not isinstance(data, dict) or set(data) != {"version", "revision", "owners"}
+                or data["version"] != 2 or not isinstance(data["owners"], dict)
+                or (data["revision"] is not None
+                    and (not isinstance(data["revision"], str) or not data["revision"]))
                 or any(not isinstance(sid, str) or not sid
                        or not isinstance(tenants, list)
                        or any(not isinstance(tenant, str) or not tenant for tenant in tenants)
@@ -70,33 +77,31 @@ class ConsoleDpaGuard:
         self._pending.discard((console, tenant))
 
     def _write(self, data):
-        """Atomically persist and publish ownership before issuing a binding."""
+        """Persist the non-backup marker before the matching ownership record."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        marker = os.open(self.marker, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.fsync(marker)
-        finally:
-            os.close(marker)
-        directory = os.open(self.path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        fd, tmp = tempfile.mkstemp(prefix=".console-dpa-guard-", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump(data, stream, sort_keys=True)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, self.path)
-            directory = os.open(self.path.parent, os.O_RDONLY)
+        data["revision"] = uuid.uuid4().hex
+
+        def replace(path, text):
+            """Replace and sync one registry component."""
+            fd, tmp = tempfile.mkstemp(prefix=".console-dpa-guard-", dir=self.path.parent)
             try:
-                os.fsync(directory)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(text)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, path)
+                directory = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             finally:
-                os.close(directory)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+
+        # A partial update intentionally leaves a mismatch and fails closed.
+        replace(self.marker, data["revision"])
+        replace(self.path, json.dumps(data, sort_keys=True))
         self._data = data
 
     def remember(self, console, tenant):
