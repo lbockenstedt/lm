@@ -189,8 +189,13 @@ class RoyalSSHBroker:
             try:
                 sock.setblocking(False)
                 if len(self.gateways) > _MAX_GATEWAYS or not self.gateway_allowed(peer):
-                    sock.close()
-                    self.gateways.discard(gateway)
+                    try:
+                        sock.close()
+                    except OSError as exc:
+                        gateway.close_error = exc
+                        logger.error("Royal gateway socket close failed (%s)", type(exc).__name__)
+                    else:
+                        self.gateways.discard(gateway)
                     continue
                 gateway.task = asyncio.create_task(self._adopt_gateway(gateway))
                 gateway.task.add_done_callback(lambda task, item=gateway: self._gateway_done(item, task))

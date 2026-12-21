@@ -626,6 +626,51 @@ async def test_failed_accepted_socket_cleanup_is_reported():
         await broker.stop()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["disallowed_peer", "capacity"])
+async def test_rejected_gateway_close_failure_is_reported(monkeypatch, reason):
+    """A failed rejection close cannot be hidden by a later successful close."""
+    class BrokenSocket:
+        def __init__(self):
+            """Record close attempts."""
+            self.closes = 0
+
+        def setblocking(self, _blocking):
+            """Accept nonblocking setup."""
+
+        def close(self):
+            """Fail the first close; later calls do not prove it closed."""
+            self.closes += 1
+            if self.closes == 1:
+                raise OSError("close failed")
+
+    sock = BrokenSocket()
+
+    class Listener:
+        def __init__(self):
+            """Accept the test socket once."""
+            self.accepted = False
+
+        def accept(self):
+            """Return the test socket once."""
+            if self.accepted:
+                raise BlockingIOError()
+            self.accepted = True
+            return sock, ("127.0.0.1", 1)
+
+    broker = RoyalSSHBroker(SimpleNamespace())
+    broker.listener = Listener()
+    broker.running = True
+    monkeypatch.setattr(broker, "gateway_allowed", lambda _peer: reason == "capacity")
+    if reason == "capacity":
+        monkeypatch.setattr("proxy.src.royal_ssh._MAX_GATEWAYS", 0)
+    broker._accept_gateways()
+    assert len(broker.gateways) == 1
+    broker.listener = None
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        await broker.stop()
+
+
 @pytest.mark.parametrize("error", [errno.ECONNABORTED, errno.EINTR, errno.EMFILE, errno.ENFILE,
                                    errno.ENOBUFS, errno.ENOMEM])
 @pytest.mark.asyncio
