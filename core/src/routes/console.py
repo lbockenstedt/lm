@@ -1859,6 +1859,22 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=502, detail="Invalid DPA response from console spoke")
         return data
 
+    def _console_verified_ports(reply):
+        """Reject failed, malformed, or incomplete console inventory replies."""
+        envelope = reply.get("payload") if isinstance(reply, dict) else None
+        if (not isinstance(reply, dict) or reply.get("status") not in (None, "SUCCESS")
+                or (isinstance(envelope, dict) and envelope.get("status") not in (None, "SUCCESS"))):
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
+        try:
+            ports = _console_unwrap(reply)
+        except (AttributeError, TypeError) as exc:
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership") from exc
+        if (not isinstance(ports, dict) or ports.get("status") != "SUCCESS"
+                or not isinstance(ports.get("ports"), list)
+                or any(not isinstance(item, dict) for item in ports["ports"])):
+            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
+        return ports
+
     def _dpa_ref_matches_tenant(hub, sid, ref):
         """Only the console's current tenant may supply its DPA vault reference."""
         import cred_vault
@@ -2063,18 +2079,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=409, detail="Scoped DPA changed; reload and retry")
         reply = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
         _assert_dpa_owner(hub, sid, owner)
-        envelope = reply.get("payload") if isinstance(reply, dict) else None
-        if (not isinstance(reply, dict) or reply.get("status") not in (None, "SUCCESS")
-                or (isinstance(envelope, dict) and envelope.get("status") not in (None, "SUCCESS"))):
-            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
-        try:
-            ports = _console_unwrap(reply)
-        except (AttributeError, TypeError) as exc:
-            raise HTTPException(status_code=502, detail="Cannot verify console port ownership") from exc
-        if (not isinstance(ports, dict) or ports.get("status") != "SUCCESS"
-                or not isinstance(ports.get("ports"), list)
-                or any(not isinstance(p, dict) for p in ports["ports"])):
-            raise HTTPException(status_code=502, detail="Cannot verify console port ownership")
+        ports = _console_verified_ports(reply)
         matches = [p for p in ports["ports"] if isinstance(p, dict) and p.get("port_id") == port_id]
         if len(matches) != 1:
             raise HTTPException(status_code=409, detail="Console port is missing or ambiguous")
@@ -2411,9 +2416,19 @@ def register(app, hub, ctx):
             if guard.deleting(tenant):
                 raise HTTPException(status_code=409, detail="Tenant is being deleted")
         owner = hub.state.get_spoke_tenant(sid)
+        reply = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
+        _assert_dpa_owner(hub, sid, owner)
+        ports = _console_verified_ports(reply)
+        if ports.get("owner_revision_supported") is not True:
+            raise HTTPException(status_code=409, detail="Update the console spoke before assigning a port")
+        items = ports.get("ports")
+        matches = [item for item in items if item.get("port_id") == body.get("port_id")]
+        if len(matches) != 1 or not isinstance(matches[0].get("owner_revision"), str):
+            raise HTTPException(status_code=409, detail="Console port is missing or ambiguous")
         # Tell the spoke the new tenant ("" clears the override).
         r = await hub.request_response(sid, "CONSOLE_SET_TENANT", {
             "port_id": body.get("port_id"), "tenant_id": tenant,
+            "expected_owner_revision": matches[0]["owner_revision"],
         }, timeout=15.0)
         _assert_dpa_owner(hub, sid, owner)
         result = _console_dpa_result(r)

@@ -422,6 +422,7 @@ class ConsoleSpoke(BaseSpoke):
                     **p,
                     "alias": saved.get("alias", ""),
                     "tenant_id": saved.get("tenant_id", ""),  # per-port override; hub fills effective
+                    "owner_revision": self._owner_revision(pid),
                     "settings": self.store.settings(pid),
                     "probe": saved.get("probe", {}),
                     "in_use": snap["has_user"],          # a HUMAN/relay is attached (not the monitor)
@@ -440,7 +441,7 @@ class ConsoleSpoke(BaseSpoke):
             # under a new port_id (see the reconcile step in _emit_probe_result);
             # it never lingers here as a stale duplicate.
             # Return the list.
-            return {"status": "SUCCESS", "ports": ports}
+            return {"status": "SUCCESS", "owner_revision_supported": True, "ports": ports}
 
         # Recorded output for a port.
         if cmd == "CONSOLE_GET_CAPTURE":
@@ -537,7 +538,8 @@ class ConsoleSpoke(BaseSpoke):
             pid = data.get("port_id")
             if not pid:
                 return {"status": "ERROR", "message": "port_id is required"}
-            task = asyncio.create_task(self._set_port_tenant(pid, data.get("tenant_id", "")))
+            task = asyncio.create_task(self._set_port_tenant(
+                pid, data.get("tenant_id", ""), data.get("expected_owner_revision")))
             self._dpa_updates.add(task)
             task.add_done_callback(self._dpa_update_done)
             return await asyncio.shield(task)
@@ -1671,12 +1673,18 @@ class ConsoleSpoke(BaseSpoke):
         """Return the port's current ownership generation."""
         return self._owner_transition_epochs.get(port_id, self.store.get(port_id).get("owner_revision", ""))
 
-    async def _set_port_tenant(self, port_id, tenant):
+    async def _set_port_tenant(self, port_id, tenant, expected_revision=None):
         """Fence the old capture before publishing a new port owner."""
         if not isinstance(tenant, str):
             return {"status": "ERROR", "message": "Invalid port tenant"}
         async with self._dpa_lock():
             scope = self._dpa_scoped_state()
+            if expected_revision is not None and not isinstance(expected_revision, str):
+                return {"status": "ERROR", "message": "Invalid port ownership revision"}
+            if scope is not None and expected_revision is None:
+                return {"status": "ERROR", "message": "Update the hub before changing scoped port ownership"}
+            if expected_revision is not None and expected_revision != self._owner_revision(port_id):
+                return {"status": "ERROR", "message": "Port ownership changed; retry"}
             existing = self.store.get(port_id).get("tenant_id", "")
             if existing == tenant and port_id not in self._owner_transition_errors:
                 return {"status": "SUCCESS", "port_id": port_id, "tenant_id": tenant}

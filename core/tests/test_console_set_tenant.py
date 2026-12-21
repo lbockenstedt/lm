@@ -105,6 +105,9 @@ class _Hub:
 
     async def request_response(self, sid, cmd, payload, timeout=None):
         self.sent.append((sid, cmd, payload))
+        if cmd == "CONSOLE_LIST_PORTS":
+            return {"payload": {"data": {"status": "SUCCESS", "owner_revision_supported": True,
+                                         "ports": [{"port_id": "ttyUSB0", "owner_revision": "rev-1"}]}}}
         return {"payload": {"data": {"status": "SUCCESS", **payload}}}
 
 
@@ -139,14 +142,16 @@ def test_admin_assigns_port_to_shared_tenant():
     assert r.status_code == 200, r.text
     assert r.json()["tenant_id"] == "shared"
     assert app.state.hub.sent[-1] == (
-        "console-1", "CONSOLE_SET_TENANT", {"port_id": "ttyUSB0", "tenant_id": "shared"})
+        "console-1", "CONSOLE_SET_TENANT",
+        {"port_id": "ttyUSB0", "tenant_id": "shared", "expected_owner_revision": "rev-1"})
 
 
 def test_empty_tenant_clears_override():
     app, c = _client(role="admin")
     r = c.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": ""})
     assert r.status_code == 200, r.text
-    assert app.state.hub.sent[-1][2] == {"port_id": "ttyUSB0", "tenant_id": ""}
+    assert app.state.hub.sent[-1][2] == {"port_id": "ttyUSB0", "tenant_id": "",
+                                         "expected_owner_revision": "rev-1"}
 
 
 def test_missing_or_pending_tenant_is_not_assigned():
@@ -176,13 +181,29 @@ def test_port_id_required():
 def test_spoke_rejection_is_not_reported_as_success():
     app, client = _client(role="admin")
 
-    async def reject(*args, **kwargs):
+    original = app.state.hub.request_response
+
+    async def reject(sid, cmd, payload, **kwargs):
+        if cmd == "CONSOLE_LIST_PORTS":
+            return await original(sid, cmd, payload, **kwargs)
         return {"payload": {"data": {"status": "ERROR", "message": "A bound DPA port cannot be reassigned"}}}
 
     app.state.hub.request_response = reject
     response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "other"})
     assert response.status_code == 400
     assert "cannot be reassigned" in response.json()["detail"]
+
+
+def test_tenant_assignment_requires_spoke_revision_capability():
+    """An old spoke cannot accept a delayed unfenced owner assignment."""
+    app, client = _client(role="admin")
+
+    async def legacy(_sid, _cmd, _payload, **_kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "ports": [{"port_id": "ttyUSB0"}]}}}
+
+    app.state.hub.request_response = legacy
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "t1"})
+    assert response.status_code == 409 and "Update the console" in response.json()["detail"]
 
 
 def test_tenant_assignment_refreshes_the_port_cache():

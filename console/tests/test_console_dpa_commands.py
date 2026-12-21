@@ -271,6 +271,51 @@ def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp
     assert called == []
 
 
+def test_stale_tenant_assignment_cannot_replace_newer_owner(monkeypatch, tmp_path):
+    """A delayed owner change must match the port revision it observed."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+
+    async def run():
+        ports = await sp.handle_command("CONSOLE_LIST_PORTS", {})
+        revision = ports["ports"][0]["owner_revision"]
+        first = await sp.handle_command("CONSOLE_SET_TENANT", {
+            "port_id": "p1", "tenant_id": "a", "expected_owner_revision": revision,
+        })
+        delayed = await sp.handle_command("CONSOLE_SET_TENANT", {
+            "port_id": "p1", "tenant_id": "b", "expected_owner_revision": revision,
+        })
+        return ports, first, delayed
+
+    ports, first, delayed = asyncio.run(run())
+    assert ports["owner_revision_supported"] is True
+    assert first["status"] == "SUCCESS" and delayed["status"] == "ERROR"
+    assert sp.store.get("p1")["tenant_id"] == "a"
+
+
+def test_scoped_port_rejects_legacy_owner_assignment_without_revision(monkeypatch, tmp_path):
+    """A delayed old-hub command cannot bypass the scoped owner fence."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sm, "_capture_dir", lambda: tmp_path)
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", {"bucket": "__admin__", "name": "pool"},
+                                      "pool-password")
+    store.activate_pool(generation)
+    sp._dpa_scope_store = store
+
+    async def run():
+        old = await sp.handle_command("CONSOLE_SET_TENANT", {"port_id": "p1", "tenant_id": "a"})
+        new = await sp.handle_command("CONSOLE_SET_TENANT", {
+            "port_id": "p1", "tenant_id": "a", "expected_owner_revision": "",
+        })
+        return old, new
+
+    old, new = asyncio.run(run())
+    assert old["status"] == "ERROR" and "Update the hub" in old["message"]
+    assert new["status"] == "SUCCESS"
+
+
 def test_configure_shared_pool_quarantines_and_never_returns_password(monkeypatch, tmp_path):
     """Keep distinct pool credentials across restart without stopping on invalid input."""
     sp = _make_spoke(monkeypatch, tmp_path)
@@ -399,7 +444,7 @@ def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_pa
             })
             assert result["status"] == "SUCCESS", result
             assigned = await sp.handle_command("CONSOLE_SET_TENANT", {
-                "port_id": "p2", "tenant_id": "tenant-b"})
+                "port_id": "p2", "tenant_id": "tenant-b", "expected_owner_revision": ""})
             assert assigned["status"] == "SUCCESS"
             old_conn = await asyncssh.connect("127.0.0.1", sp._dpa_ssh.assignment("p1"),
                                               known_hosts=None, username="dpa", password="password-a")
@@ -448,7 +493,8 @@ def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_pa
             rejected = await sp.handle_command("CONSOLE_SET_DPA", {"enabled": True})
             assert rejected["status"] == "ERROR"
             assert (await sp.handle_command("CONSOLE_SET_TENANT", {
-                "port_id": "p1", "tenant_id": "tenant-b"}))["status"] == "ERROR"
+                "port_id": "p1", "tenant_id": "tenant-b",
+                "expected_owner_revision": sp._owner_revision("p1")}))["status"] == "ERROR"
             conn = await asyncssh.connect("127.0.0.1", sp._dpa_ssh.assignment("p1"),
                                           known_hosts=None, username="dpa", password="password-a")
             proc = await conn.create_process(term_type="xterm", encoding=None)
@@ -463,7 +509,8 @@ def test_scoped_dpa_binds_ports_to_distinct_tenant_passwords(monkeypatch, tmp_pa
             })
             assert removed["status"] == "SUCCESS"
             assigned = await sp.handle_command("CONSOLE_SET_TENANT", {
-                "port_id": "p1", "tenant_id": "tenant-b"})
+                "port_id": "p1", "tenant_id": "tenant-b",
+                "expected_owner_revision": sp._owner_revision("p1")})
             assert assigned["status"] == "ERROR"
             rebound = await sp.handle_command("CONSOLE_BIND_SCOPED_DPA", {
                 "expected_generation": removed["scoped"]["generation"], "port_id": "p1",
