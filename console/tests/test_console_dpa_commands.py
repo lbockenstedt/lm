@@ -82,6 +82,36 @@ def test_dpa_off_by_default_no_descriptor(monkeypatch, tmp_path):
     assert got["config"]["enabled"] is False
 
 
+@pytest.mark.parametrize("command", [
+    "CONSOLE_GET_CAPTURE", "CONSOLE_SET_SETTINGS", "CONSOLE_SET_ALIAS",
+    "CONSOLE_AUTOPROBE", "CONSOLE_DETECT_BAUD", "CONSOLE_LLM_COLLECT",
+    "CONSOLE_LLM_STORE", "CONSOLE_GET_CONFIG", "CONSOLE_PUSH_CONFIG",
+    "CONSOLE_OPEN", "CONSOLE_TAKEOVER", "CONSOLE_SET_DPA_PORT",
+])
+def test_scoped_port_commands_reject_missing_or_stale_revision(monkeypatch, tmp_path, command):
+    """Delayed and legacy commands cannot operate on a newly assigned port."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_dpa_scoped_state", lambda: {})
+    sp.store.update("p1", owner_revision="new")
+
+    async def run():
+        missing = await sp.handle_command(command, {"port_id": "p1", "owner_revision": ""})
+        stale = await sp.handle_command(command, {
+            "port_id": "p1", "owner_revision": "", "expected_owner_revision": "",
+        })
+        sp._owner_transition_ports.add("p1")
+        transition = await sp.handle_command(command, {
+            "port_id": "p1", "owner_revision": "new", "expected_owner_revision": "new",
+        })
+        return missing, stale, transition
+
+    missing, stale, transition = asyncio.run(run())
+    assert missing["status"] == "ERROR"
+    assert stale["status"] == "ERROR"
+    assert "ownership changed" in stale["message"].lower()
+    assert transition["status"] == "ERROR"
+
+
 def test_enable_ssh_shows_host_port_and_override_rebinds(monkeypatch, tmp_path):
     sp = _make_spoke(monkeypatch, tmp_path)
     base = _free_base()

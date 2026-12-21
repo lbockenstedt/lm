@@ -61,7 +61,7 @@ def _build(monkeypatch, ports, *, enabled=True, agent="bf-1", is_admin=True, has
 
     orchestrated = []
 
-    async def _fake_orchestrate(hub, ag, sid, pid):
+    async def _fake_orchestrate(hub, ag, sid, pid, **kwargs):
         orchestrated.append((ag, sid, pid))
         return {"identified": False}
 
@@ -164,18 +164,36 @@ def test_identify_all_denied_without_console_access(monkeypatch):
     assert r.status_code == 403
 
 
+def test_capture_passes_authorized_port_revision(monkeypatch):
+    """A port reassigned after authorization rejects the delayed capture."""
+    class _RaceHub(_Hub):
+        async def request_response(self, sid, cmd, payload, timeout=15.0):
+            if cmd == "CONSOLE_LIST_PORTS":
+                return {"ports": [{"port_id": "p1", "owner_revision": "old"}],
+                        "owner_revision_supported": True}
+            assert cmd == "CONSOLE_GET_CAPTURE"
+            assert payload["expected_owner_revision"] == "old"
+            return {"status": "ERROR", "message": "Port ownership changed"}
+
+    c, _ = _build(monkeypatch, [], hub=_RaceHub([]))
+    result = c.post("/api/console/capture", json={"spoke_id": "c1", "port_id": "p1"})
+    assert result.json()["status"] == "ERROR"
+
+
 # ── Single-port profile (``/api/console/identify-llm`` → _console_profile_one):
 #    an ambiguous fingerprint ip goes to the dedicated resolve_ambiguous_ip()
 #    call (never orchestrate(), which redacts every IP); the rest is kept. ──
 class _ProfileHub(_Hub):
     def __init__(self, autoprobe):
-        super().__init__([])
+        super().__init__([{"port_id": "p1"}])
         self._autoprobe = autoprobe
         self._console_creds_seeded = {"c1"}  # skip the credential-vault seed step
         self.calls = []
 
     async def request_response(self, sid, cmd, payload, timeout=15.0):
         self.calls.append((cmd, payload))
+        if cmd == "CONSOLE_LIST_PORTS":
+            return {"ports": self._ports}
         if cmd == "CONSOLE_AUTOPROBE":
             return self._autoprobe
         if cmd == "CONSOLE_GET_CAPTURE":

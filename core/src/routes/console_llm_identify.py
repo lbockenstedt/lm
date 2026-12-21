@@ -366,7 +366,7 @@ async def resolve_ambiguous_ip(hub, agent: str, candidates: List[Any], context: 
 
 
 async def orchestrate(hub, agent: str, sid: str, port_id: str,
-                      cmd_cap: int = 6) -> Dict[str, Any]:
+                      cmd_cap: int = 6, expected_revision=None) -> Dict[str, Any]:
     """Run the LLM-guided identify for one port. Returns a result dict:
     ``{status, identified, vendor, identity, commands_run, rejected, rounds}``.
     ``status`` is OK / INCONCLUSIVE / ERROR.
@@ -382,7 +382,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
 
     # 1. Grab whatever the device has emitted (passive capture or last banner).
     cap_res = _unwrap(await hub.request_response(sid, "CONSOLE_GET_CAPTURE",
-                                                 {"port_id": port_id}, timeout=15.0))
+                                                 {"port_id": port_id, "expected_owner_revision": expected_revision},
+                                                 timeout=15.0))
     if cap_res.get("status") == "ERROR":
         return {**result, "status": "ERROR", "message": cap_res.get("message") or "Capture unavailable"}
     revision = cap_res.get("owner_revision", "")
@@ -426,7 +427,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
 
     # 3. Run the proposed/learned commands (spoke re-validates each read-only).
     coll = _unwrap(await hub.request_response(sid, "CONSOLE_LLM_COLLECT",
-                                              {"port_id": port_id, "commands": cmds},
+                                              {"port_id": port_id, "commands": cmds,
+                                               "expected_owner_revision": revision},
                                               timeout=120.0))
     if coll.get("status") == "ERROR" or coll.get("error"):
         result["status"] = "ERROR"
@@ -446,7 +448,8 @@ async def orchestrate(hub, agent: str, sid: str, port_id: str,
             result["llm_credentials_tried"] = len(guesses)
             retry = _unwrap(await hub.request_response(
                 sid, "CONSOLE_LLM_COLLECT",
-                {"port_id": port_id, "commands": cmds, "credentials": guesses},
+                {"port_id": port_id, "commands": cmds, "credentials": guesses,
+                 "expected_owner_revision": revision},
                 timeout=120.0))
             if retry.get("status") != "ERROR" and not retry.get("error"):
                 if retry.get("owner_revision", "") != revision:
@@ -494,6 +497,7 @@ async def _persist(hub, sid: str, port_id: str, banner: str, result: Dict[str, A
             "port_id": port_id, "vendor": result.get("vendor"),
             "identity": result.get("identity") or {}, "banner": (banner or "")[-2000:],
             "logged_in": bool(result.get("logged_in")), "owner_revision": revision,
+            "expected_owner_revision": revision,
         }, timeout=15.0)
         reply = _unwrap(response)
         if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":

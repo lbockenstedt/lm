@@ -404,6 +404,26 @@ class ConsoleSpoke(BaseSpoke):
         if cmd == "GET_VERSION":
             return {"status": "SUCCESS", "version": self.get_version()}
 
+        guarded = {
+            "CONSOLE_GET_CAPTURE", "CONSOLE_SET_SETTINGS", "CONSOLE_SET_ALIAS",
+            "CONSOLE_AUTOPROBE", "CONSOLE_DETECT_BAUD", "CONSOLE_LLM_COLLECT",
+            "CONSOLE_LLM_STORE", "CONSOLE_GET_CONFIG", "CONSOLE_PUSH_CONFIG",
+            "CONSOLE_OPEN", "CONSOLE_TAKEOVER", "CONSOLE_SET_DPA_PORT",
+        }
+        if cmd in guarded:
+            pid = (data or {}).get("port_id")
+            revision = (data or {}).get("expected_owner_revision")
+            if pid in self._owner_transition_ports or pid in self._owner_transition_errors:
+                return {"status": "ERROR", "message": "Port ownership is changing; retry"}
+            if self._dpa_scoped_state() is not None and revision is None:
+                return {"status": "ERROR", "message": "Update the hub before using scoped console ports"}
+            if revision is not None and (not isinstance(revision, str) or not pid
+                                         or revision != self._owner_revision(pid)):
+                return {"status": "ERROR", "message": "Port ownership changed; retry"}
+            if cmd == "CONSOLE_TAKEOVER" and revision is not None:
+                if self.sessions._session_port.get((data or {}).get("session_id")) != pid:
+                    return {"status": "ERROR", "message": "Console session no longer belongs to this port"}
+
         # Port inventory with saved settings, probe data and live state.
         if cmd == "CONSOLE_LIST_PORTS":
             ports = []

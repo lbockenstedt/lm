@@ -542,12 +542,11 @@ def register(app, hub, ctx):
         bypasses. Resolve the port's effective tenant and device IP from
         CONSOLE_LIST_PORTS; inherit the agent's tenant only for a live port
         without an override."""
-        # Must be logged in; admins can act on any port.
+        # Every caller needs the same owner revision for the spoke-side fence.
         sess = _session_user(request)
         if not sess:
             raise HTTPException(status_code=401, detail="Authentication required")
-        if _is_admin(sess):
-            return
+        owner = hub.state.get_spoke_tenant(sid)
         # A failed or ambiguous lookup cannot prove that the port has no override.
         pid = str(port_id or "").strip()
         if not pid:
@@ -576,6 +575,12 @@ def register(app, hub, ctx):
         if len(matches) != 1:
             raise HTTPException(status_code=502, detail="Ambiguous console port response")
         match = matches[0]
+        revision = match.get("owner_revision") if data.get("owner_revision_supported") is True else None
+        if data.get("owner_revision_supported") is True and not isinstance(revision, str):
+            raise HTTPException(status_code=502, detail="Invalid console port ownership revision")
+        if _is_admin(sess):
+            _assert_dpa_owner(hub, sid, owner)
+            return revision
         probe = match.get("probe") or {}
         identity = (probe.get("identity") or {}) if isinstance(probe, dict) else None
         if not isinstance(identity, dict):
@@ -589,6 +594,8 @@ def register(app, hub, ctx):
         if not await _console_tenant_ok(sess, sid, eff, device_ip):
             raise HTTPException(status_code=403,
                                 detail="not authorized for this console port's tenant")
+        _assert_dpa_owner(hub, sid, owner)
+        return revision
 
     def _console_credentials_ref(hub):
         """The configured Key Vault reference for the console auto-login
@@ -1210,7 +1217,7 @@ def register(app, hub, ctx):
             except Exception:  # noqa: BLE001
                 pass
 
-    async def _console_profile_one(hub, sid, port_id):
+    async def _console_profile_one(hub, sid, port_id, revision=None):
         """Profile one port, fingerprint-first: run the deterministic built-in
         fingerprint (spoke login-identify) and, only when it can't recognize the
         device, fall back to the AI (scrubbed output → AppBuilder). Returns an
@@ -1240,9 +1247,11 @@ def register(app, hub, ctx):
         # 1. Known fingerprint in the DB → no AI needed.
         try:
             r = _console_unwrap(await hub.request_response(
-                sid, "CONSOLE_AUTOPROBE", {"port_id": port_id}, timeout=90.0))
+                sid, "CONSOLE_AUTOPROBE", {"port_id": port_id, "expected_owner_revision": revision}, timeout=90.0))
         except Exception:  # noqa: BLE001
             r = {}
+        if r.get("status") == "ERROR":
+            return r
         # A fingerprint hit: build the result; resolve an ambiguous IP with the LLM if needed.
         if r and (r.get("vendor") or r.get("identity")):
             out = {"status": "OK", "identified": True, "source": "fingerprint",
@@ -1261,7 +1270,7 @@ def register(app, hub, ctx):
             return {"status": "ERROR", "identified": False, "need_agent": True,
                     "message": "Device not in the fingerprint DB and the AppBuilder LLM agent is not connected."}
         await _console_push_llm_flag(hub, [sid], True)  # permit the spoke's LLM collect
-        return await llm.orchestrate(hub, agent, sid, port_id)
+        return await llm.orchestrate(hub, agent, sid, port_id, expected_revision=revision)
 
     # A pick the model itself is unsure of must not be promoted to a confirmed
     # answer. Anything at or above this scores as usable; a pick BELOW it keeps
@@ -1320,14 +1329,14 @@ def register(app, hub, ctx):
             out["ip_resolution_confidence"] = conf
             return
         # A late LLM answer must not be stored after the port changes owner.
+        revision = fp.get("owner_revision", "")
         try:
             cap = _console_unwrap(await hub.request_response(
-                sid, "CONSOLE_GET_CAPTURE", {"port_id": port_id}, timeout=15.0))
+                sid, "CONSOLE_GET_CAPTURE", {"port_id": port_id, "expected_owner_revision": revision}, timeout=15.0))
         except Exception as exc:  # noqa: BLE001
             logger.warning("console profile: capture unavailable for %s/%s: %s", sid, port_id, exc)
             out["ip_resolution"] = "failed"
             return
-        revision = fp.get("owner_revision", "")
         if (not isinstance(cap, dict) or cap.get("status") == "ERROR"
                 or not isinstance(revision, str) or cap.get("owner_revision", "") != revision):
             out["ip_resolution"] = "failed"
@@ -1655,10 +1664,10 @@ def register(app, hub, ctx):
         sid = _console_spoke_or_none(hub, body)
         if not sid:
             raise HTTPException(status_code=503, detail="No spoke connected")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # An "alias" key sets the alias; otherwise it's a settings change.
         cmd = "CONSOLE_SET_ALIAS" if "alias" in body else "CONSOLE_SET_SETTINGS"
-        r = await hub.request_response(sid, cmd, body or {}, timeout=15.0)
+        r = await hub.request_response(sid, cmd, {**(body or {}), "expected_owner_revision": revision}, timeout=15.0)
         return _console_unwrap(r)
 
     # Detect a port's baud rate.
@@ -1675,10 +1684,11 @@ def register(app, hub, ctx):
         sid = _console_spoke_or_none(hub, body)
         if not sid:
             raise HTTPException(status_code=503, detail="No spoke connected")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # Ask the spoke to sweep baud rates (allow up to 45s).
         r = await hub.request_response(sid, "CONSOLE_DETECT_BAUD",
-                                       {"port_id": (body or {}).get("port_id")}, timeout=45.0)
+                                       {"port_id": (body or {}).get("port_id"),
+                                        "expected_owner_revision": revision}, timeout=45.0)
         return _console_unwrap(r)
 
     # Run the fingerprint identify on one port.
@@ -1696,11 +1706,12 @@ def register(app, hub, ctx):
         sid = _console_spoke_or_none(hub, body)
         if not sid:
             raise HTTPException(status_code=503, detail="No spoke connected")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # Make sure the spoke has its logins, then run the probe (up to 90s).
         await _console_seed_credentials(hub, [sid])
         r = await hub.request_response(sid, "CONSOLE_AUTOPROBE",
-                                       {"port_id": (body or {}).get("port_id")}, timeout=90.0)
+                                       {"port_id": (body or {}).get("port_id"),
+                                        "expected_owner_revision": revision}, timeout=90.0)
         return _console_unwrap(r)
 
     # Profile one device (fingerprint first, then the LLM).
@@ -1731,10 +1742,10 @@ def register(app, hub, ctx):
         if not sid or not port_id:
             raise HTTPException(status_code=400, detail="spoke_id/port_id required")
         # Check the caller may act on this port.
-        await _assert_port_tenant(request, sid, port_id)
+        revision = await _assert_port_tenant(request, sid, port_id)
         # Profile it; an error is a 502, and no LLM agent available is a 409.
         try:
-            res = await _console_profile_one(hub, sid, port_id)
+            res = await _console_profile_one(hub, sid, port_id, revision)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"profiling error: {e}")
         if res.get("need_agent"):
@@ -1762,28 +1773,28 @@ def register(app, hub, ctx):
         # Targets are the visible ports nobody has open; count the ones skipped.
         data = await _list_visible_console_ports(request)  # tenant-scoped like the list view
         all_ports = data.get("ports") or []
-        targets = [(p.get("spoke_id"), p.get("port_id")) for p in all_ports
+        targets = [(p.get("spoke_id"), p.get("port_id"), p.get("owner_revision")) for p in all_ports
                    if p.get("spoke_id") and p.get("port_id") and not p.get("in_use")]
         skipped_in_use = sum(1 for p in all_ports if p.get("in_use"))
         if not targets:
             return {"queued": 0, "skipped_in_use": skipped_in_use}
         # Prep every involved spoke once (seed creds) up front.
-        spokes = sorted({sid for sid, _ in targets})
+        spokes = sorted({sid for sid, _, _ in targets})
         await _console_seed_credentials(hub, spokes)
 
         sem = asyncio.Semaphore(2)  # single AppBuilder agent → keep it gentle
 
-        async def _run_one(sid, pid):
+        async def _run_one(sid, pid, revision):
             """Profile one port (at most 2 at a time); a failure is only logged."""
             async with sem:
                 try:
-                    await _console_profile_one(hub, sid, pid)
+                    await _console_profile_one(hub, sid, pid, revision)
                 except Exception as e:  # noqa: BLE001 - one bad port can't stop the batch
                     logger.warning("bulk profiling failed for %s/%s: %s", sid, pid, e)
 
         async def _run_all():
             """Profile every target port."""
-            await asyncio.gather(*[_run_one(sid, pid) for sid, pid in targets])
+            await asyncio.gather(*[_run_one(sid, pid, revision) for sid, pid, revision in targets])
 
         # Start them in the background and return straight away.
         asyncio.create_task(_run_all())  # fire-and-forget; survives this request
@@ -2340,13 +2351,14 @@ def register(app, hub, ctx):
         if not _dpa_manageable(_session_user(request), sid):
             raise HTTPException(status_code=403, detail="admin only")
         owner = hub.state.get_spoke_tenant(sid)
-        await _assert_port_tenant(request, sid, body.get("port_id"))
+        revision = await _assert_port_tenant(request, sid, body.get("port_id"))
         _assert_dpa_owner(hub, sid, owner)
         # Send the pin (default protocol ssh), then refresh the cached port list.
         payload = {
             "port_id": body.get("port_id"),
             "proto": body.get("proto") or "ssh",
-            "port": body.get("port")
+            "port": body.get("port"),
+            "expected_owner_revision": revision,
         }
         r = await hub.request_response(sid, "CONSOLE_SET_DPA_PORT", payload, timeout=15.0)
         _assert_dpa_owner(hub, sid, owner)
@@ -2370,11 +2382,12 @@ def register(app, hub, ctx):
         sid = _console_spoke_or_none(hub, body)
         if not sid:
             raise HTTPException(status_code=503, detail="No spoke connected")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # Ask the spoke for the capture buffer (optionally just the last N bytes).
         r = await hub.request_response(sid, "CONSOLE_GET_CAPTURE", {
             "port_id": (body or {}).get("port_id"),
             "bytes": (body or {}).get("bytes"),
+            "expected_owner_revision": revision,
         }, timeout=15.0)
         return _console_unwrap(r)
 
@@ -3108,7 +3121,7 @@ def register(app, hub, ctx):
         if not port_id:
             raise HTTPException(status_code=400, detail="port_id is required")
         # Use the same fail-closed tenant check as other per-port operations.
-        await _assert_port_tenant(request, sid, port_id)
+        revision = await _assert_port_tenant(request, sid, port_id)
         # Create the session id and tokens, and register the session on the hub.
         session_id = str(uuid.uuid4())
         ws_token = secrets.token_urlsafe(32)
@@ -3116,13 +3129,13 @@ def register(app, hub, ctx):
         tenant_id = (sess or {}).get("tenant_id") or ""
         hub.register_console_session(session_id, {
             "spoke_id": sid, "tenant_id": tenant_id, "ws_token": ws_token,
-            "relay_token": relay_token, "port_id": port_id,
+            "relay_token": relay_token, "port_id": port_id, "owner_revision": revision,
         })
         # Ask the spoke to open the port; on failure drop the session and return a 502.
         try:
             r = await hub.request_response(sid, "CONSOLE_OPEN", {
                 "session_id": session_id, "port_id": port_id, "mode": mode,
-                "relay_token": relay_token,
+                "relay_token": relay_token, "expected_owner_revision": revision,
             }, timeout=15.0)
         except Exception as e:
             hub.unregister_console_session(session_id)
@@ -3171,11 +3184,14 @@ def register(app, hub, ctx):
         port_id = csess.get("port_id")
         if not spoke_id or not port_id:
             raise HTTPException(status_code=400, detail="console session has no port bound")
-        await _assert_port_tenant(request, spoke_id, port_id)
+        revision = await _assert_port_tenant(request, spoke_id, port_id)
+        if csess.get("owner_revision") != revision:
+            raise HTTPException(status_code=409, detail="Console port ownership changed")
         # Ask the spoke to hand over the write lock; a failure is a 502.
         try:
             r = await hub.request_response(spoke_id, "CONSOLE_TAKEOVER",
-                                           {"session_id": session_id}, timeout=15.0)
+                                           {"session_id": session_id, "port_id": port_id,
+                                            "expected_owner_revision": revision}, timeout=15.0)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"takeover failed: {e}")
         # The spoke must report success; return who held it before.
@@ -3200,11 +3216,12 @@ def register(app, hub, ctx):
         sid = _console_spoke_or_none(hub, body)
         if not sid:
             raise HTTPException(status_code=503, detail="No spoke connected")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # Make sure the spoke has its logins, then fetch the config (up to 90s).
         await _console_seed_credentials(hub, [sid])
         r = await hub.request_response(sid, "CONSOLE_GET_CONFIG",
-                                       {"port_id": (body or {}).get("port_id")}, timeout=90.0)
+                                       {"port_id": (body or {}).get("port_id"),
+                                        "expected_owner_revision": revision}, timeout=90.0)
         return _console_unwrap(r)
 
     # Push config to a device through its console port.
@@ -3224,13 +3241,14 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=503, detail="No spoke connected")
         if not str((body or {}).get("config", "")).strip():
             raise HTTPException(status_code=400, detail="config is required")
-        await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
+        revision = await _assert_port_tenant(request, sid, (body or {}).get("port_id"))
         # Make sure the spoke has its logins, then push (save by default; up to 180s).
         await _console_seed_credentials(hub, [sid])
         r = await hub.request_response(sid, "CONSOLE_PUSH_CONFIG", {
             "port_id": body.get("port_id"), "config": body.get("config"),
             "save": bool(body.get("save", True)),
             "rollback": body.get("rollback") or "negate",
+            "expected_owner_revision": revision,
         }, timeout=180.0)
         return _console_unwrap(r)
 
