@@ -213,6 +213,7 @@ def _osu_scan_token(scan: Any) -> Optional[tuple]:
 
     if not isinstance(scan, dict) or scan.get("schema") != "pxmx-os-update-scan-v1":
         return None
+    # Validate the boot-bound identity and refresh provenance independently.
     state, boot, scan_id = scan.get("state"), scan.get("boot_id"), scan.get("scan_id")
     start, finish, age = scan.get("started_at"), scan.get("finished_at"), scan.get("age_seconds")
     refresh_state, refresh_age = scan.get("refresh_state"), scan.get("refresh_age_seconds")
@@ -933,6 +934,7 @@ class HubOsUpdatesMixin:
 
     def _osu_note_startup_scan(self, spoke_id: str, agent_id: str, wire_id: str, scan: Any) -> None:
         """Observe a relayed startup scan and schedule one bounded verification of completion."""
+        # Accept signals only from the current unique, live route.
         routes = [t for t in self._osu_targets()
                   if t.get("kind") == "agent" and t.get("id") == agent_id
                   and t.get("spoke_id") == spoke_id and t.get("agent_id") == wire_id
@@ -952,6 +954,7 @@ class HubOsUpdatesMixin:
             entries.pop(stale, None)
         token = _osu_scan_token(scan)
         old = entries.get(route)
+        # Do not let an older same-boot signal hide a newer verified check.
         if old is None or old["scan_identity"] != token or old["owner"] != owner:
             state = token[1] if token else "error"
             older_than_verified = (old and old.get("display") == "verified" and token
@@ -970,6 +973,7 @@ class HubOsUpdatesMixin:
         if token[6] != "succeeded" or scan["age_seconds"] > 300:
             entry["display"] = "error"
             return
+        # Bound retries and serialize the read-only verification.
         last_attempt = entry.get("last_attempt")
         if last_attempt is not None and self._osu_monotonic() - last_attempt < _CATCHUP_RETRY_S:
             return
@@ -1777,6 +1781,7 @@ class HubOsUpdatesMixin:
         """Exclude scan inventory whose owner, route or current scan is no longer verified."""
         st = self._osu_state()
         inventory, nodes = dict(st.get("inventory") or {}), dict(st.get("nodes") or {})
+        # Reject inventory when the original route is no longer uniquely owned.
         targets = [t for t in self._osu_targets()
                    if t.get("kind") == "agent" and self._osu_agent_live(t)]
         routes = {_osu_route(t): t for t in targets}
