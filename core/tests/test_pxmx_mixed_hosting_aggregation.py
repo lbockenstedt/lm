@@ -256,6 +256,17 @@ async def test_empty_partial_vm_reply_is_still_marked_incomplete():
 
 
 @pytest.mark.asyncio
+async def test_empty_successful_vm_inventory_is_not_marked_failed():
+    """A healthy empty inventory is complete and must not enter the failed list."""
+    hub = _Hub({"empty": {"vms": []}})
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["empty"], {}, failed=failed)
+    assert out["vms"] == []
+    assert failed == []
+    assert "partial" not in out
+
+
+@pytest.mark.asyncio
 async def test_vms_all_spokes_fail_raises_for_warm_fallback():
     hub = _Hub({"pxmx-1": {}, "cs-06": {}}, fail=["pxmx-1", "cs-06"])
     with pytest.raises(Exception):

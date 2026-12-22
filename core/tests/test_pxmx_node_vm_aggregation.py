@@ -532,6 +532,27 @@ def test_get_node_stats_mixed_empty_success_and_runner_failure_is_partial():
     assert "stale" not in result
 
 
+def test_get_node_stats_mixed_empty_success_and_failed_cache_is_stale_partial():
+    """Cached rows from a failed agent beside a healthy-empty reply are stale and partial."""
+    cp = _ScriptedCP(
+        {
+            "failed": [_runner_failure("pvesh error")],
+            "empty": [_runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"failed": {"cluster_name": "failed-cluster",
+                    "nodes": [{"node": "cached-failed-node"}]},
+         "empty": {"cluster_name": "empty-cluster",
+                   "nodes": [{"node": "cached-empty-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert [node["node"] for node in result["nodes"]] == ["cached-failed-node"]
+    assert result["stale"] is True
+    assert result["partial"] is True
+
+
 def test_get_node_stats_mixed_empty_success_and_nested_runner_failure_is_partial():
     """A runner failure under ``payload.data`` is also a failed agent: partial,
     not ERROR and not a healthy empty inventory."""
@@ -571,6 +592,27 @@ def test_list_vms_mixed_empty_success_and_failure_is_partial_not_error():
     assert result["vms"] == []
     assert result["partial"] is True
     assert "stale" not in result
+
+
+def test_list_vms_mixed_empty_success_and_failed_cache_is_stale_partial():
+    """Cached VMs from a failed agent beside a healthy-empty reply are stale and partial."""
+    cp = _ScriptedCP(
+        {
+            "failed": [_runner_failure("pvesh error")],
+            "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"failed": {"cluster_name": "failed-cluster",
+                    "vms": [{"vmid": 101, "node": "pve1"}]},
+         "empty": {"cluster_name": "empty-cluster",
+                   "vms": [{"vmid": 202, "node": "pve2"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert [vm["vmid"] for vm in result["vms"]] == [101]
+    assert result["stale"] is True
+    assert result["partial"] is True
 
 
 def test_list_vms_mixed_empty_success_and_runner_failure_is_partial():

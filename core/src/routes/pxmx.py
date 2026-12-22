@@ -1529,7 +1529,8 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
         # if a fresher duplicate from another spoke wins the display merge.
         if failed is not None:
             inventory = r.get("vms") if isinstance(r, dict) else None
-            if (not isinstance(inventory, list) or not inventory
+            # Missing or malformed inventory is incomplete; an empty list is authoritative.
+            if (not isinstance(inventory, list)
                     or any(not isinstance(vm, dict) or not str(vm.get("unique_id") or "").strip()
                            for vm in inventory)):
                 if sid not in failed:

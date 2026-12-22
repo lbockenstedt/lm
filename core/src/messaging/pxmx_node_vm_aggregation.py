@@ -267,6 +267,10 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
             all_nodes = _freshest_by_key(_disk_node_rows())
         if all_nodes or (disk_cache and not cp.connected_agents):
             result = {"status": "SUCCESS", "nodes": all_nodes, "stale": True}
+            # A failed agent's cached rows beside a healthy-empty reply are
+            # stale and incomplete, not a complete live inventory.
+            if (failed_agents and live_ok) or partial:
+                result["partial"] = True
             if not all_nodes and data.get("include_empty_cache_owners"):
                 result["_pxmx_empty_cache_agents"] = [
                     {"agent_id": aid, "node": info.get("hostname") or ""}
@@ -678,6 +682,10 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
         if stale_vms or not cp.connected_agents:
             result = {"status": "SUCCESS", "vms": stale_vms, "source": "disk_cache",
                       "stale": True, "agent_count": 0}
+            # A failed agent's cached rows beside a healthy-empty reply are
+            # stale and incomplete, not a complete live inventory.
+            if failed_agents and live_ok:
+                result["partial"] = True
             if not stale_vms and data.get("include_empty_cache_owners"):
                 result["_pxmx_empty_cache_agents"] = [
                     {"agent_id": aid, "node": info.get("hostname") or ""}
