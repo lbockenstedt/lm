@@ -1646,12 +1646,12 @@ async function _renderNwScanTab() {
     _loadNwScanSchedules();
 }
 
-// The saved vault login ids (vault:<bucket>:<name>) that the listed sets
+// The saved named vault and Current Password ids that the listed sets
 // don't include: every saved one while a vault conflict hides them.
 function _nwtHiddenVaultCreds(savedIds, shownSets) {
     const shown = new Set((shownSets || []).map(cr => String(cr.id)));
     return (savedIds || []).map(String)
-        .filter(id => id.startsWith('vault:') && !shown.has(id));
+        .filter(id => (id.startsWith('vault:') || id.startsWith('current_password:')) && !shown.has(id));
 }
 
 // Fetch + render every configured recurring scan the caller may see. Separate

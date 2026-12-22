@@ -371,3 +371,54 @@ def test_current_password_distributed_only_to_own_tenant_scanners(monkeypatch, t
     assert {sid for sid, _ in scans} == {"nw-acme", "nw-acme-2"}
     assert all("test-scan-password" in str(payload) for _, payload in scans)
     assert "test-scan-password" not in response.text
+
+
+@pytest.mark.parametrize("tenant", ["acme", "beta"])
+def test_synthetic_current_scan_selection_resolves_only_on_own_spoke(tenant, monkeypatch, tmp_path):
+    """The stable vault choice is loaded by scans and cannot use a shared spoke."""
+    config = {"cred_vault": {"secrets": {tenant: {}}},
+              "credential_rotation": {tenant: {
+                  "current_password": "Local Admin Account - 12/25",
+                  "groups": {"Local Admin Account - 12/25": {
+                      "versions": [{"number": 1, "name": "snapshot"}]}}}},
+              "nw_tenant_cfg": {tenant: {"scan": {
+                  "credential_ids": [f"current_password:{tenant}"]}}}}
+    client, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra=config)
+    resolved = []
+    for name in ("get_dns_spoke_for_tenant", "get_dhcp_spoke_for_tenant",
+                 "get_cppm_spoke_for_tenant"):
+        monkeypatch.setattr(hub, name, lambda _tenant: "", raising=False)
+
+    async def current(_hub, bucket):
+        """Resolve synthetic credentials only after the existing spoke scope guard."""
+        resolved.append(bucket)
+        return {"password": "test-scan-password"}
+
+    async def observe(*args, **kwargs):
+        """Leave vault-backed evidence collection to the rotation tests."""
+        return None
+
+    monkeypatch.setattr(credential_rotation, "observe_scan", observe)
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    token = _mint(hub, "admin", [], admin=True)
+    cookies = {"lm_session": token}
+    listed = client.get(f"/setup/nw-scan-credentials?tenant={tenant}", cookies=cookies)
+    assert listed.status_code == 200
+    row = next(r for r in listed.json()["instances"] if r["id"] == f"current_password:{tenant}")
+    assert row["name"] == "Current (Local Admin Account - 12/25)"
+    assert row["vault_credential"] == {"bucket": tenant, "source": "current_password"}
+    schedule = client.get(f"/api/nw/scan-schedules?tenant={tenant}", cookies=cookies)
+    assert schedule.json()["schedules"][0]["credential_names"] == [row["name"]]
+    response = client.post(f"/setup/nw-scan/run?tenant={tenant}", cookies=cookies,
+                           json={"tenant": tenant, "credential_ids": [row["id"]], "targets": ["10.0.0.6"],
+                                 "ip_sources": ["explicit"], "dry_run": True})
+    if tenant == "beta":
+        assert response.status_code == 503
+        assert "own-tenant NW spoke" in response.json()["detail"]
+        assert resolved == []
+    else:
+        assert response.status_code == 200, response.text
+        assert resolved == ["acme"]
+        scans = [payload for _sid, command, payload in hub.calls if command == "NW_SCAN"]
+        assert len(scans) == 1 and "test-scan-password" in str(scans[0])
+    assert "test-scan-password" not in response.text

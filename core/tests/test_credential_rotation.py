@@ -41,6 +41,59 @@ async def seed(hub):
 
 
 @pytest.mark.asyncio
+async def test_nw_scan_current_label_preserves_history_and_references(hub):
+    """Current has a stable dynamic reference while named versions remain fixed."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    scan_sets = namespace["_vault_scan_sets"]
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "manual (rotation 1 example)", {"password": "manual-test"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    current = scan_sets(hub, "t1")[0]
+    assert current == {"id": "current_password:t1", "name": "Current (not selected)", "username": "",
+                       "tenant_id": "t1",
+                       "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    current["name"] = "Current (network)"
+    first = rotation._current_password(hub, "t1")["version_name"]
+    await rotation.stage(hub, "t1", "network", {"password": "new-test-password"},
+                         "test-passphrase", "admin")
+    latest = rotation._current_password(hub, "t1")["version_name"]
+    before = copy.deepcopy(hub.state.system_state)
+    assert scan_sets(hub, "t1")[0] == current
+    assert scan_sets(hub, " T1 ")[0]["id"] == current["id"]
+    rows = {row["vault_credential"]["name"]: row for row in scan_sets(hub, "t1")
+            if row["vault_credential"].get("name")}
+    for name in ("network", first, latest, "manual (rotation 1 example)"):
+        assert rows[name]["name"] == f"{name} (vault)"
+    for name, row in rows.items():
+        assert row["id"] == f"vault:t1:{name}"
+        assert row["vault_credential"] == {"bucket": "t1", "name": name}
+    assert hub.state.system_state == before
+    assert "test-password" not in str(rows)
+    assert await cv.automation_get(hub, "t1", latest) == {"password": "new-test-password"}
+    assert await rotation.current_credential(hub, "t1") == {"password": "new-test-password"}
+    await cv.set_bucket_psk(hub, "t2", "other-test-passphrase")
+    await cv.put_secret(hub, "t2", latest, {"password": "other-test-password"},
+                        mode="hub", sec_type="login", psk="other-test-passphrase")
+    assert scan_sets(hub, "t2")[1]["name"] == f"{latest} (vault)"
+    await cv.put_secret(hub, "t1", "Local Admin Account - 12/25", {"password": "replacement-test"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "Local Admin Account - 12/25",
+                                        "test-passphrase", "admin")
+    current["name"] = "Current (Local Admin Account - 12/25)"
+    assert scan_sets(hub, "t1")[0] == current
+    await rotation.set_current_password(hub, "t1", "", "", "admin")
+    current["name"] = "Current (not selected)"
+    assert scan_sets(hub, "t1")[0] == current
+    with pytest.raises(cv.CredVaultError):
+        await rotation.current_credential(hub, "t1")
+
+
+@pytest.mark.asyncio
 async def test_stage_keeps_old_secret_and_rejects_reuse(hub):
     """Staging leaves device authentication intact and exposes no plaintext."""
     await seed(hub)
