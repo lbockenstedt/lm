@@ -296,3 +296,17 @@ def test_tenant_admin_sees_and_patches_only_their_nodes():
     assert c.post("/api/os-updates/auto-patch",
                   json={"window": {"start": "02:00", "end": "04:00"}}).status_code == 403
     assert c.post("/api/os-updates/auto-check", json={"enabled": False}).status_code == 403
+
+
+@pytest.mark.parametrize("endpoint, body", [
+    ("apply", {"nodes": ["spoke:mine"]}),
+    ("reboot", {"node": "spoke:mine"}),
+])
+def test_tenant_scope_is_rechecked_after_request_body(endpoint, body):
+    """A node reassigned while the body is read cannot be patched or rebooted."""
+    c, hub = _client(is_admin=False, tenant_admin=True)
+    scopes = iter([{"spoke:mine"}, set()])
+    hub.osu_tenant_node_keys = lambda _tenants: next(scopes)
+    assert c.post(f"/api/os-updates/{endpoint}", json=body).status_code == 403
+    assert not hasattr(hub, "applied")
+    assert not hasattr(hub, "rebooted")
