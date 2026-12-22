@@ -202,15 +202,19 @@ ladder. It is fleet-owned (edit only in lm) and synced to every repo.
   recorded as a failed round at once and climbs.
   Each fix round is recorded by model, result and cost (CLI: ledger
   `--task fix`; AB: `fix_outcomes`, Settings → LLM).
-- **`review`**: adopted for local sessions (the `review` skill). Each panel
-  gets one reviewer at a time: `mai-code-2-flash` first as a cheap filter,
-  then the frontier model of a different vendor from the author
+- **`review`**: the shared cloud ladder for interactive sessions (the `review`
+  skill). Each panel gets one reviewer at a time: `mai-code-2-flash` first as
+  a cheap filter, then the frontier model of a different vendor from the author
   (`gpt-5.6-sol` for Anthropic-written code, else `claude-opus-5.5`). Only
   the frontier verdict gates the push: Approve at 0.90 or more. A cheap
   model's confidence never passes a panel.
-  Local/free preparatory review and remediation have no fixed round ceiling
-  while verified fixes, relevant regression tests or review results improve;
-  stop when stuck or looping. Cloud-assisted rounds retain the two-stall/five-
+  Private/local preliminary reviewers are configured only through
+  workstation/user preferences or AB's saved application settings, not shared
+  GitHub rules or model policy. No private/local pre-review is required by the
+  shared ladder; AB's saved routing is unchanged.
+  Optional locally configured preliminary review and free remediation have no
+  fixed round ceiling while verified fixes, relevant regression tests or review
+  results improve; stop when stuck or looping. Cloud-assisted rounds retain the two-stall/five-
   round limits and daily spend gate; local-only rounds never reset those
   counters. Both final frontier approvals remain required.
 
