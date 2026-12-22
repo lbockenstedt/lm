@@ -32,6 +32,35 @@ def ladder_rungs():
 class ModelPolicyTests(unittest.TestCase):
     """Checks that the policy, the agent files and the model ledger agree."""
 
+    def test_review_policy_requires_frontier_and_panel_order(self):
+        """The portable policy retains its review threshold and gate rules."""
+        review = load_policy()["review"]
+        self.assertEqual(review["pass_confidence"], 0.90)
+        doc = review["_doc"]
+        for rule in ("Panel 1 is skeptical", "Panel 2 is state-logic",
+                     "runs only after Panel 1 passes",
+                     "Only a frontier Approve", "a cheap or local verdict never",
+                     "No verdict is not a pass", "subject to user opt-in",
+                     "available local worker"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, doc)
+
+    def test_interactive_review_guidance_keeps_gate_and_opt_in(self):
+        """Fleet guidance preserves the gate and optional local review."""
+        for path in (GITHUB_DIR / "fleet-rules.md", GITHUB_DIR / "ai-rules.md"):
+            text = " ".join(path.read_text().split())
+            for rule in ("Panel 1 is skeptical", "Panel 2 is state-logic",
+                         "only after Panel 1 passes", "0.90",
+                         "No verdict is not a pass"):
+                with self.subTest(path=path.name, rule=rule):
+                    self.assertIn(rule, text)
+        for path in (GITHUB_DIR / "ai-rules.md",
+                     GITHUB_DIR.parent / ".claude" / "skills" / "review" / "SKILL.md"):
+            text = " ".join(path.read_text().split())
+            for rule in ("opt-in", "local LLM worker", "never required"):
+                with self.subTest(path=str(path), rule=rule):
+                    self.assertIn(rule, text)
+
     def test_ladder_agents_pin_the_policy_model(self):
         """Each ladder agent file pins the model the policy gives its rung."""
         for rung in ladder_rungs():
