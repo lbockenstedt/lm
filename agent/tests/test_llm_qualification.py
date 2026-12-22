@@ -13,6 +13,49 @@ from agent.src import llm_spoke
 from core.src.llm_candidates import CANDIDATES
 
 
+def test_worker_reports_only_its_active_correlated_job(monkeypatch):
+    """Worker progress is tied to the actual local job and stops with it."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(llm_spoke, "WORKER_PROGRESS_INTERVAL_S", 0.01)
+
+    async def run():
+        worker = llm_spoke.LlmSpoke("test-worker", {})
+        worker._service_started = True
+        worker.control_plane = SimpleNamespace(send_to_hub=AsyncMock())
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def complete(*args):
+            started.set()
+            await finish.wait()
+            return {"status": "SUCCESS", "text": "done"}
+
+        worker._complete = complete
+        request = {"prompt": "fixture", "model": "model", "digest": "a" * 64,
+                   "execution_id": "b" * 32}
+        task = asyncio.create_task(worker.handle_command("LLM_COMPLETE", request))
+        await started.wait()
+        for _ in range(50):
+            if worker.control_plane.send_to_hub.await_count >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert worker.control_plane.send_to_hub.await_count >= 2
+        worker.control_plane.send_to_hub.assert_awaited_with("LLM_WORKER_PROGRESS", {"execution_id": "b" * 32})
+        finish.set()
+        assert (await task)["status"] == "SUCCESS"
+        assert worker._job is None
+        count = worker.control_plane.send_to_hub.await_count
+        await asyncio.sleep(0.03)
+        assert worker.control_plane.send_to_hub.await_count == count
+        worker.control_plane.send_to_hub.reset_mock()
+        assert (await worker.handle_command("LLM_COMPLETE", {**request, "execution_id": "invalid"}))[
+            "status"] == "SUCCESS"
+        worker.control_plane.send_to_hub.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("pin", "running", "expected"), [
     (None, "0.40.21", "SUCCESS"),
     ("0.41.0", "0.41.0", "SUCCESS"),
