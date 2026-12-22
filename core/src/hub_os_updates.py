@@ -967,7 +967,7 @@ class HubOsUpdatesMixin:
         except Exception as exc:  # noqa: BLE001 - a diagnostic must not break heartbeat processing
             logger.warning("OS-UPDATE: startup scan verification failed (%s)", type(exc).__name__)
             entry = getattr(self, "_osu_scan_events", {}).get(route)
-            if entry and entry["token"] == token and entry["owner"] == owner:
+            if entry and token == entry["token"] and owner == entry["owner"]:
                 entry["display"] = "error"
 
     def _osu_catchup_due(self) -> List[Dict[str, str]]:
