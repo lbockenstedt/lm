@@ -24,6 +24,7 @@ SHARED = "tenant-shared"
 class _State:
     def __init__(self):
         self.system_state = {"global_config": {}}
+        self.tenant_state = {"tenants": {}}
 
     def get_spoke_tenant(self, sid):
         return None
