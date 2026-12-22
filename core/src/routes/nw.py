@@ -2712,13 +2712,15 @@ def register(app, hub, ctx):
         owned = access.tenant_scope_ids(tenant_id)
         sets = [c for c in (gc.get("nw_scan_credentials") or []) if isinstance(c, dict)]
         return ([c for c in sets if owned is not None and access.in_tenant_scope(c.get("tenant_id"), owned)]
-                + _vault_scan_sets(hub, tenant_id))
+                + [c for c in _vault_scan_sets(hub, tenant_id)
+                   if not c["id"].startswith("current_password:")])
 
     def _scan_uses_vault_sets(cred_ids):
         """Whether a scan with ``cred_ids`` picked uses the tenant's vault login
         sets: with none picked every owned set is tried, else only picked
-        ``vault:<bucket>:<name>`` ids are."""
-        return not cred_ids or any(str(c).startswith("vault:") for c in cred_ids)
+        vault ids or the stable ``current_password:<tenant>`` id are."""
+        return not cred_ids or any(str(c).startswith(("vault:", "current_password:"))
+                                   for c in cred_ids)
 
     def _tenant_has_own_nw_spoke(hub, tenant_id):
         """True when the tenant has an nw spoke of its own."""
@@ -2872,9 +2874,10 @@ def register(app, hub, ctx):
             # last_status ("skipped" with no agent). discovery_only below reads
             # the vault sets only when this read did not fail, so it can't raise.
             vault_error = ""
+            tenant_sets = dict(by_id)
             if _scan_uses_vault_sets(cred_ids):
                 try:
-                    _vault_scan_sets(hub, tid)
+                    tenant_sets.update({c["id"]: c for c in _vault_scan_sets(hub, tid)})
                 except ValueError as e:
                     vault_error = str(e)
             rows.append({
@@ -2890,7 +2893,7 @@ def register(app, hub, ctx):
                 "spoke_connected": bool(
                     spoke_id and hub._primary_key(spoke_id) in hub.active_connections),
                 "credential_names": [
-                    (by_id.get(cid, {}) or {}).get("name") or cid for cid in cred_ids],
+                    (tenant_sets.get(cid, {}) or {}).get("name") or cid for cid in cred_ids],
                 # No set selected and none owned → the scheduled run is a
                 # discovery-only pass (reachability + open ports, no auto-add).
                 "discovery_only": (not vault_error and not cred_ids
@@ -3101,8 +3104,10 @@ def register(app, hub, ctx):
         # No sets picked → try every set the tenant owns (scoped below), so a
         # new tenant's scans identify + add devices without manual setup.
         use_all = not cred_ids
+        # Current is opt-in; legacy try-all still uses every named vault entry.
         chosen = [c for c in all_sets if isinstance(c, dict)
-                  and (use_all or c.get("id") in set(cred_ids))]
+                  and ((use_all and not str(c.get("id", "")).startswith("current_password:"))
+                       or c.get("id") in set(cred_ids))]
         # Tenant-owned (or shared) credentials only — for every caller. On the
         # ADMIN (``default``) scope the admin's OWN sets are the unassigned /
         # ``default``-tagged ones, matching what the scan tab lists for default,
@@ -4552,6 +4557,8 @@ def register(app, hub, ctx):
         bucket (login/console secrets, automation-readable), so a vault login is
         selectable on the scan tab without hand-creating a set. Ids are
         ``vault:<bucket>:<name>`` and resolve at scan time via the normal overlay.
+        The explicit ``current_password:<tenant>`` choice follows Current Password;
+        it is not included in the default try-all scan.
 
         Raises ValueError when several vault buckets name the tenant (in any
         case or spaces), even with one spelt exactly like it: picking one would
@@ -4573,16 +4580,31 @@ def register(app, hub, ctx):
                 f"Credential Vault: {e}; a Global Admin must move the secrets "
                 "into one of these buckets and delete the others (Credential "
                 "Vault → Move a secret out…, then Delete this bucket)") from e
-        if bucket is None:
+        tenants = (hub.state.tenant_state or {}).get("tenants", {})
+        tenant = access.tenant_key_in(tenants, tid)
+        if bucket is None and tenant is None:
             return []
         # One set per hub-mode login or console secret in the bucket.
         secrets = buckets.get(bucket) or {}
-        return [{
-            "id": f"vault:{bucket}:{name}", "name": f"{name} (vault)", "username": "",
+        sets = [{
+            "id": f"vault:{bucket}:{name}",
+            "name": f"{name} (vault)",
+            "username": "",
             "tenant_id": tid, "vault_credential": {"bucket": bucket, "name": name},
         } for name, m in sorted(secrets.items())
             if isinstance(m, dict) and m.get("mode") == "hub"
             and m.get("type") in ("login", "console")]
+        if tenant is not None:
+            import credential_rotation
+            current = credential_rotation._current_password(hub, tenant)
+            sets.insert(0, {
+                "id": f"current_password:{tenant}",
+                "name": f"Current ({current['name']})" if current else "Current (not selected)",
+                "username": "",
+                "tenant_id": tenant,
+                "vault_credential": {"bucket": tenant, "source": "current_password"},
+            })
+        return sets
 
     def _instance_crud(route_prefix: str, storage_key: str, payload_fn=None,
                        legacy_key: str = None, legacy_to_instance=None,

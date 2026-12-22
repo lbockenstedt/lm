@@ -123,6 +123,28 @@ def _sent(out):
     return save["body"]["scan"]["credential_ids"], scan["body"]["credential_ids"]
 
 
+def test_current_selection_stays_checked_when_credential_name_changes():
+    """A changing Current label never changes its checkbox or selects history."""
+    out = _run(["current_password:acme"],
+               ["current_password:acme", "vault:acme:login (rotation 1 example)"],
+               script="""
+        OUT.before = document.querySelectorAll('.nwt-cred').map(c => c.checked);
+        CREDS.instances[0].name = 'Current (Local Admin Account - 12/25)';
+        await _renderNwScanTab();
+        OUT.after = document.querySelectorAll('.nwt-cred').map(c => c.checked);
+        OUT.html = page.html;
+    """)
+    assert out["before"] == out["after"] == [True, False]
+    assert "Current (Local Admin Account - 12/25)" in out["html"]
+    assert _sent(out) == (["current_password:acme"], ["current_password:acme"])
+
+
+def test_vault_conflict_preserves_saved_current_selection():
+    """Hidden Current selections survive saving and scanning during a vault conflict."""
+    out = _run(["current_password:acme"], [], vault_error=_WHY)
+    assert _sent(out) == (["current_password:acme"], ["current_password:acme"])
+
+
 def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
     """The existing Save action sends the editor's rows and the original snapshot."""
     out = _run([], [], script=r"""
