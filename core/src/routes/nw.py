@@ -4370,6 +4370,7 @@ def register(app, hub, ctx):
         try:
             data = await request.json()
             new_dev = data.get("device", {})
+            new_dev.pop("ownership_auto_tenant", None)
             if not new_dev.get("name") or not new_dev.get("object_type"):
                 raise HTTPException(status_code=400, detail="Missing device name or object_type")
             _validate_nw_address(new_dev.get("address"))
@@ -4428,7 +4429,8 @@ def register(app, hub, ctx):
         try:
             # Read the changes.
             data = await request.json()
-            update_data = data.get("config", {})
+            update_data = dict(data.get("config", {}))
+            update_data.pop("ownership_auto_tenant", None)
 
             # Find the device; unknown ids are a 404.
             global_config = hub.state.system_state.get("global_config", {})
@@ -4448,6 +4450,8 @@ def register(app, hub, ctx):
             original = devices[idx]
             snapshot = copy.deepcopy(original)
             updated = {**copy.deepcopy(snapshot), **update_data}
+            if any(updated.get(key) != snapshot.get(key) for key in ("tenant_id", "spoke_id")):
+                updated.pop("ownership_auto_tenant", None)
             await instance_vault.validate_ref(
                 hub, updated, _session_user(request),
                 is_admin=_is_admin(_session_user(request)), storage_key="nw_devices")

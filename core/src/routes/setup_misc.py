@@ -1,6 +1,7 @@
 """Setup misc: subnet-filter, common VRFs, delete-user, GitHub repos/branches, global config."""
 # Regular expressions implement the charset allowlists for config values below.
 import re
+from collections import Counter
 from account_compliance import STORE as ACCOUNT_COMPLIANCE_STORE
 
 # The common-VRF setting (lm#1992): its global_config key, the check both
@@ -16,6 +17,28 @@ from api import (
 
 class _ConfigValidationError(ValueError):
     """Raised when an incoming global_config value fails the charset allowlist."""
+
+
+def _protect_nw_ownership(rows, current):
+    """Keep provenance only for an unchanged, uniquely identified stored row."""
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise _ConfigValidationError("nw_devices must be a list of device records")
+    current = current if isinstance(current, list) else []
+    old = [row for row in current if isinstance(row, dict) and isinstance(row.get("id"), str)]
+    counts = Counter(row["id"] for row in old)
+    incoming_counts = Counter(row["id"] for row in rows if isinstance(row.get("id"), str))
+    by_id = {row["id"]: row for row in old if counts[row["id"]] == 1}
+    protected = []
+    for row in rows:
+        clean = {key: value for key, value in row.items() if key != "ownership_auto_tenant"}
+        rid = clean.get("id")
+        previous = by_id.get(rid) if isinstance(rid, str) and incoming_counts[rid] == 1 else None
+        if previous is not None and clean == {
+            key: value for key, value in previous.items() if key != "ownership_auto_tenant"
+        } and "ownership_auto_tenant" in previous:
+            clean["ownership_auto_tenant"] = previous["ownership_auto_tenant"]
+        protected.append(clean)
+    return protected
 
 
 # Tight charset for git refs (branch/tag names): git forbids a small set of
@@ -380,6 +403,8 @@ def register(app, hub, ctx):
 
             # Get (creating if needed) the stored global config dict.
             gc = hub.state.system_state.setdefault("global_config", {})
+            if "nw_devices" in config:
+                config["nw_devices"] = _protect_nw_ownership(config["nw_devices"], gc.get("nw_devices"))
             # Snapshot the hub-tree-affecting fields BEFORE the merge so we can
             # tell whether THIS save actually changed which repo/branch the hub
             # deploys from (see resync trigger below).

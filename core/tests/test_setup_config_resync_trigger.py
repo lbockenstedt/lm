@@ -90,6 +90,30 @@ def test_unrelated_config_change_does_not_trigger_resync():
     assert r.json()["resync_triggered"] is False
 
 
+def test_full_config_cannot_forge_or_restore_nw_ownership():
+    """Only unchanged uniquely identified rows retain server-owned provenance."""
+    row = {"id": "d1", "tenant_id": "acme", "ownership_auto_tenant": "acme"}
+    c, hub = _build({"nw_devices": [row]})
+    r = c.post("/setup/config", json={"config": {"nw_devices": [
+        {"id": "d1", "tenant_id": "acme", "ownership_auto_tenant": "forged"}]}})
+    assert r.status_code == 200
+    assert hub.state.system_state["global_config"]["nw_devices"][0]["ownership_auto_tenant"] == "acme"
+    r = c.post("/setup/config", json={"config": {"nw_devices": [
+        {"id": "d1", "tenant_id": "other", "ownership_auto_tenant": "other"},
+        {"id": "d2", "tenant_id": "other", "ownership_auto_tenant": "other"}]}})
+    assert r.status_code == 200
+    assert all("ownership_auto_tenant" not in d for d in hub.state.system_state["global_config"]["nw_devices"])
+
+
+def test_full_config_duplicate_nw_ids_do_not_keep_provenance():
+    """Ambiguous record identity fails closed."""
+    row = {"id": "d1", "tenant_id": "acme", "ownership_auto_tenant": "acme"}
+    c, hub = _build({"nw_devices": [row]})
+    r = c.post("/setup/config", json={"config": {"nw_devices": [row, row]}})
+    assert r.status_code == 200
+    assert all("ownership_auto_tenant" not in d for d in hub.state.system_state["global_config"]["nw_devices"])
+
+
 def test_resaving_the_same_branch_does_not_trigger_resync():
     c, hub = _build({"global_branch": "lrb"})
     r = c.post("/setup/config", json={"config": {"global_branch": "lrb"}})

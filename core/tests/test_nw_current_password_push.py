@@ -69,6 +69,30 @@ def test_failed_device_edit_preserves_saved_configuration(monkeypatch, tmp_path)
     assert hub.state.system_state["global_config"]["nw_devices"] == [before]
 
 
+def test_admin_manual_device_writes_cannot_forge_auto_ownership(monkeypatch, tmp_path):
+    """Creation and ownership moves never grant automatic relocation rights."""
+    device = {"id": "d1", "name": "switch", "address": "10.0.0.6",
+              "tenant_id": "acme", "ownership_auto_tenant": "acme"}
+    client, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_devices": [device]})
+    token = _mint(hub, "admin", [], admin=True)
+    cookies = {"lm_session": token}
+
+    unchanged = client.put("/setup/nw-devices/d1", cookies=cookies,
+                           json={"config": {"name": "renamed", "ownership_auto_tenant": "forged"}})
+    assert unchanged.status_code == 200
+    assert hub.state.system_state["global_config"]["nw_devices"][0]["ownership_auto_tenant"] == "acme"
+    moved = client.put("/setup/nw-devices/d1", cookies=cookies,
+                       json={"config": {"tenant_id": "other", "ownership_auto_tenant": "other"}})
+    assert moved.status_code == 200
+    assert "ownership_auto_tenant" not in hub.state.system_state["global_config"]["nw_devices"][0]
+
+    created = client.post("/setup/nw-devices", cookies=cookies, json={"device": {
+        "name": "new", "object_type": "cx_switch", "address": "10.0.0.7",
+        "tenant_id": "acme", "ownership_auto_tenant": "acme"}})
+    assert created.status_code == 200
+    assert "ownership_auto_tenant" not in created.json()["device"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("concurrent_change", [
     "edit", "delete", "replace_list", "replace_record", "replace_config", "nested_edit",

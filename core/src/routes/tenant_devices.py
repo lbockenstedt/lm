@@ -315,6 +315,7 @@ def register(app, hub, ctx):
                     raise HTTPException(403, "Configure SNMP firewalls through administrator Setup.")
                 # Network devices need a known object type and a valid address.
                 if _prod["key"] == "nw_devices":
+                    rec.pop("ownership_auto_tenant", None)
                     if not rec.get("object_type"):
                         raise HTTPException(status_code=400, detail="Missing object_type")
                     if rec.get("object_type") not in _NW_OBJECT_TYPES:
@@ -378,6 +379,9 @@ def register(app, hub, ctx):
                 # Missing or not owned look the same, so ids never leak across tenants.
                 if rec is None or not _owns(sess, rec):
                     raise HTTPException(status_code=404, detail="Not found")
+                nw_snapshot = copy.deepcopy(rec) if _prod["key"] == "nw_devices" else None
+                if nw_snapshot is not None:
+                    upd.pop("ownership_auto_tenant", None)
                 if route == "firewalls" and (rec.get("model") in SNMP_MODELS or upd.get("model") in SNMP_MODELS):
                     raise HTTPException(403, "Configure SNMP firewalls through administrator Setup.")
                 if route == "firewalls":
@@ -416,10 +420,20 @@ def register(app, hub, ctx):
                                       else rec.get("address"))
                     validate_nw_address(effective_addr)
                 # Apply the changes, re-check vault refs, drop inline secrets, and save.
-                rec.update(upd)
+                candidate = copy.deepcopy(nw_snapshot) if nw_snapshot is not None else rec
+                candidate.update(upd)
+                if nw_snapshot is not None and any(
+                    candidate.get(key) != nw_snapshot.get(key) for key in ("tenant_id", "spoke_id")
+                ):
+                    candidate.pop("ownership_auto_tenant", None)
                 await instance_vault.validate_ref(
-                    hub, rec, sess, is_admin=access.is_admin(sess), storage_key=_prod["key"])
-                instance_vault.strip_inline_secrets(rec, _prod["key"])
+                    hub, candidate, sess, is_admin=access.is_admin(sess), storage_key=_prod["key"])
+                instance_vault.strip_inline_secrets(candidate, _prod["key"])
+                if nw_snapshot is not None:
+                    if _find(_prod, rid) is not rec or rec != nw_snapshot:
+                        raise HTTPException(status_code=409, detail="Network device changed; retry the edit")
+                    rec.clear()
+                    rec.update(candidate)
                 _save(_prod, _store(_prod))
                 # Push the updated config to the (possibly new) bound spoke.
                 # Moved off a spoke: the old one is re-sent its list (as on

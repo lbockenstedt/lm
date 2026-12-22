@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 import access
 from access import resolve_effective_permissions  # noqa: F401  (import side-effect parity)
 import routes.tenant_devices as tenant_devices
+import instance_vault
 
 
 # ── session builders ───────────────────────────────────────────────────────
@@ -98,6 +99,55 @@ def _seed(hub, sid, *, guid=None, hostname="h", tenant_id=None, module_type="fir
     hub.approved_modules[hub._primary_key(sid)] = approved
     if module_type:
         hub.spoke_module_types[hub._primary_key(sid)] = module_type
+
+
+def test_nw_manual_writes_preserve_or_clear_server_ownership(monkeypatch):
+    """Only ownership changes clear automatic provenance; clients cannot write it."""
+    c, hub, holder = _build()
+    holder.current = _sess(admin=True)
+    hub.active_connections = set()
+    _seed(hub, "nw-a", tenant_id="acme", module_type="nw")
+    _seed(hub, "nw-b", tenant_id="acme", module_type="nw")
+
+    async def load_role(_hub, sid, *_args):
+        return sid
+
+    monkeypatch.setattr(tenant_devices, "ensure_role_loaded", load_role)
+    created = c.post("/tenant/devices/nw-devices", json={"device": {
+        "id": "manual", "name": "manual", "object_type": "cx_switch",
+        "address": "10.0.0.6", "spoke_id": "nw-a", "ownership_auto_tenant": "acme"}})
+    assert created.status_code == 200
+    assert "ownership_auto_tenant" not in created.json()["device"]
+
+    row = hub.state.system_state["global_config"]["nw_devices"][0]
+    row["ownership_auto_tenant"] = "acme"
+    edited = c.put("/tenant/devices/nw-devices/manual", json={"config": {
+        "name": "edited", "ownership_auto_tenant": "forged"}})
+    assert edited.status_code == 200
+    assert row["ownership_auto_tenant"] == "acme"
+    moved = c.put("/tenant/devices/nw-devices/manual", json={"config": {
+        "spoke_id": "nw-b", "ownership_auto_tenant": "acme"}})
+    assert moved.status_code == 200
+    assert "ownership_auto_tenant" not in row
+
+
+def test_nw_manual_edit_does_not_overwrite_concurrent_ownership(monkeypatch):
+    """A relocation during vault validation invalidates the edit."""
+    c, hub, holder = _build()
+    holder.current = _sess(admin=True)
+    hub.active_connections = set()
+    row = {"id": "d1", "name": "switch", "object_type": "cx_switch",
+           "address": "10.0.0.6", "tenant_id": "acme", "ownership_auto_tenant": "acme"}
+    hub.state.system_state["global_config"]["nw_devices"] = [row]
+
+    async def concurrent_relocation(*_args, **_kwargs):
+        row.update(tenant_id="other", ownership_auto_tenant="other")
+
+    monkeypatch.setattr(instance_vault, "validate_ref", concurrent_relocation)
+    response = c.put("/tenant/devices/nw-devices/d1", json={"config": {"name": "edited"}})
+    assert response.status_code == 409
+    assert row["name"] == "switch"
+    assert row["tenant_id"] == row["ownership_auto_tenant"] == "other"
 
 
 # ── spoke_guid / install_uuid in the bindable-spokes mirror ─────────────────
