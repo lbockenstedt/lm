@@ -344,6 +344,7 @@ def register(app, hub, ctx):
             body = await request.json()
         except Exception:  # noqa: BLE001
             body = {}
+        sess, only = _require_access(request)
         # Optional node list; when given it must be a list.
         keys = (body or {}).get("nodes") or None
         if keys is not None and not isinstance(keys, list):
@@ -410,6 +411,7 @@ def register(app, hub, ctx):
             body = await request.json()
         except Exception:  # noqa: BLE001
             body = {}
+        sess, only = _require_access(request)
         # A node key is required and must be within the caller's scope.
         key = (body or {}).get("node")
         if not isinstance(key, str) or not key:
