@@ -102,17 +102,23 @@ def test_complete_inventory_logs_completeness_at_info(caplog):
     assert [r.levelno for r in _completeness_records(caplog)] == [logging.INFO]
 
 
-@pytest.mark.parametrize("bad", [
-    RuntimeError("timed out"),
-    {"status": "SUCCESS", "vms": []},
-])
-def test_partial_inventory_logs_completeness_at_warning(caplog, bad):
-    """One good spoke plus one failed or incomplete spoke still warns and never replaces."""
+def test_failed_inventory_logs_completeness_at_warning(caplog):
+    """One failed spoke warns and prevents treating the aggregate as complete."""
+    bad = RuntimeError("timed out")
     hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")], "pxmx-b": bad})
     with caplog.at_level(logging.INFO, logger="Hub"):
         _run(hub)
     assert [r.levelno for r in _completeness_records(caplog)] == [logging.WARNING]
     assert hub.pushed["replace"] is False
+
+
+def test_successful_empty_spoke_is_not_counted_incomplete(caplog):
+    """An empty success beside a live spoke is complete and logs at INFO."""
+    hub = _Hub({"pxmx-a": [_vm("A", "n1", 100, "a1")],
+                "pxmx-b": {"status": "SUCCESS", "vms": []}})
+    with caplog.at_level(logging.INFO, logger="Hub"):
+        _run(hub)
+    assert [r.levelno for r in _completeness_records(caplog)] == [logging.INFO]
 
 
 def test_failed_spoke_disables_replace_delete():
@@ -126,7 +132,6 @@ def test_failed_spoke_disables_replace_delete():
 @pytest.mark.parametrize("reply", [
     [],
     {"status": "SUCCESS", "vms": [_vm("B", "n", 200, "cached")], "stale": True},
-    {"status": "SUCCESS", "vms": []},
     {"status": "SUCCESS"},
     {"status": "FAILED", "vms": [_vm("B", "n", 200, "failed")]},
     {"result": "failed", "vms": [_vm("B", "n", 200, "failed")]},
@@ -134,7 +139,7 @@ def test_failed_spoke_disables_replace_delete():
     {"status": "SUCCESS", "vms": ["invalid"]},
 ])
 def test_incomplete_spoke_disables_replace_delete(reply):
-    """An empty, stale or malformed answer must not delete other inventory."""
+    """Stale, failed or malformed replies must not establish complete inventory."""
     hub = _Hub({"pxmx-a": [_vm("A", "n", 100, "live")], "pxmx-b": reply})
     _run(hub)
     assert any(vm["name"] == "live" for vm in hub.pushed["vms"])

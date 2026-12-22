@@ -113,7 +113,7 @@ import uuid
 # datetime/timedelta for maintenance-window maths.
 from datetime import datetime, timedelta
 # Type hints.
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 # ZoneInfo turns a window's IANA zone name into a timezone.
 from zoneinfo import ZoneInfo
 
@@ -1787,7 +1787,10 @@ class HubOsUpdatesMixin:
                                 "packages can be applied")
                 continue
             # Add to the plan.
-            plan.append({**n, "key": key, "apply_packages": pkgs})
+            planned = {**n, "key": key, "apply_packages": pkgs}
+            if _is_clustered_pve(n):
+                planned["_approved_tenant"] = self._osu_node_tenant_id(n)
+            plan.append(planned)
         # Refuse on any problem.
         if problems:
             return {"status": "ERROR", "message": "; ".join(problems)}
@@ -1856,7 +1859,8 @@ class HubOsUpdatesMixin:
                                                   "before it can be rebooted from here"}
         # Cluster nodes go through maintenance mode.
         if _is_cluster_node(n):
-            return self._osu_start_cluster_reboot(n, actor)
+            return self._osu_start_cluster_reboot(
+                {**n, "_approved_tenant": self._osu_node_tenant_id(n)}, actor)
         res = await self._osu_reboot(n, actor)
         if res.get("status") == "SUCCESS":
             self._osu_supersede_reboot_problem(node_key)
@@ -2150,30 +2154,58 @@ class HubOsUpdatesMixin:
                     d["maintenance_maybe_enabled"] = True
             return d
 
-    async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]) -> str:
+    async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]
+                                     ) -> "tuple[str, Callable[[], None]]":
         """Wait for cluster locks on their owning agents before entering maintenance."""
-        from access import same_tenant, spoke_owner_tenant
+        from access import raw_tenant_id, same_tenant, spoke_owner_tenant, tenant_is_shared
 
         info = n.get("pve_cluster") or {}
         cluster, node, count = info.get("name"), info.get("node"), info.get("nodes")
-        peers = [p for p in self.osu_snapshot()["nodes"]
+        peers = [{**p, "pve_cluster": dict(p.get("pve_cluster") or {})}
+                 for p in self.osu_snapshot()["nodes"]
                  if p.get("kind") == "agent" and p.get("spoke_id") == n.get("spoke_id")
                  and (p.get("pve_cluster") or {}).get("name") == cluster]
         names = [(p.get("pve_cluster") or {}).get("node") for p in peers]
+        routes = {p["id"]: (p.get("spoke_id"), p.get("agent_id") or p["id"]) for p in peers}
         if (not cluster or not node or type(count) is not int or count < 1
                 or len(peers) != count or len(set(names)) != count or node not in names
+                or len(routes) != count or routes.get(n["id"]) !=
+                (n.get("spoke_id"), n.get("agent_id") or n["id"])
+                or (next((p for p in peers if p["id"] == n["id"]), {}).get("pve_cluster")
+                    or {}).get("node") != node
                 or any(not isinstance(name, str) or not name for name in names)
                 or any(_MAINT_PREFLIGHT_FEATURE not in (p.get("features") or []) for p in peers)
                 or any(_MAINT_SAFETY_FEATURE not in (p.get("features") or []) for p in peers)):
             raise RuntimeError("every cluster node needs a connected, updated Proxmox agent")
-        owner = spoke_owner_tenant(self, n.get("spoke_id"))
+        sid = n.get("spoke_id")
+        binding = raw_tenant_id(self.state.get_spoke_tenant(sid))
+        shared = tenant_is_shared(binding)
+
+        def pinned_tenant(peer: Dict[str, Any]) -> str:
+            """Use only the explicit agent pin, never a shared spoke's inherited scope."""
+            apk = getattr(self, "_agent_primary_key", lambda key: key)
+            cfg = self.state.system_state.get("agent_config", {}) or {}
+            agent = cfg.get(apk(peer["id"])) or cfg.get(peer["id"]) or {}
+            cs = agent.get("client_simulation") or {}
+            return raw_tenant_id(cs.get("tenant_id")) if cs.get("tenant_pinned") is True else ""
+
+        owner = pinned_tenant(n) if shared else spoke_owner_tenant(self, sid)
 
         def check_scope() -> None:
-            """Recheck ownership before every preflight operation or unlock grant."""
-            current = spoke_owner_tenant(self, n.get("spoke_id"))
-            if (not owner or not current or not same_tenant(owner, current)
-                    or any(not same_tenant(self._osu_node_tenant_id(peer), owner) for peer in peers)):
-                raise RuntimeError("cluster lock preflight requires a dedicated, same-tenant spoke and agents")
+            """Recheck the original tenant, spoke and routes before each guarded operation."""
+            current = raw_tenant_id(self.state.get_spoke_tenant(sid))
+            live = [t for t in self._osu_targets() if t.get("kind") == "agent" and t.get("id") in routes]
+            live_routes = {t["id"]: (t.get("spoke_id"), t.get("agent_id") or t["id"]) for t in live}
+            if (not binding or not current or not same_tenant(binding, current)
+                    or not owner or tenant_is_shared(owner) or len(live) != len(routes)
+                    or not n.get("_approved_tenant") or not same_tenant(n["_approved_tenant"], owner)
+                    or live_routes != routes
+                    or (shared and any(t.get("spoke_module_type", "").lower() != "hypervisor" for t in live))
+                    or (not shared and not same_tenant(spoke_owner_tenant(self, sid), owner))
+                    or any(not same_tenant(pinned_tenant(peer) if shared
+                                           else self._osu_node_tenant_id(peer), owner) for peer in peers)):
+                raise RuntimeError("cluster lock preflight requires a same-tenant spoke and agents "
+                                   "(shared hypervisor spokes require explicit matching tenant pins)")
 
         check_scope()
         expected = sorted(names)
@@ -2234,7 +2266,7 @@ class HubOsUpdatesMixin:
             if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
                 raise RuntimeError("maintenance preflight cancelled or window ended")
             completed = True
-            return request_id
+            return request_id, check_scope
         finally:
             if not completed:
                 try:
@@ -2303,12 +2335,14 @@ class HubOsUpdatesMixin:
         # Proxmox host has no peers, so its Reboot button keeps the legacy maintenance route, with no
         # preflight and no "_preflight_id".
         preflight_id = ""
+        check_scope = None
         if n.get("pve_cluster"):
             # Every clustered reboot, the Reboot button included, first proves through the preflight that
             # every peer is clear (no active or aborted drain left by an earlier run). A refused preflight
             # sends no enable, so the node is not drained and nothing is handed back.
             try:
-                preflight_id = await self._osu_preflight_cluster(n, run)
+                preflight_id, check_scope = await self._osu_preflight_cluster(n, run)
+                check_scope()
             except Exception as exc:  # noqa: BLE001 — refused before any maintenance request was sent
                 logger.error("OS-UPDATE: %s preflight refused, not rebooted: %s", label, exc)
                 if apply_item is not None:
@@ -2324,10 +2358,20 @@ class HubOsUpdatesMixin:
                 return "failed: pre-patch snapshot failed", True, _REBOOT_NOT_STARTED
             if run.get("cancel_requested") or (run.get("until") and time.time() > run["until"]):
                 return "failed: update cancelled before maintenance", True, _REBOOT_NOT_STARTED
+        if check_scope:
+            try:
+                check_scope()
+            except Exception as exc:  # noqa: BLE001 — no maintenance has been sent
+                if apply_item is not None:
+                    apply_item.update(message=str(exc), cause=str(exc), apply_succeeded=False)
+                return (f"failed: preflight: {exc} — maintenance mode not entered, not rebooted, rest of "
+                        "the run stopped"), True, _REBOOT_NOT_STARTED
+        if preflight_id and apply_item is not None:
             if time.monotonic() - preflight_completed > 45:
                 status = await self._osu_maintenance(n, f"preflight-status:{preflight_id}")
                 if status.get("status") != "SUCCESS" or status.get("preflight") != "ready":
                     raise RuntimeError("maintenance preflight is no longer ready")
+                check_scope()
         run["current"] = f"{label} — entering maintenance mode"
         self._osu_save()
         logger.info("OS-UPDATE: %s (Proxmox %s) → maintenance mode before reboot by %s",
