@@ -1471,6 +1471,9 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     EVERY spoke fails, so the caller's warm-cache fallback still triggers.
     When ``failed`` (a list) is given, failed or incomplete spoke ids are
     appended so a caller that deletes "missing" VMs can detect partial answers.
+    If a spoke failed while another answered, the merged envelope is marked
+    ``partial: true`` so a mixed-source response is not mistaken for a complete
+    inventory (healthy-only results carry no ``partial`` flag).
     Module-level (depends only on ``hub`` + the spoke list) for testability.
     """
     async def _one(sid):
@@ -1489,12 +1492,14 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     stale_spokes: set = set()
     empty_owners: list = []
     any_ok = False
+    any_failed = False
     last_err = None
     # Merge each spoke's answer.
     for sid, r in zip(spokes, results):
         # A failed spoke is logged, recorded in failed (if asked) and skipped.
         if isinstance(r, Exception):
             last_err = r
+            any_failed = True
             logger.warning("PXMX_LIST_VMS fan-out: spoke %s failed: %s", sid, r)
             if failed is not None:
                 failed.append(sid)
@@ -1573,6 +1578,9 @@ async def _aggregate_pxmx_vms(hub, spokes, payload, timeout=30.0, failed=None, t
     merged_nodes, stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
     if merged_nodes:
         out["nodes"] = merged_nodes
+    # A failed sibling means these rows are a subset of the inventory, not all of it.
+    if any_failed:
+        out["partial"] = True
     if empty_owners:
         out["_pxmx_empty_cache_agents"] = empty_owners
     if stale_vms or stale_nodes or (empty_owners and not out["vms"] and not merged_nodes):
@@ -1697,6 +1705,9 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     spokes bound to the reader's tenant, or the global set for an admin) so this
     never widens tenant visibility. One slow/dead spoke is logged and skipped;
     raises only if EVERY spoke fails so the caller's warm-cache fallback fires.
+    If a spoke failed while another answered, the envelope is marked
+    ``partial: true`` (not ``stale``), so a mixed-source result is not mistaken
+    for a complete inventory; healthy-only results carry no ``partial`` flag.
     """
     async def _one(sid):
         """Ask one spoke for its node stats (at most 8 in flight) and unwrap or raise on error."""
@@ -1713,11 +1724,13 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     stale_spokes: set = set()
     empty_owners: list = []
     any_ok = False
+    any_failed = False
     last_err = None
     # Merge each spoke's answer; failed spokes are logged and skipped.
     for sid, r in zip(spokes, results):
         if isinstance(r, Exception):
             last_err = r
+            any_failed = True
             logger.warning("GET_NODE_STATS fan-out: spoke %s failed: %s", sid, r)
             continue
         # At least one spoke answered.
@@ -1755,6 +1768,9 @@ async def _aggregate_pxmx_nodes(hub, spokes, timeout=30.0, tenant=None):
     # hostname, keeping whichever spoke's report is freshest.
     out = dict(extras)
     out["nodes"], stale_nodes = _pxmx_freshest_rows(node_rows, stale_spokes)
+    # A failed sibling means these rows are a subset of the inventory, not all of it.
+    if any_failed:
+        out["partial"] = True
     if empty_owners:
         out["_pxmx_empty_cache_agents"] = empty_owners
     if stale_nodes or (empty_owners and not out["nodes"]):

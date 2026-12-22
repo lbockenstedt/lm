@@ -334,3 +334,46 @@ async def test_vms_dedupes_a_cluster_split_across_dedicated_spokes_by_unique_id(
     out = await pxmx._aggregate_pxmx_vms(hub, spokes, {})
     assert sorted(v["unique_id"] for v in out["vms"]) == [
         "lab/pxmx-cs-svr-01/101", "lab/pxmx-cs-svr-02/102"]
+
+
+@pytest.mark.asyncio
+async def test_nodes_mixed_failure_marks_partial_not_stale():
+    """A failed sibling spoke keeps the healthy rows but marks the result partial, not stale."""
+    hub = _Hub({
+        "pxmx-1": {"nodes": [{"node": "PXMX", "status": "online"}]},
+        "cs-06":  {"nodes": [{"node": "pxmx-cs-svr-06", "status": "online"}]},
+    }, fail=["cs-06"])
+    out = await pxmx._aggregate_pxmx_nodes(hub, ["pxmx-1", "cs-06"])
+    assert [n["node"] for n in out["nodes"]] == ["PXMX"]
+    assert out["partial"] is True
+    assert out.get("stale") is not True
+    assert out["spoke_connected"] is True
+
+
+@pytest.mark.asyncio
+async def test_vms_mixed_failure_marks_partial_and_records_failed():
+    """A failed sibling spoke keeps the healthy VMs, marks partial, and still records the failed id."""
+    hub = _Hub({
+        "pxmx-1": {"vms": [{"unique_id": "PXMX/PXMX/100", "name": "infra-vm"}]},
+        "cs-06":  {"vms": [{"unique_id": "CS/CS/200", "name": "sim-host-vm"}]},
+    }, fail=["pxmx-1"])
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["pxmx-1", "cs-06"], {}, failed=failed)
+    assert [v["name"] for v in out["vms"]] == ["sim-host-vm"]
+    assert out["partial"] is True
+    assert out.get("stale") is not True
+    assert failed == ["pxmx-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_healthy_only_aggregate_is_not_partial(kind):
+    """When every spoke answers, the merged envelope carries no partial flag."""
+    row = {"node": "pve1", "unique_id": "cluster/pve1/101", "name": "vm"}
+    hub = _Hub({"a": {kind: [dict(row)]}, "b": {kind: [{**row, "node": "pve2", "unique_id": "cluster/pve2/102"}]}})
+    if kind == "nodes":
+        out = await pxmx._aggregate_pxmx_nodes(hub, ["a", "b"])
+    else:
+        out = await pxmx._aggregate_pxmx_vms(hub, ["a", "b"], {})
+    assert len(out[kind]) == 2
+    assert "partial" not in out
