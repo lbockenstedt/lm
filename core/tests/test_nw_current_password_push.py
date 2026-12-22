@@ -374,15 +374,18 @@ def test_current_password_distributed_only_to_own_tenant_scanners(monkeypatch, t
 
 
 @pytest.mark.parametrize("tenant", ["acme", "beta"])
-def test_synthetic_current_scan_selection_resolves_only_on_own_spoke(tenant, monkeypatch, tmp_path):
-    """The stable vault choice is loaded by scans and cannot use a shared spoke."""
+@pytest.mark.parametrize("select_current", [False, True])
+def test_synthetic_current_scan_selection_resolves_only_on_own_spoke(
+        tenant, select_current, monkeypatch, tmp_path):
+    """Current is explicit and own-spoke-only; default scans remain unchanged."""
+    selected = [f"current_password:{tenant}"] if select_current else []
     config = {"cred_vault": {"secrets": {tenant: {}}},
               "credential_rotation": {tenant: {
                   "current_password": "Local Admin Account - 12/25",
                   "groups": {"Local Admin Account - 12/25": {
                       "versions": [{"number": 1, "name": "snapshot"}]}}}},
               "nw_tenant_cfg": {tenant: {"scan": {
-                  "credential_ids": [f"current_password:{tenant}"]}}}}
+                  "credential_ids": selected}}}}
     client, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra=config)
     resolved = []
     for name in ("get_dns_spoke_for_tenant", "get_dhcp_spoke_for_tenant",
@@ -408,11 +411,14 @@ def test_synthetic_current_scan_selection_resolves_only_on_own_spoke(tenant, mon
     assert row["name"] == "Current (Local Admin Account - 12/25)"
     assert row["vault_credential"] == {"bucket": tenant, "source": "current_password"}
     schedule = client.get(f"/api/nw/scan-schedules?tenant={tenant}", cookies=cookies)
-    assert schedule.json()["schedules"][0]["credential_names"] == [row["name"]]
+    assert schedule.json()["schedules"][0]["credential_names"] == ([row["name"]] if select_current else [])
     response = client.post(f"/setup/nw-scan/run?tenant={tenant}", cookies=cookies,
-                           json={"tenant": tenant, "credential_ids": [row["id"]], "targets": ["10.0.0.6"],
+                           json={"tenant": tenant, "credential_ids": selected, "targets": ["10.0.0.6"],
                                  "ip_sources": ["explicit"], "dry_run": True})
-    if tenant == "beta":
+    if not select_current:
+        assert response.status_code == 200, response.text
+        assert resolved == []
+    elif tenant == "beta":
         assert response.status_code == 503
         assert "own-tenant NW spoke" in response.json()["detail"]
         assert resolved == []

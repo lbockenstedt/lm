@@ -3104,6 +3104,7 @@ def register(app, hub, ctx):
         # No sets picked → try every set the tenant owns (scoped below), so a
         # new tenant's scans identify + add devices without manual setup.
         use_all = not cred_ids
+        # Current is opt-in; legacy try-all still uses every named vault entry.
         chosen = [c for c in all_sets if isinstance(c, dict)
                   and ((use_all and not str(c.get("id", "")).startswith("current_password:"))
                        or c.get("id") in set(cred_ids))]
