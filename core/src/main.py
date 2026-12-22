@@ -8289,6 +8289,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
     # Message type to handler method name.
     _SPOKE_MESSAGE_HANDLERS = {
         "LLM_WORKER_STATUS": "_spoke_msg_llm_worker_status",
+        "LLM_WORKER_PROGRESS": "_spoke_msg_llm_worker_progress",
         "CS_TELEMETRY": "_spoke_msg_cs_telemetry",
         "CS_CONFIG_REQUEST": "_spoke_msg_cs_config_request",
         **{_t: "_spoke_msg_dot1x" for _t in dot1x_jit.MESSAGE_TYPES},
@@ -8335,6 +8336,10 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
     async def _spoke_msg_llm_worker_status(self, conn, msg_data, payload, dec_secret):
         """Record only the authenticated worker's current availability."""
         self.llm_pool.report(conn.pk, conn.websocket, payload.get("data"))
+
+    async def _spoke_msg_llm_worker_progress(self, conn, msg_data, payload, dec_secret):
+        """Forward execution proof only from the currently assigned worker socket."""
+        await self.llm_pool.report_execution(conn.pk, conn.websocket, payload.get("data"))
 
     async def _spoke_msg_cs_telemetry(self, conn, msg_data, payload, dec_secret):
         """Client-Sim telemetry (combined spoke relays its full state).

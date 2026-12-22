@@ -259,6 +259,7 @@ class LlmPool:
         self.metric_rows = {}
         self.qualification_jobs = {}
         self.active_jobs = {}
+        self.worker_progress = {}
         self.ab_requests = None
         self.openai_requests = None
         self.runtime_versions = {}
@@ -956,6 +957,29 @@ class LlmPool:
             self._clear_worker_issue(key)
         self.reconcile_bootstrap(key)
 
+    async def report_execution(self, key, websocket, data):
+        """Forward only a current worker's matching request-specific execution report."""
+        active = self.worker_progress.get(key)
+        if (not active or not isinstance(data, dict) or data.get("execution_id") != active["id"]
+                or websocket is not active["socket"] or not self._worker_proof_current(key, active)):
+            return
+        info = {"state": "running", "worker_state": "executing", "model": active["model"],
+                "waited_s": active["waited_s"], "_worker_key": key, "_worker_proof": active}
+        metadata = self.hub.state.system_state.get("module_metadata", {}).get(key, {})
+        name = metadata.get("display_name") if metadata.get("display_name_source") == "operator" else None
+        if (isinstance(name, str) and name != key and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,63}", name)
+                and not re.search(r"(?i)(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-f])", name)):
+            info["worker_name"] = name
+        await _emit_status(active["callback"], info)
+
+    def _worker_proof_current(self, key, active):
+        """Recheck assignment and authorization whenever live proof is disclosed."""
+        return (self.worker_progress.get(key) is active
+                and self.hub.active_connections.get(key) is active["socket"]
+                and self.hub.spoke_module_types.get(key) == "llm"
+                and self.hub.approved_modules.get(key)
+                and key in self._tenant_workers(active["tenant"]))
+
     def _set_worker_issue(self, key, code):
         """Log an unavailable transition once and store bounded guidance."""
         issue = diagnostic(code)
@@ -1124,8 +1148,18 @@ class LlmPool:
 
         async def _status_sink(info):
             """Mirror live queue status into the RequestJournal and forward to WS progress."""
+            info = dict(info)
+            worker_key, proof = info.pop("_worker_key", None), info.pop("_worker_proof", None)
+            valid = (lambda: self._worker_proof_current(worker_key, proof)) if proof is not None else None
+            if info.get("state") == "queued":
+                info.pop("position", None)
+                info["queued"] = sum(1 for item in self.waiters
+                                     if item.get("waiting") and same_tenant(item.get("tenant"), tenant))
+                info["queue_scope"] = "tenant"
+            elif info.get("worker_state") != "executing":
+                info.pop("model", None)
             if self.ab_requests is not None and journal_key[0] is not None:
-                self.ab_requests.set_live_status(journal_key[0], info)
+                self.ab_requests.set_live_status(journal_key[0], info, valid=valid)
             await _emit_status(on_status, info)
 
         async def run():
@@ -1141,13 +1175,18 @@ class LlmPool:
             if selected is not None:
                 payload["selected_model"] = selected
             try:
-                accepts_status = "on_status" in inspect.signature(self.complete).parameters
+                parameters = inspect.signature(self.complete).parameters
             except (TypeError, ValueError):
-                accepts_status = False
-            if accepts_status:
-                result = await self.complete(tenant, payload, on_status=_status_sink)
+                parameters = {}
+            if "on_status" in parameters:
+                kwargs = {"on_status": _status_sink}
+                if "worker_status" in parameters:
+                    kwargs["worker_status"] = _status_sink
+                result = await self.complete(tenant, payload, **kwargs)
             else:
                 result = await self.complete(tenant, payload)
+            if isinstance(result, dict) and "queued" in result:
+                result = {key: value for key, value in result.items() if key != "queued"}
             if selected is not None and isinstance(result, dict):
                 result = {**result, "selection_protocol": "ab-task-model-v1",
                           "selected_model": selected}
@@ -1159,7 +1198,8 @@ class LlmPool:
             from llm_requests import RequestJournal
             if self.ab_requests is None:
                 self.ab_requests = RequestJournal(
-                    lambda: os.path.join(self.hub.state.data_dir, "llm_requests"))
+                    lambda: os.path.join(self.hub.state.data_dir, "llm_requests"),
+                    live_status_ttl=RequestJournal.LIVE_STATUS_TTL)
             try:
                 result = await self.ab_requests.request(
                     request, tenant, certificate_names, run,
@@ -1295,7 +1335,7 @@ class LlmPool:
                 shared, key=lambda key: (self.last_dispatch.get(key, 0), key))
         return own_first
 
-    async def complete(self, tenant, data, *, on_status=None, max_wait_s=None):
+    async def complete(self, tenant, data, *, on_status=None, max_wait_s=None, worker_status=None):
         """Route a validated job without touching the durable message mailbox."""
         if not isinstance(data, dict):
             return {"status": "ERROR", "code": "invalid_request"}
@@ -1330,12 +1370,14 @@ class LlmPool:
         busy_capable = [a for a in artifacts if self._could_serve_soon(tenant, [a], output_format == "chat")]
         capable = busy_capable if (wait and self.queued < MAX_QUEUED) else []
         result = await self._try_artifacts(
-            tenant, prompt, artifacts, output_format, quiet=bool(capable), on_status=on_status)
+            tenant, prompt, artifacts, output_format, quiet=bool(capable), on_status=on_status,
+            worker_status=worker_status)
         if result is not None:
             return result
         if capable:
             result = await self._queue(
-                tenant, prompt, artifacts, capable[0], output_format, wait, on_status=on_status)
+                tenant, prompt, artifacts, capable[0], output_format, wait, on_status=on_status,
+                worker_status=worker_status)
             if result is not None:
                 return result
         if (output_format == "chat" and not self._could_serve_soon(tenant, artifacts, chat=True)
@@ -1348,7 +1390,7 @@ class LlmPool:
 
     async def _try_artifacts(self, tenant, prompt, artifacts, output_format,
                              quiet=False, queued_job=None, ticket=None,
-                             on_status=None, waited_s=0.0):
+                             on_status=None, waited_s=0.0, worker_status=None):
         """Try each artifact once in order; return the first result or None for no capacity.
 
         quiet leaves a no-capacity miss unrecorded, because the caller will queue
@@ -1364,6 +1406,8 @@ class LlmPool:
             self.active_jobs[id(job)] = job
             try:
                 dispatch_kw = {"on_status": on_status, "waited_s": waited_s} if on_status is not None else {}
+                if worker_status is not None:
+                    dispatch_kw["worker_status"] = worker_status
                 result = await self._dispatch(
                     tenant, prompt, model, digest, output_format, job, minimums, sampling, ticket,
                     **dispatch_kw)
@@ -1386,7 +1430,8 @@ class LlmPool:
                     self._finish(job)
         return None
 
-    async def _queue(self, tenant, prompt, artifacts, first, output_format, wait, *, on_status=None):
+    async def _queue(self, tenant, prompt, artifacts, first, output_format, wait, *,
+                     on_status=None, worker_status=None):
         """Hold one "queued" row for the first queue-capable artifact; None when the wait expires.
 
         The row becomes "running" when a worker frees up and is finished once,
@@ -1441,7 +1486,7 @@ class LlmPool:
                 waiting = ticket["waiting"] = False
                 result = await self._try_artifacts(
                     tenant, prompt, idle, output_format, quiet=True, queued_job=job, ticket=ticket,
-                    on_status=on_status, waited_s=(now - started))
+                    on_status=on_status, waited_s=(now - started), worker_status=worker_status)
                 if result is not None:
                     return result  # never replay after a dispatched or ambiguous result
                 waiting = ticket["waiting"] = True
@@ -1532,7 +1577,7 @@ class LlmPool:
         return artifacts
 
     async def _dispatch(self, tenant, prompt, model, digest, output_format, job, minimums,
-                        sampling=(), ticket=None, *, on_status=None, waited_s=0.0):
+                        sampling=(), ticket=None, *, on_status=None, waited_s=0.0, worker_status=None):
         """Try one artifact across its eligible workers, or return no capacity."""
         chat = output_format == "chat"
         request = {"model": model, "digest": digest}
@@ -1550,6 +1595,12 @@ class LlmPool:
             job["worker"] = self.hub.state.get_module_name(key)
             self.reserved.add(key)
             started = self.last_dispatch[key] = time.monotonic()
+            if worker_status is not None:
+                execution_id = uuid.uuid4().hex
+                request["execution_id"] = execution_id
+                self.worker_progress[key] = {"id": execution_id, "socket": self.hub.active_connections[key],
+                                             "tenant": tenant, "model": model,
+                                             "waited_s": round(waited_s, 1), "callback": worker_status}
             try:
                 await _emit_status(on_status, {
                     "state": "running", "model": model, "waited_s": round(waited_s, 1),
@@ -1561,6 +1612,9 @@ class LlmPool:
                 return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
             finally:
                 self.reserved.discard(key)
+                if worker_status is not None:
+                    self.worker_progress.pop(key, None)
+                    request.pop("execution_id", None)
 
             envelope = reply.get("payload", {}) if isinstance(reply, Mapping) else None
             payload = envelope.get("data", reply) if isinstance(envelope, Mapping) else None
