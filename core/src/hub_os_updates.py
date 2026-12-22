@@ -101,6 +101,7 @@ import asyncio
 import fnmatch
 # Standard-library logging.
 import logging
+import math
 # os builds the cache file path.
 import os
 # re for parsing text.
@@ -202,6 +203,40 @@ def _valid_boot_id(value: Any) -> bool:
     """True when ``value`` is a canonical kernel boot ID. An empty, malformed or non-string value
     (an agent that could not read its boot ID) is not valid."""
     return isinstance(value, str) and _BOOT_ID_RE.fullmatch(value) is not None
+
+
+def _osu_scan_token(scan: Any) -> Optional[tuple]:
+    """Validate a boot-bound startup scan signal and return its stable identity."""
+    def finite(value: Any) -> bool:
+        """Bound untrusted numeric fields before testing finiteness."""
+        return type(value) in (int, float) and -1e15 < value < 1e15 and math.isfinite(value)
+
+    if not isinstance(scan, dict) or scan.get("schema") != "pxmx-os-update-scan-v1":
+        return None
+    state, boot, scan_id = scan.get("state"), scan.get("boot_id"), scan.get("scan_id")
+    start, finish, age = scan.get("started_at"), scan.get("finished_at"), scan.get("age_seconds")
+    if (state not in ("scanning", "completed", "error") or not _valid_boot_id(scan_id)
+            or not isinstance(boot, str) or (boot and not _valid_boot_id(boot))
+            or type(scan.get("refresh")) is not bool
+            or not finite(start) or start <= 0):
+        return None
+    if state == "completed":
+        if (not _valid_boot_id(boot) or not finite(finish)
+                or finish < start or not finite(age)
+                or age < 0):
+            return None
+    elif age is not None or (state == "scanning" and finish is not None) \
+            or (finish is not None and (not finite(finish) or finish < start)):
+        return None
+    return (scan_id, state, boot, start, finish, scan["refresh"])
+
+
+def _osu_same_owner(left: str, right: str) -> bool:
+    """Compare scan owners without treating an unassigned node as another tenant."""
+    from access import same_tenant
+    return not left and not right if not left or not right else same_tenant(left, right)
+
+
 _STATE_FILE = "os_updates.json"
 
 
@@ -609,6 +644,8 @@ class HubOsUpdatesMixin:
         if mtype in _NEVER_PROBE_TYPES:
             return {**base, "eligible": False, "unmanaged": True,
                     "reason": _NEVER_PROBE_REASON[mtype], "count": 0}
+        request_started_at = time.time()
+        owner_before = self._osu_node_tenant_id(t) if t["kind"] == "agent" else ""
         try:
             # Hub: run the check locally in a thread.
             if t["kind"] == "hub":
@@ -637,11 +674,33 @@ class HubOsUpdatesMixin:
         if not isinstance(d, dict):
             return {**base, "eligible": None, "unreachable": True,
                     "reason": "malformed response", "count": 0}
+        scan_token = None
+        checked_at = time.time()
+        if "os_update_scan" in d:
+            scan = d["os_update_scan"]
+            scan_token = _osu_scan_token(scan)
+            if scan_token and scan_token[1] == "scanning":
+                return {**base, "eligible": None, "scan_status": "scanning",
+                        "reason": "Startup package scan in progress", "count": 0,
+                        "_strict_ok": False}
+            if (not scan_token or scan_token[1] != "completed" or d.get("status") != "SUCCESS"
+                    or d.get("scan_state") != "completed" or d.get("boot_id") != scan_token[2]
+                    or d.get("scan_checked_at") != scan_token[4] or scan["age_seconds"] > 300
+                    or (t["kind"] == "agent" and not _osu_same_owner(
+                        owner_before, self._osu_node_tenant_id(t)))):
+                return {**base, "eligible": None, "check_failed": True,
+                        "reason": "Package scan failed or could not be verified",
+                        "count": 0, "_strict_ok": False}
+            checked_at = request_started_at - scan["age_seconds"]
         if str(d.get("status") or "").upper() == "ERROR" and "eligible" not in d:
             # A timed-out/draining spoke answers with an error envelope, not an
             # exception: that node is unreachable, not unmanaged.
             return {**base, "eligible": None, "unreachable": True,
                     "reason": f"no answer: {d.get('message') or 'error'}", "count": 0}
+        if str(d.get("status") or "").upper() == "ERROR":
+            return {**base, "eligible": None, "check_failed": True,
+                    "reason": str(d.get("message") or "OS update check failed"),
+                    "count": 0, "_strict_ok": False}
         # Normalised result. A strict reading is an eligible SUCCESS with a bool reboot flag.
         strict = (d.get("status") == "SUCCESS" and d.get("eligible") is True
                   and isinstance(d.get("reboot_required"), bool))
@@ -661,11 +720,13 @@ class HubOsUpdatesMixin:
             "apply_blocker": d.get("apply_blocker") or "",
             "pve_cluster": d.get("pve_cluster") or {},
             **_maint_status_of(d),
-            "checked_at": time.time(),
+            "checked_at": checked_at,
             # Popped by osu_check_fleet and the other stores; never in the snapshot or the state.
             "_boot_id": str(d.get("boot_id") or ""),
             # Internal, never stored: a strict reading of the raw reply for the reboot gate.
             "_strict_ok": strict,
+            "_scan_token": scan_token,
+            **({"_scan_owner": owner_before} if scan_token and t["kind"] == "agent" else {}),
             # Internal, never stored: a valid SUCCESS reply is complete (strict, or ineligible),
             # so the catch-up need not retry it. An ERROR reply is not complete.
             "_covered": d.get("status") == "SUCCESS" and (strict or d.get("eligible") is False),
@@ -732,7 +793,8 @@ class HubOsUpdatesMixin:
             asyncio.ensure_future(self.osu_warm_cache())
         return self.osu_snapshot()
 
-    def _osu_merge_results(self, results: List[Any], full_scan: bool) -> Dict[str, Dict[str, Any]]:
+    def _osu_merge_results(self, results: List[Any], full_scan: bool, *,
+                           reconcile: bool = True) -> Dict[str, Dict[str, Any]]:
         """Store probe results. Shared by the full scan and the agent catch-up.
 
         A reply is accepted only when its route is still a current target, so an old owner's reply
@@ -763,6 +825,7 @@ class HubOsUpdatesMixin:
         for n in nodes:
             key = f"{n['kind']}:{n['id']}"
             n.pop("_boot_id", None)  # internal to the reboot check; never stored
+            n.pop("_scan_token", None)
             # Captured before the pop: the drained-run reconciliation needs the strict reading.
             strict_ok[key] = n.pop("_strict_ok", None) is True
             # The attempt outcome: a complete reply is covered and never retried, anything else
@@ -774,14 +837,17 @@ class HubOsUpdatesMixin:
             if inv is None:
                 continue  # unreachable/unmanaged: keep the last inventory we had
             if isinstance(inv.get("installed"), list):
-                inventory[key] = {**inv, "at": time.time()}
+                binding = ({"_scan_owner": n["_scan_owner"], "_scan_route": list(_osu_route(n))}
+                           if "_scan_owner" in n else {})
+                inventory[key] = {**inv, "at": time.time(), **binding}
             else:
                 inventory.pop(key, None)  # node too old to report one
         # Fresh results by node key.
         fresh = {f"{n['kind']}:{n['id']}": n for n in nodes}
         now = time.time()
         # A verified-clear fresh check settles a last run's "left in maintenance" warning.
-        self._osu_reconcile_drained(st.get("run") or {}, fresh, strict_ok, now)
+        if reconcile:
+            self._osu_reconcile_drained(st.get("run") or {}, fresh, strict_ok, now)
         if full_scan:
             # A node not connected right now (a check just after a hub restart, before the fleet
             # reconnects) keeps its last result; the snapshot reappears with data on reconnect.
@@ -810,6 +876,99 @@ class HubOsUpdatesMixin:
         synthetic = getattr(self, "synthetic_spokes", ()) or ()
         sid = t.get("spoke_id") or ""
         return sid in conns and sid not in synthetic
+
+    def _osu_scan_target(self, route: tuple, owner: str) -> Optional[Dict[str, str]]:
+        """Resolve the same unique live agent route and tenant after asynchronous work."""
+        candidates = [t for t in self._osu_targets()
+                      if t.get("kind") == "agent" and t.get("spoke_id") == route[2]
+                      and t.get("agent_id") == route[3] and self._osu_agent_live(t)]
+        if len(candidates) != 1 or _osu_route(candidates[0]) != route:
+            return None
+        current_owner = self._osu_node_tenant_id(candidates[0])
+        if not _osu_same_owner(owner, current_owner):
+            return None
+        return candidates[0]
+
+    def _osu_note_startup_scan(self, spoke_id: str, agent_id: str, wire_id: str, scan: Any) -> None:
+        """Observe a relayed startup scan and schedule one bounded verification of completion."""
+        routes = [t for t in self._osu_targets()
+                  if t.get("kind") == "agent" and t.get("id") == agent_id
+                  and t.get("spoke_id") == spoke_id and t.get("agent_id") == wire_id
+                  and self._osu_agent_live(t)]
+        if len(routes) != 1:
+            return
+        target = routes[0]
+        route, owner = _osu_route(target), self._osu_node_tenant_id(target)
+        if not self._osu_scan_target(route, owner):
+            return
+        entries = getattr(self, "_osu_scan_events", None)
+        if entries is None:
+            entries = self._osu_scan_events = {}
+        live = {_osu_route(t) for t in self._osu_targets()
+                if t.get("kind") == "agent" and self._osu_agent_live(t)}
+        for stale in set(entries) - live:
+            entries.pop(stale, None)
+        token = _osu_scan_token(scan)
+        old = entries.get(route)
+        if old is None or old["token"] != token or old["owner"] != owner:
+            state = token[1] if token else "error"
+            entries[route] = {"token": token, "owner": owner,
+                              "display": "checking" if state == "completed" else state}
+        entry = entries[route]
+        if not token or token[1] != "completed" or entry["display"] == "verified":
+            return
+        if scan["age_seconds"] > 300:
+            entry["display"] = "error"
+            return
+        last_attempt = entry.get("last_attempt")
+        if last_attempt is not None and self._osu_monotonic() - last_attempt < _CATCHUP_RETRY_S:
+            return
+        tasks = getattr(self, "_osu_scan_tasks", None)
+        if tasks is None:
+            tasks = self._osu_scan_tasks = {}
+        for stale in set(tasks) - live:
+            if tasks[stale].done():
+                tasks.pop(stale, None)
+        if route not in tasks or tasks[route].done():
+            tasks[route] = asyncio.create_task(self._osu_refresh_startup_scan(route, owner, token))
+
+    async def _osu_refresh_startup_scan(self, route: tuple, owner: str, token: tuple) -> None:
+        """Fetch the matching scan through the existing serialized, read-only OS check."""
+        try:
+            async with self._osu_check_lock():
+                entry = getattr(self, "_osu_scan_events", {}).get(route)
+                target = self._osu_scan_target(route, owner)
+                if not target or not entry or entry["token"] != token or entry["owner"] != owner:
+                    return
+                run = self._osu_state().get("run")
+                item = next((i for i in (run or {}).get("items", [])
+                             if i.get("key") == f"{route[0]}:{route[1]}"), None)
+                phase = (item or {}).get("status")
+                if (run or {}).get("status") == "running" and phase in ("applying", "snapshotting"):
+                    return
+                entry["last_attempt"] = self._osu_monotonic()
+                entry["display"] = "checking"
+                row = await self._osu_check_one(target, False)
+                entry = getattr(self, "_osu_scan_events", {}).get(route)
+                current = self._osu_state().get("run")
+                current_item = next((i for i in (current or {}).get("items", [])
+                                     if i.get("key") == f"{route[0]}:{route[1]}"), None)
+                if (not self._osu_scan_target(route, owner) or not entry
+                        or entry["token"] != token or entry["owner"] != owner
+                        or current is not run or (current_item or {}).get("status") != phase):
+                    return
+                if row.get("_scan_token") != token or row.get("_strict_ok") is not True:
+                    entry["display"] = "error"
+                    return
+                self._osu_merge_results([row], full_scan=False, reconcile=False)
+                entry["display"] = "verified"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a diagnostic must not break heartbeat processing
+            logger.warning("OS-UPDATE: startup scan verification failed (%s)", type(exc).__name__)
+            entry = getattr(self, "_osu_scan_events", {}).get(route)
+            if entry and entry["token"] == token and entry["owner"] == owner:
+                entry["display"] = "error"
 
     def _osu_catchup_due(self) -> List[Dict[str, str]]:
         """Up to ``_CATCHUP_PER_PASS`` agent targets to probe now. Eligible agents are owned by a
@@ -1431,6 +1590,7 @@ class HubOsUpdatesMixin:
             if target is not None:
                 row = await self._osu_check_one(target, False)
                 row.pop("_boot_id", None)  # internal to the reboot check; never stored
+                row.pop("_scan_token", None)
                 row.pop("_strict_ok", None)
                 self._osu_state()["nodes"][node_key] = row
                 self._osu_save()
@@ -1454,6 +1614,10 @@ class HubOsUpdatesMixin:
         merged: Dict[str, Any] = {}
         for key, t in live.items():
             cached = st["nodes"].get(key)
+            if cached is not None and "_scan_owner" in cached:
+                if (_osu_route(cached) != _osu_route(t)
+                        or not _osu_same_owner(cached["_scan_owner"], self._osu_node_tenant_id(t))):
+                    cached = None
             if cached is not None:
                 # Live routing wins over a persisted entry (an agent's raw name
                 # or owning spoke can change across a hub restart).
@@ -1461,6 +1625,7 @@ class HubOsUpdatesMixin:
                                "spoke_id": t.get("spoke_id", ""),
                                "spoke_module_type": t.get("spoke_module_type", ""),
                                "agent_id": t.get("agent_id", "")}
+                merged[key].pop("_scan_owner", None)
             else:
                 merged[key] = {
                     "kind": t["kind"], "id": t["id"], "label": t["label"],
@@ -1482,6 +1647,16 @@ class HubOsUpdatesMixin:
             tenant_id = self._osu_node_tenant_id(live[key])
             n["tenant"] = self._osu_tenant_name(tenant_id)
             n["tenant_key"] = access._norm_tenant_id(tenant_id)
+            entry = getattr(self, "_osu_scan_events", {}).get(_osu_route(n))
+            if (entry and entry["display"] != "verified"
+                    and self._osu_scan_target(_osu_route(n), entry["owner"])):
+                status = entry["display"]
+                n.update(eligible=None, checked=True, scan_status=status, count=0,
+                         security_count=0, other_count=0, packages=[], reboot_required=False,
+                         check_failed=status == "error",
+                         reason="Startup package scan failed or is unavailable" if status == "error"
+                         else "Startup package scan in progress")
+                n.pop("checked_at", None)
         # Nodes we cannot patch (appliances, unsupported OS) are left out of
         # the panel entirely; only their count is reported.
         # Hide unmanaged nodes but count them.
@@ -1545,15 +1720,48 @@ class HubOsUpdatesMixin:
         fc = self._osu_feed_cache()
         return {c: f for c in sorted(codenames) if c and (f := fc.get(c)) is not None}
 
+    def _osu_cve_inventory(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Exclude scan inventory whose owner, route or current scan is no longer verified."""
+        st = self._osu_state()
+        inventory, nodes = dict(st.get("inventory") or {}), dict(st.get("nodes") or {})
+        targets = [t for t in self._osu_targets()
+                   if t.get("kind") == "agent" and self._osu_agent_live(t)]
+        routes = {_osu_route(t): t for t in targets}
+        counts: Dict[tuple, int] = {}
+        for target in targets:
+            pair = (target.get("spoke_id"), target.get("agent_id"))
+            counts[pair] = counts.get(pair, 0) + 1
+
+        def valid(route: tuple, owner: str) -> bool:
+            """Match only a uniquely owned, currently routed scan."""
+            target = routes.get(route)
+            return bool(target and counts.get((route[2], route[3])) == 1
+                        and _osu_same_owner(owner, self._osu_node_tenant_id(target)))
+
+        for key, node in list(nodes.items()):
+            if "_scan_owner" in node and not valid(_osu_route(node), node["_scan_owner"]):
+                nodes.pop(key, None)
+        for key, inv in list(inventory.items()):
+            if "_scan_owner" not in inv:
+                continue
+            route = inv.get("_scan_route")
+            if not isinstance(route, list) or len(route) != 4:
+                inventory.pop(key, None)
+                continue
+            route = tuple(route)
+            entry = getattr(self, "_osu_scan_events", {}).get(route)
+            if (not valid(route, inv["_scan_owner"])
+                    or (entry and entry["display"] != "verified")):
+                inventory.pop(key, None)
+        return inventory, nodes
+
     def _osu_cve_search_sync(self, query: str,
                              only: "Optional[set[str]]" = None) -> Dict[str, Any]:
         """Blocking body of osu_cve_search: match a CVE id or package fragment against the
         inventory.
         """
         # Inventory and node results, restricted to the caller's nodes.
-        st = self._osu_state()
-        inventory = dict(st.get("inventory") or {})
-        nodes = st.get("nodes") or {}
+        inventory, nodes = self._osu_cve_inventory()
         if only is not None:
             inventory = {k: v for k, v in inventory.items() if k in only}
             nodes = {k: v for k, v in nodes.items() if k in only}
@@ -1642,11 +1850,12 @@ class HubOsUpdatesMixin:
         the next check or feed refresh. ``only``: count just these nodes."""
         # Inventory and feeds.
         st = self._osu_state()
-        inventory = dict(st.get("inventory") or {})
+        inventory, _nodes = self._osu_cve_inventory()
         feeds = self._osu_feeds_for(inventory)
         fc = self._osu_feed_cache()
         # Cache key: last check time plus feed fetch times.
-        stamp = (st.get("checked_at"), tuple((c, fc.fetched_at(c)) for c in feeds))
+        stamp = (st.get("checked_at"), tuple(sorted((k, v.get("at")) for k, v in inventory.items())),
+                 tuple((c, fc.fetched_at(c)) for c in feeds))
         cached = getattr(self, "_osu_fleet_cves", None)
         # Recompute only when the key changes.
         if not (cached and cached[0] == stamp):

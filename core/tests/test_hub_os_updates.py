@@ -3966,6 +3966,154 @@ def _catchup_hub(agents):
     return hub
 
 
+def _startup_scan(state="completed", *, scan_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                  boot_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", age=2):
+    """A boot-bound startup scan signal and its completion result."""
+    return {"schema": "pxmx-os-update-scan-v1", "scan_id": scan_id, "state": state,
+            "boot_id": boot_id, "started_at": 1000.0,
+            "finished_at": 1001.0 if state == "completed" else None,
+            "refresh": True, "age_seconds": age if state == "completed" else None}
+
+
+def _startup_reply(scan, **extra):
+    return _ok(**{"os_update_scan": dict(scan), "scan_state": "completed",
+                  "scan_checked_at": scan["finished_at"], "boot_id": scan["boot_id"], **extra})
+
+
+@pytest.mark.asyncio
+async def test_startup_scan_refreshes_a_covered_route_without_claiming_recovery():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Acme"
+    hub._responses = {"spoke-1": _ok(), "pve-1": _ok(count=7)}
+    await hub._osu_catchup_agents()
+    full_checked = hub._osu_state()["checked_at"]
+    hub.sent.clear()
+    run = {"status": "running", "items": [{"key": "agent:guid-1", "status": "rebooting",
+                                             "reboot_state": "drained"}]}
+    hub._osu_state()["run"] = run
+    scanning = _startup_scan("scanning")
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scanning)
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["scan_status"] == "scanning" and row["eligible"] is None and row["count"] == 0
+    completed = _startup_scan()
+    hub._responses["pve-1"] = _startup_reply(completed, count=3)
+    before = time.time()
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", completed)
+    await asyncio.gather(*hub._osu_scan_tasks.values())
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["count"] == 3 and row["eligible"] is True
+    assert before - 3 <= row["checked_at"] <= time.time() - 2
+    assert "_scan_token" not in row and "_boot_id" not in row
+    assert hub._osu_state()["checked_at"] == full_checked
+    assert run["items"][0]["reboot_state"] == "drained"
+    assert "agent:guid-1" in hub._osu_cve_inventory()[0]
+    assert hub.checks() == [("spoke-1", {"agent_id": "pve-1", "refresh": False})]
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", completed)
+    assert len(hub.checks()) == 1
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Other"
+    moved = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert moved["checked"] is False and moved["count"] == 0
+    assert "_scan_owner" not in moved
+    assert "agent:guid-1" not in hub._osu_cve_inventory()[0]
+    del hub._osu_scan_events
+    assert "agent:guid-1" not in hub._osu_cve_inventory()[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["owner", "route", "boot", "scan_id", "state"])
+async def test_startup_scan_rejects_reassignment_or_mismatched_results(change):
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Acme"
+    scan = _startup_scan()
+    reply_scan = dict(scan)
+    if change == "boot":
+        reply_scan["boot_id"] = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    elif change == "scan_id":
+        reply_scan["scan_id"] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    hub._responses = {"pve-1": _startup_reply(reply_scan, count=9)}
+    hub.holds["pve-1"] = asyncio.Event()
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+    await _spin_until(lambda: hub.inflight == 1)
+    if change == "owner":
+        hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Other"
+    elif change == "route":
+        hub.agent_info["guid-1"]["agent_id"] = "new-agent"
+    elif change == "state":
+        hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", _startup_scan("error"))
+    hub.holds["pve-1"].set()
+    await asyncio.gather(*hub._osu_scan_tasks.values())
+    assert "agent:guid-1" not in hub._osu_state()["nodes"]
+
+
+@pytest.mark.asyncio
+async def test_startup_scan_failed_or_stale_never_becomes_fresh():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    for scan in (_startup_scan("error"), _startup_scan(age=301), {"state": "completed"}):
+        hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+        row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+        assert row["scan_status"] == "error" and row["eligible"] is None
+    assert hub.checks() == []
+
+
+@pytest.mark.asyncio
+async def test_startup_scan_waits_for_apply_and_retries_failed_fetch_on_floor():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    scan = _startup_scan()
+    run = {"status": "running", "items": [{"key": "agent:guid-1", "status": "applying"}]}
+    hub._osu_state()["run"] = run
+    hub._responses = {"pve-1": _startup_reply(scan, boot_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc")}
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+    await asyncio.gather(*hub._osu_scan_tasks.values())
+    assert hub.checks() == []
+    run["items"][0]["status"] = "rebooting"
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+    await asyncio.gather(*hub._osu_scan_tasks.values())
+    assert len(hub.checks()) == 1
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+    assert len(hub.checks()) == 1
+    hub._responses["pve-1"] = _startup_reply(scan, count=2)
+    hub.clock[0] += _CATCHUP_RETRY_S
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", scan)
+    await asyncio.gather(*hub._osu_scan_tasks.values())
+    assert hub._osu_state()["nodes"]["agent:guid-1"]["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_scan_check_rejects_pending_mismatched_and_malformed_replies():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    pending = _startup_scan("scanning")
+    hub._responses = {"pve-1": {"status": "ERROR", "os_update_scan": pending}}
+    row = await hub._osu_check_one(target, False)
+    assert row["scan_status"] == "scanning" and row["_strict_ok"] is False
+    completed = _startup_scan()
+    for bad in (
+        _startup_reply(completed, scan_checked_at=123),
+        _startup_reply(completed, boot_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+        _startup_reply(_startup_scan(age=301)),
+        _startup_reply({**completed, "age_seconds": float("nan")}),
+    ):
+        hub._responses["pve-1"] = bad
+        row = await hub._osu_check_one(target, False)
+        assert row["check_failed"] is True and row["_strict_ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_full_scan_rejects_tenant_change_during_agent_check():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Acme"
+    hub._responses = {"pve-1": _startup_reply(_startup_scan(), count=3)}
+    hub.holds["pve-1"] = asyncio.Event()
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    task = asyncio.create_task(hub._osu_check_one(target, False))
+    await _spin_until(lambda: hub.inflight == 1)
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Other"
+    hub.holds["pve-1"].set()
+    row = await task
+    assert row["check_failed"] is True and row["_strict_ok"] is False
+    assert not row.get("count") and "_inventory" not in row
+
+
 @pytest.mark.asyncio
 async def test_catchup_probes_only_the_late_agent_and_merges_it():
     """A full scan covers agent 1. Agent 2 connects later with an old cached row, and the catch-up
@@ -4062,6 +4210,9 @@ async def test_only_a_valid_success_completes_an_agent():
                       "pve-5": {"status": "ERROR", "eligible": True, "message": "boom"}}
     await hub._osu_catchup_agents()
     assert sorted(d["agent_id"] for _, d in hub.checks()) == ["pve-4", "pve-5"]
+    failed = hub._osu_state()["nodes"]["agent:guid-5"]
+    assert failed["check_failed"] is True
+    assert failed["eligible"] is None and failed["reason"] == "boom"
     hub.clock[0] += _CATCHUP_RETRY_S
     hub.sent.clear()
     await hub._osu_catchup_agents()

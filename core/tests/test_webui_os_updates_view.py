@@ -91,7 +91,7 @@ def test_os_updates_list_survives_polling(hub_url_and_session):  # noqa: F811
             body = page.locator("#osu-cve-body")
             assert body.inner_text().count(EVIL) >= 6
             assert body.locator("img").count() == 0
-            assert "web-01 debian " in body.inner_text()
+            assert "WEB-01 debian " in body.inner_text()
             # Picking a suggestion looks it up straight away.
             page.fill("#osu-cve-q", "CVE-2026-1")
             page.wait_for_selector("#osu-cve-body >> text=1 of 1 checked node(s) affected")
@@ -104,7 +104,7 @@ def test_os_updates_list_survives_polling(hub_url_and_session):  # noqa: F811
             prompts = []
             page.once("dialog", lambda d: (prompts.append(d.message), d.dismiss()))
             page.get_by_label("Auto-patch").click()
-            assert prompts and prompts[0].startswith("Approve web-01 for auto-patching?")
+            assert prompts and prompts[0].startswith("Approve WEB-01 for auto-patching?")
             assert not page.get_by_label("Auto-patch").is_checked()
 
             # A running roll polls every 5 s; the open list survives each poll.
@@ -148,6 +148,74 @@ def _failures(page):
         "els => els.map(e => [e.children[0].textContent, e.children[1].textContent])")]
 
 
+def test_node_names_uppercase_without_changing_keys(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    data = {"totals": {}, "nodes": [
+        _node("agent-name", "Acme", 1),
+        _node("spoke-name", "Acme", 1, kind="spoke"),
+        _node("hub name", "", 1, kind="hub"),
+    ]}
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/api/os-updates", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            _pick(page, "Tenant", "tenant-acme")
+            assert "AGENT-NAME" in page.locator("#osu-node-agent\\:agent-name").inner_text()
+            assert "SPOKE-NAME" in page.locator("#osu-node-spoke\\:spoke-name").inner_text()
+            checkbox = page.locator('input[data-action="toggleNode"][data-node="agent:agent-name"]')
+            checkbox.check()
+            assert checkbox.is_checked()
+            _pick(page, "Tenant", "hub")
+            assert "hub name" in page.locator("#osu-node-hub\\:hub\\ name").inner_text()
+        finally:
+            browser.close()
+
+
+def test_failed_check_is_not_up_to_date(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    data = {"totals": {}, "nodes": [
+        _node("pve1", "Acme", eligible=None, check_failed=True,
+              reason="package listing failed"),
+    ]}
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/api/os-updates", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/check", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            row = page.locator("#osu-node-agent\\:pve1")
+            assert row.get_by_text("check failed", exact=True).is_visible()
+            assert row.get_by_text("up to date", exact=True).count() == 0
+            data["nodes"][0].update(scan_status="scanning", check_failed=False,
+                                    reason="Startup package scan in progress")
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("scanning…", exact=True).wait_for(state="attached")
+            assert row.get_by_text("up to date", exact=True).count() == 0
+            data["nodes"][0].update(scan_status=None, eligible=True, count=2,
+                                    reason="", packages=[])
+            row.get_by_text("2 pending", exact=True).wait_for(state="attached", timeout=10000)
+        finally:
+            browser.close()
+
+
 # Two different tenants are both named "Zulu": they must stay separate groups.
 GROUPED = {
     "totals": {"with_updates": 3, "packages": 6},
@@ -181,7 +249,7 @@ def test_os_updates_groups_nodes_by_tenant_then_state(hub_url_and_session):  # n
             # the unreachable fw-01.
             _pick(page, "Tenant", "tenant-acme")
             assert page.locator("#osu-s-tenant-acme-attention").evaluate("d => d.open")
-            assert "app-01" in page.locator("#osu-s-tenant-acme-attention").inner_text()
+            assert "APP-01" in page.locator("#osu-s-tenant-acme-attention").inner_text()
             assert page.locator("#osu-s-tenant-acme-pending").count() == 0
             # Picking another tenant replaces the pick. Zulu's pending group is open, its
             # up-to-date group collapsed because the tenant has other states to look at.
@@ -328,8 +396,8 @@ def test_os_updates_failure_summary_names_only_nodes_the_pick_covers(hub_url_and
             # One node alone behind another offline spoke: no row shows it either.
             {"key": "agent:t-01", "label": "t-01", "status": "failed", "cause": "spoke s-03 is offline"}]},
     }
-    offline = ("2 nodes not patched — spoke s-01 is offline", "s-01, s-02")
-    lone = ("1 node not patched — spoke s-03 is offline", "t-01")
+    offline = ("2 nodes not patched — spoke s-01 is offline", "S-01, S-02")
+    lone = ("1 node not patched — spoke s-03 is offline", "T-01")
     with sync_api.sync_playwright() as p:
         browser = p.chromium.launch()
         try:
@@ -353,14 +421,14 @@ def test_os_updates_failure_summary_names_only_nodes_the_pick_covers(hub_url_and
             assert _failures(page) == [offline, lone]
             # A tenant pick names only its own nodes; the unlisted ones have no tenant.
             _pick(page, "Tenant", "tenant-acme")
-            assert _failures(page) == [("2 nodes not patched — boom", "a-01, a-02")]
+            assert _failures(page) == [("2 nodes not patched — boom", "A-01, A-02")]
             # A cause only one listed node has shows in that node's row instead.
             _pick(page, "Tenant", "tenant-zulu")
             assert _failures(page) == []
             _pick(page, "Tenant", "tenant-zulu")
             # Failed nodes need attention, in every tenant.
             _pick(page, "State", "attention")
-            assert _failures(page) == [("3 nodes not patched — boom", "a-01, a-02, z-01"), offline, lone]
+            assert _failures(page) == [("3 nodes not patched — boom", "A-01, A-02, Z-01"), offline, lone]
             _pick(page, "State", "pending")
             assert _failures(page) == []
 
@@ -368,7 +436,7 @@ def test_os_updates_failure_summary_names_only_nodes_the_pick_covers(hub_url_and
             data["nodes"] = []
             page.click('button:has-text("Check for updates")')
             page.wait_for_function("document.getElementById('osu-body').innerText.includes('No nodes reporting.')")
-            assert _failures(page) == [("3 nodes not patched — boom", "a-01, a-02, z-01"), offline, lone]
+            assert _failures(page) == [("3 nodes not patched — boom", "A-01, A-02, Z-01"), offline, lone]
             assert not errors, errors
         finally:
             browser.close()
@@ -479,16 +547,16 @@ def test_os_updates_run_results_are_not_mistaken_for_up_to_date(hub_url_and_sess
             _pick(page, "Tenant", "tenant-acme")
 
             # Fully updated is up to date; a deploy that left packages pending is not; a skipped node was never patched.
-            assert "a-01" in page.locator("#osu-s-tenant-acme-current").text_content()
+            assert "A-01" in page.locator("#osu-s-tenant-acme-current").text_content()
             pending = page.locator("#osu-s-tenant-acme-pending").text_content()
-            assert "b-01" in pending and "updated, 2 left" in pending
+            assert "B-01" in pending and "updated, 2 left" in pending
             attention = page.locator("#osu-s-tenant-acme-attention").text_content()
-            assert "c-01" in attention and "skipped" in attention
+            assert "C-01" in attention and "skipped" in attention
             # d-01 finished but the run item says it needs a reboot: attention, badge and tenant count.
-            assert "d-01" in attention and "reboot required" in attention
-            assert "d-01" not in page.locator("#osu-s-tenant-acme-current").text_content()
+            assert "D-01" in attention and "reboot required" in attention
+            assert "D-01" not in page.locator("#osu-s-tenant-acme-current").text_content()
             assert "1 need reboot" in page.locator("#osu-t-tenant-acme > summary").text_content()
-            assert "b-01" not in page.locator("#osu-s-tenant-acme-current").text_content()
+            assert "B-01" not in page.locator("#osu-s-tenant-acme-current").text_content()
 
             # The finished nodes' pre-deploy packages are gone from the rows, the tenant total
             # (b-01's 2 + c-01's 2 left, not the cached 7) and the "most updates" order.
@@ -513,11 +581,11 @@ def test_os_updates_run_results_are_not_mistaken_for_up_to_date(hub_url_and_sess
             beta = page.locator("#osu-t-tenant-beta > summary").text_content()
             assert "9 package(s) pending" in beta and "1 need reboot" in beta
             failed = page.locator("#osu-s-tenant-beta-attention").text_content()
-            assert "f-01" in failed and "g-01" in failed and failed.count("failed") >= 2
+            assert "F-01" in failed and "G-01" in failed and failed.count("failed") >= 2
             assert "1 package(s)" in page.locator("#osu-node-agent\\:f-01").text_content()
             assert "4 package(s)" not in failed and "3 package(s)" in failed
             patching = page.locator("#osu-s-tenant-beta-patching").text_content()
-            assert "h-01" in patching and "rebooting…" in patching
+            assert "H-01" in patching and "rebooting…" in patching
             assert "package(s)" not in patching and "reboot required" not in patching
             assert not errors, errors
         finally:
@@ -555,7 +623,7 @@ def test_os_updates_a_run_that_is_over_leaves_no_node_patching(hub_url_and_sessi
             # Cut-off applies are interrupted and never-started nodes skipped, all under Needs attention.
             assert page.locator("#osu-s-tenant-acme-patching").count() == 0
             attention = page.locator("#osu-s-tenant-acme-attention").text_content()
-            assert all(f"{x}-01" in attention for x in "abcd")
+            assert all(f"{x}-01" in attention for x in "ABCD")
             assert attention.count("interrupted") == 2 and attention.count("skipped") == 2
             assert "…" not in attention
             assert not errors, errors
@@ -603,7 +671,7 @@ def test_os_updates_a_node_whose_reboot_did_not_finish_cleanly_needs_attention(h
             _pick(page, "State", "attention")
 
             attention = page.locator("#osu-s-tenant-acme-attention").text_content()
-            assert "o-01" not in attention
+            assert "O-01" not in attention
             # Each outcome has its own badge, on its own node.
             for node, badge in (("m-01", "maintenance unverified"), ("n-01", "reboot failed"),
                                 ("q-01", "reboot not confirmed"), ("p-01", "not rebooted")):
@@ -617,7 +685,7 @@ def test_os_updates_a_node_whose_reboot_did_not_finish_cleanly_needs_attention(h
             assert "maintenance mode NOT cleared: pmxcfs busy" in attention
             # The clean node is still simply up to date.
             _pick(page, "State", "current")
-            assert "o-01" in page.locator("#osu-s-tenant-acme-current").text_content()
+            assert "O-01" in page.locator("#osu-s-tenant-acme-current").text_content()
             assert not errors, errors
         finally:
             browser.close()
@@ -703,12 +771,12 @@ def test_os_updates_a_node_rebooted_by_hand_stops_counting_as_needing_a_reboot(h
             _pick(page, "State", "patching")
 
             patching = page.locator("#osu-s-tenant-acme-patching").text_content()
-            assert "r-01" in patching and "rebooting…" in patching
+            assert "R-01" in patching and "rebooting…" in patching
             assert "reboot required" not in patching
             # The header counts the whole tenant, not only the nodes listed.
             assert "1 need reboot" in page.locator("#osu-t-tenant-acme > summary").text_content()
             _pick(page, "State", "attention")
-            assert "s-01" in page.locator("#osu-s-tenant-acme-attention").text_content()
+            assert "S-01" in page.locator("#osu-s-tenant-acme-attention").text_content()
             assert not errors, errors
         finally:
             browser.close()
@@ -758,16 +826,16 @@ def test_os_updates_tenant_ids_never_merge_into_hub_unassigned_or_each_other(hub
 
             _pick(page, "State", "pending")
             assert sorted(tenants.all_inner_texts()) == ["Alpha", "Alpha Pending", "Hubco", "Nonesuch"]
-            assert "hub-01" in text("#osu-t-tenant-__hub") and "none-01" in text("#osu-t-tenant-__none")
+            assert "HUB-01" in text("#osu-t-tenant-__hub") and "NONE-01" in text("#osu-t-tenant-__none")
             # Tenant "alpha-pending" must not take the id of tenant "alpha"'s pending group.
-            assert "alpha-01" in text("#osu-s-tenant-alpha-pending")
-            assert "alpha-02" in text("#osu-s-tenant-alpha-pending-pending")
+            assert "ALPHA-01" in text("#osu-s-tenant-alpha-pending")
+            assert "ALPHA-02" in text("#osu-s-tenant-alpha-pending-pending")
             assert page.evaluate(unique_ids)
 
             _pick(page, "State", "current")
             assert sorted(tenants.all_inner_texts()) == ["Hub", "Unassigned"]
-            assert "hub-01" not in text("#osu-t-hub")
-            assert "none-01" not in text("#osu-t-none") and "loose-01" in text("#osu-t-none")
+            assert "HUB-01" not in text("#osu-t-hub")
+            assert "NONE-01" not in text("#osu-t-none") and "LOOSE-01" in text("#osu-t-none")
             assert page.evaluate(unique_ids)
 
             # The Hub chip and tenant "__hub"'s chip each list only their own nodes.
@@ -776,7 +844,7 @@ def test_os_updates_tenant_ids_never_merge_into_hub_unassigned_or_each_other(hub
             assert tenants.all_inner_texts() == ["Hub"]
             _pick(page, "Tenant", "tenant-__hub")
             assert tenants.all_inner_texts() == ["Hubco"]
-            assert "hub-01" in text("#osu-t-tenant-__hub")
+            assert "HUB-01" in text("#osu-t-tenant-__hub")
             assert not errors, errors
         finally:
             browser.close()
@@ -909,7 +977,7 @@ def test_os_updates_deploy_listed_redraws_the_list_before_it_deploys(hub_url_and
             page.clock.set_fixed_time(t0 + 200)
             changed()
             assert deploy.inner_text() == "Approve & deploy listed (2)"
-            assert "r-01" not in text("#osu-s-tenant-acme-pending")
+            assert "R-01" not in text("#osu-s-tenant-acme-pending")
             assert "All 2 listed node(s)" in declined()
 
             # r-02 joins Needs attention after the list was drawn: it is drawn before the
@@ -919,7 +987,7 @@ def test_os_updates_deploy_listed_redraws_the_list_before_it_deploys(hub_url_and
             page.clock.set_fixed_time(t0 + 400)
             changed()
             assert deploy.inner_text() == "Approve & deploy listed (3)"
-            assert "r-02" in text("#osu-s-tenant-acme-attention")
+            assert "R-02" in text("#osu-s-tenant-acme-attention")
 
             # Approved, it posts exactly the nodes the list now shows.
             page.once("dialog", lambda d: d.accept())

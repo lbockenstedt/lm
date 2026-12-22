@@ -6329,6 +6329,13 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         _orig_type = original_msg.get("payload", {}).get("type")
         if _orig_type in ("HEARTBEAT", "AGENT_HEARTBEAT"):
             self.heartbeat.update_heartbeat(f"{self._primary_key(spoke_id)}:{agent_pk}")
+            scan_data = original_msg.get("payload", {}).get("data") or {}
+            scan_note = getattr(self, "_osu_note_startup_scan", None)
+            if scan_note and isinstance(scan_data, dict) and "os_update_scan" in scan_data:
+                try:
+                    scan_note(self._primary_key(spoke_id), agent_pk, agent_id, scan_data["os_update_scan"])
+                except Exception as exc:  # noqa: BLE001 - malformed telemetry must not break heartbeat
+                    logger.warning("OS-UPDATE: startup scan signal rejected (%s)", type(exc).__name__)
             return True
 
         # Otherwise, process the original payload as if it came from the agent

@@ -20,6 +20,12 @@ import { html as phtml, render, useState, useEffect } from '../../assets/preact-
 // hidden.
 let _osuPoll = null;
 
+// Format labels only; node keys and routing values remain unchanged.
+function _osuName(label, kind) {
+    const text = String(label || '');
+    return /^(agent|spoke)(:|$)/.test(kind || '') ? text.toUpperCase() : text;
+}
+
 // Every button and field on the page; wired by delegate() (js/core/view.js).
 const _osuActions = {
     saveAutoCheck: () => osuSaveAutoCheck(),
@@ -175,7 +181,7 @@ async function osuRefreshRebootTray() {
     const w = data.window || {};
     document.getElementById('reboot-tray-tooltip').innerHTML = safeHtml`
         <div class="font-bold mb-1">${nodes.length} system(s) will be rebooted</div>
-        ${nodes.map(n => safeHtml`<div class="flex justify-between gap-4 py-0.5"><span>${n.label}</span><span class="opacity-60">${n.note}</span></div>`)}
+        ${nodes.map(n => safeHtml`<div class="flex justify-between gap-4 py-0.5"><span>${_osuName(n.label, n.key)}</span><span class="opacity-60">${n.note}</span></div>`)}
         <div class="opacity-60 mt-1">Maintenance window ${w.start}–${w.end} ${w.tz}</div>`;
 }
 setTimeout(osuRefreshRebootTray, 5000);
@@ -259,7 +265,7 @@ async function osuSetAutoPatchSecurity(on) {
 
 async function osuToggleAutoPatch(key, on, el) {
     const n = _osuNode(key);
-    const label = n ? n.label : key;
+    const label = _osuName(n ? n.label : key, n ? n.kind : key);
     const hubNote = n && n.kind === 'hub' ? '\n\nThis is the HUB — patching it restarts LM services, and Auto-reboot reboots it last.' : '';
     if (on && !confirm(`Approve ${label} for auto-patching?\n\nIn each maintenance window its pending updates are installed automatically, then the node is rebooted (Auto-reboot — untick it to keep the node up).${hubNote}`)) {
         if (el) el.checked = false;
@@ -274,7 +280,7 @@ async function osuToggleAutoPatch(key, on, el) {
 
 async function osuToggleAutoReboot(key, on, el) {
     const n = _osuNode(key);
-    const label = n ? n.label : key;
+    const label = _osuName(n ? n.label : key, n ? n.kind : key);
     try {
         await apiJson('/api/os-updates/auto-patch', { method: 'POST', body: JSON.stringify({ node: key, auto_reboot: on }) });
         showToast(`${label}: auto-reboot ${on ? 'on' : 'off'}.`, 'success');
@@ -289,7 +295,7 @@ function osuFixAccess(key) {
     if (!n) return;
     const inp = 'w-full px-3 py-2 border border-slate-200 rounded-md text-sm';
     const modal = openModal('osu-fix-modal', safeHtml`
-      <h3 class="text-lg font-bold text-navy">Fix update access — ${n.label}</h3>
+      <h3 class="text-lg font-bold text-navy">Fix update access — ${_osuName(n.label, n.kind)}</h3>
       <p class="text-sm text-slate-500">Enter the root password (or a user that can sudo) for this node, one time. It is used once to install LM's update helper and is <b>never stored</b>.</p>
       <input id="osu-fix-user" type="text" value="root" autocomplete="off" placeholder="username" class="${inp}">
       <input id="osu-fix-pw" type="password" autocomplete="off" placeholder="password" class="${inp}">
@@ -352,7 +358,18 @@ async function osuLoad() {
 async function osuCheck() {
     const st = document.getElementById('osu-status');
     if (st) st.textContent = 'checking every node…';
-    try { _osuRender(await apiJson('/api/os-updates/check', { method: 'POST', body: JSON.stringify({ refresh: true }) })); showToast('Update check complete.', 'success'); }
+    try {
+        const data = await apiJson('/api/os-updates/check', { method: 'POST', body: JSON.stringify({ refresh: true }) });
+        _osuRender(data);
+        const nodes = data.nodes || [];
+        if (nodes.some(n => n.scan_status === 'scanning' || n.scan_status === 'checking')) {
+            showToast('Some package scans are still running.', 'info');
+        } else if (nodes.some(n => n.check_failed || n.unreachable)) {
+            showToast('Some update checks failed.', 'error');
+        } else {
+            showToast('Update check complete.', 'success');
+        }
+    }
     catch (e) { showToast('Check failed: ' + (e.message || e), 'error'); }
     finally { if (st) st.textContent = ''; }
 }
@@ -526,7 +543,7 @@ function CveNodeRow({ a, patched }) {
         : a.fix_available ? phtml`<${Badge} text="fixed in Debian — not yet installable here" color="amber" title='Run "Check for updates"; the node may lack the security repo' />`
         : phtml`<${Badge} text="no fix yet" color="red" title="Debian has not released a fix for this release" />`;
     return phtml`<div class="flex flex-wrap items-center justify-between gap-2 py-0.5">
-        <span><b class="text-slate-700">${a.label}</b> <span class="text-slate-500">debian ${a.release}</span> — ${a.package} <span class="text-slate-500">${a.version} (${a.binaries.join(', ')})</span></span>
+        <span><b class="text-slate-700">${_osuName(a.label, a.node)}</b> <span class="text-slate-500">debian ${a.release}</span> — ${a.package} <span class="text-slate-500">${a.version} (${a.binaries.join(', ')})</span></span>
         ${status}</div>`;
 }
 
@@ -570,7 +587,7 @@ function CveResult({ d }) {
     return phtml`<div class="space-y-2">
         ${body}
         ${unknown.length ? phtml`<details><summary class="cursor-pointer text-xs text-amber-700">${unknown.length} node(s) could not be assessed</summary>
-            ${unknown.map(u => phtml`<div class="text-xs text-slate-500"><b>${u.label}</b> — ${u.reason}</div>`)}</details>` : null}
+            ${unknown.map(u => phtml`<div class="text-xs text-slate-500"><b>${_osuName(u.label, u.node)}</b> — ${u.reason}</div>`)}</details>` : null}
         <p class="text-xs text-slate-500">Installed packages as of the last check · Debian security tracker data: ${feeds || 'none available'}</p>
     </div>`;
 }
@@ -629,7 +646,7 @@ async function osuApply() {
 async function osuApplySelected() {
     const keys = _osuSelectedKeys();
     if (!keys.length) { showToast('Select at least one node or package.', 'info'); return; }
-    const labels = Object.fromEntries((_osuView.state.data.nodes || []).map(n => [`${n.kind}:${n.id}`, n.label]));
+    const labels = Object.fromEntries((_osuView.state.data.nodes || []).map(n => [`${n.kind}:${n.id}`, _osuName(n.label, n.kind)]));
     const packages = {};
     const lines = keys.map(k => {
         const picked = _osuSel.pkgs[k];
@@ -651,25 +668,31 @@ async function osuReboot(key) {
     if (!n) return;
     const warn = n.kind === 'hub' ? '\n\nThis is the HUB — the WebUI and every spoke connection drop until it is back.'
         : (n.flavor === 'proxmox' ? '\n\nThis is a Proxmox host — every VM on it goes down with it.' : '');
-    if (!confirm(`Reboot ${n.label} in 1 minute?${warn}\n\n(Cancel on the host with: shutdown -c)`)) return;
+    if (!confirm(`Reboot ${_osuName(n.label, n.kind)} in 1 minute?${warn}\n\n(Cancel on the host with: shutdown -c)`)) return;
     try {
         const r = await apiJson('/api/os-updates/reboot', { method: 'POST', body: JSON.stringify({ node: key }) });
-        showToast(`${n.label}: ${r.message || 'reboot scheduled'}`, 'success');
+        showToast(`${_osuName(n.label, n.kind)}: ${r.message || 'reboot scheduled'}`, 'success');
         osuLoad();
     } catch (e) { showToast('Reboot failed: ' + (e.message || e), 'error'); }
 }
 
 function _osuStartPoll() {
     if (_osuPoll) clearInterval(_osuPoll);
-    // A dist-upgrade takes minutes; poll the snapshot so the roll's progress is
-    // visible without the operator refreshing.
+    // Poll data while a run or startup scan is in progress, without reloading settings.
     _osuPoll = setInterval(async () => {
+        if (!document.getElementById('osu-body')) { clearInterval(_osuPoll); _osuPoll = null; return; }
         try {
             const d = await apiJson('/api/os-updates');
             _osuRender(d);
-            if (!d.run || d.run.status !== 'running') { clearInterval(_osuPoll); _osuPoll = null; }
+            if (!_osuNeedsPoll(d)) { clearInterval(_osuPoll); _osuPoll = null; }
         } catch (e) { clearInterval(_osuPoll); _osuPoll = null; }
     }, 5000);
+}
+
+// Idle pages retain their existing non-polling behavior.
+function _osuNeedsPoll(data) {
+    return data.run?.status === 'running'
+        || (data.nodes || []).some(n => n.scan_status === 'scanning' || n.scan_status === 'checking');
 }
 
 // Literal class strings: Tailwind is precompiled, so built-up names wouldn't exist.
@@ -690,9 +713,9 @@ function _osuVmLabel(n) {
 // New data from the hub: update the toolbar around the list, then the list.
 // The clock is read once, here, with the data (_osuNow).
 function _osuRender(d) {
+    if (!document.getElementById('osu-body')) return;
     _osuView.state.data = d;
     _osuNow = Date.now() / 1000;
-    if (!document.getElementById('osu-body')) return;
     const run = d.run;
     const busy = _osuBusy();
     // A picked tenant that no longer has a node (its spokes went away) falls
@@ -715,8 +738,10 @@ function _osuRender(d) {
     const runEl = document.getElementById('osu-run');
     if (runEl) {
         const label = { finished: 'complete', cancelled: 'cancelled', interrupted: 'interrupted by a hub restart' };
+        const matches = (run?.items || []).filter(i => i.label === run.current);
+        const current = matches.length === 1 ? _osuName(run.current, matches[0].key) : run?.current;
         runEl.textContent = busy
-            ? `deploying ${run.done}/${run.total} — current: ${run.current || '…'}${run.cancel_requested ? ' (cancelling after this node)' : ''}`
+            ? `deploying ${run.done}/${run.total} — current: ${current || '…'}${run.cancel_requested ? ' (cancelling after this node)' : ''}`
             : (run && label[run.status] ? `last run${run.actor === 'auto-patch' ? ' (auto-patch)' : ''}: ${run.done}/${run.total} ${label[run.status]}` : '');
     }
     const nSel = _osuSelectedKeys().length;
@@ -747,7 +772,7 @@ function _osuRender(d) {
     // component at the same root: Preact keeps its search and result.
     const cveEl = document.getElementById('osu-cve');
     if (cveEl) render(phtml`<${CveLookup} />`, cveEl);
-    if (busy && !_osuPoll) _osuStartPoll();
+    if (_osuNeedsPoll(d) && !_osuPoll) _osuStartPoll();
 }
 
 // Failed nodes of the last run that share a cause (e.g. one offline spoke),
@@ -769,7 +794,7 @@ function _osuFailureGroups(run, nodes, listed) {
         const cause = i.cause || i.message || 'failed';
         if (!groups.has(cause)) groups.set(cause, { labels: [], unreported: false });
         const g = groups.get(cause);
-        g.labels.push(i.label || i.key);
+        g.labels.push(_osuName(i.label || i.key, i.key));
         g.unreported = g.unreported || !reported.has(i.key);
     });
     // A listed node's row shows its own failure, so a cause is named once it
@@ -881,6 +906,10 @@ function _osuClassify(n, run, busy) {
         badge = n.count ? _osuBadge(`updated, ${n.count} left`, 'amber') : _osuBadge('updated', 'emerald');
     }
     else if (n.unreachable) { group = 'attention'; badge = _osuBadge('unreachable', 'red'); }
+    else if (n.scan_status === 'scanning' || n.scan_status === 'checking') {
+        group = 'unchecked'; badge = _osuBadge(n.scan_status === 'scanning' ? 'scanning…' : 'checking…', 'slate');
+    }
+    else if (n.check_failed) { group = 'attention'; badge = _osuBadge('check failed', 'red'); }
     else if (n.checked === false) { group = 'unchecked'; badge = _osuBadge('not checked yet', 'slate'); }
     else if (n.apply_blocker && !n.count) { group = 'attention'; badge = _osuBadge('blocked', 'amber'); }
     else if (!n.count) { group = _osuNeedsReboot(n) ? 'attention' : 'current'; badge = _osuBadge('up to date', 'emerald'); }
@@ -1075,7 +1104,7 @@ function _osuRowHtml(c, busy) {
     return safeHtml`<div id="osu-node-${key}" class="py-3 flex flex-wrap items-start gap-x-4 gap-y-2">
         <div class="w-5 pt-0.5">${nodeBox}</div>
         <div class="flex-1 min-w-[16rem]">
-            <div class="text-sm font-medium text-slate-700">${n.label}</div>
+            <div class="text-sm font-medium text-slate-700">${_osuName(n.label, n.kind)}</div>
             <div class="text-xs text-slate-500">${meta}${_osuVmLabel(n)}</div>
             ${detail}${blocker}${msg}
         </div>

@@ -209,6 +209,17 @@ def _relay_body(inner_type, inner_data, secret=None, encrypt_inner=False):
                 "original_payload": {"payload": inner}}}}
 
 
+def test_agent_heartbeat_passes_scan_signal_with_authenticated_route():
+    hub = _Hub(_make_km())
+    observed = []
+    hub._osu_note_startup_scan = lambda *args: observed.append(args)
+    scan = {"schema": "pxmx-os-update-scan-v1", "state": "scanning"}
+    frame = _relay_body("AGENT_HEARTBEAT", {"os_update_scan": scan})
+    assert asyncio.run(main.LabManagerHub._handle_agent_relay_up(
+        hub, "s1", frame, frame["payload"])) is True
+    assert observed == [("s1", "a1", "a1", scan)]
+
+
 def test_nested_cs_token_result_decrypts_before_relay():
     """The AGENT_RELAY_UP envelope is plaintext; the nested CS_TOKEN_RESULT is
     encrypted. The hub decrypts the inner payload (with the verify-source
