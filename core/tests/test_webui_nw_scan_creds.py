@@ -100,7 +100,7 @@ async function setupFetch(url, opts = {}) {
 """
 
 
-def _run(saved_ids, listed_ids, vault_error="", script=""):
+def _run(saved_ids, listed_ids, vault_error="", script="", spokes=()):
     """Render the tab for tenant acme with ``saved_ids`` saved and
     ``listed_ids`` listed, run ``script``, then Save config and Scan & add.
     Returns the page markup, the vault error text and the two POSTs."""
@@ -108,7 +108,7 @@ def _run(saved_ids, listed_ids, vault_error="", script=""):
     if vault_error:
         creds["vault_error"] = vault_error
     harness = _HARNESS % {
-        "cfg": json.dumps({"scan": {"credential_ids": saved_ids}, "spokes": []}),
+        "cfg": json.dumps({"scan": {"credential_ids": saved_ids}, "spokes": list(spokes)}),
         "creds": json.dumps(creds), "code": _code(), "script": script}
     out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
@@ -143,6 +143,19 @@ def test_vault_conflict_preserves_saved_current_selection():
     """Hidden Current selections survive saving and scanning during a vault conflict."""
     out = _run(["current_password:acme"], [], vault_error=_WHY)
     assert _sent(out) == (["current_password:acme"], ["current_password:acme"])
+
+
+def test_scan_agent_names_are_uppercase_without_changing_option_values():
+    """Render mixed-case, shared and offline labels while retaining routing IDs."""
+    spokes = [
+        {"spoke_id": "nw-cloud", "name": "Cloud-Scanner", "scope": "own", "connected": True},
+        {"spoke_id": "nw-shared", "name": "shared-Agent", "scope": "shared", "connected": False},
+        {"spoke_id": "nw-fallback", "scope": "own", "connected": True},
+    ]
+    html = _run([], [], spokes=spokes)["html"]
+    for spoke, label in zip(spokes, ("CLOUD-SCANNER", "SHARED-AGENT", "NW-FALLBACK")):
+        assert re.search(r'<option value="%s"[^>]*>\s*%s —' % (spoke["spoke_id"], label), html)
+    assert re.search(r'<option value="nw-shared"[^>]*disabled[^>]*>\s*SHARED-AGENT — shared \(offline\)', html)
 
 
 def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
