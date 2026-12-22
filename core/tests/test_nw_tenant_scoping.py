@@ -1285,6 +1285,55 @@ def _answer_scan(hub, result):
     hub.request_response = rr
 
 
+def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(monkeypatch, tmp_path):
+    """Shared login labels are public to NW users; values go only to the agent."""
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "cred_vault": {"secrets": {
+            "shared": {"common-login": {"mode": "hub", "type": "login"}},
+            "othercorp": {"private-login": {"mode": "hub", "type": "login"}},
+        }},
+    })
+    _scan_stubs(monkeypatch, hub)
+    reads = []
+
+    async def secret(_hub, bucket, name):
+        """Resolve a test-only canary through the ordinary vault overlay."""
+        reads.append((bucket, name))
+        return {"username": "scanner", "password": "shared-scan-test-canary"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
+    response = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
+    assert response.status_code == 200, response.text
+    assert [row["id"] for row in response.json()["instances"]] == ["vault:shared:common-login"]
+    assert reads == []
+    assert "private-login" not in response.text and "canary" not in response.text
+    scan = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "credential_ids": ["vault:shared:common-login"],
+        "targets": ["10.0.0.10"], "ip_sources": ["explicit"], "dry_run": True,
+    })
+    assert scan.status_code == 200, scan.text
+    assert reads == [("shared", "common-login")]
+    payload = next(data for _sid, command, data in hub.calls if command == "NW_SCAN")
+    assert payload["credentials"][0]["password"] == "shared-scan-test-canary"
+    assert "canary" not in scan.text
+
+
+def test_nw_member_can_list_shared_login_but_cannot_initiate_scan(monkeypatch, tmp_path):
+    """Scan-use permission remains admin/tenant-admin, distinct from viewing labels."""
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "cred_vault": {"secrets": {"shared": {
+            "common-login": {"mode": "hub", "type": "login"},
+        }}},
+    })
+    tok = _mint(hub, "acme-member", tenants=["acme"])
+    response = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
+    assert response.status_code == 200, response.text
+    assert [row["id"] for row in response.json()["instances"]] == ["vault:shared:common-login"]
+    assert c.post("/api/nw/scan", cookies={"lm_session": tok}, json={}).status_code == 403
+    assert hub.calls == []
+
+
 def test_scan_schedules_narrow_to_the_selected_tenant_in_any_case(monkeypatch, tmp_path):
     """A Global Admin's ?tenant= names a tenant in any case (fleet rule 6.1).
     A tenant admin's reaches the list only spelt as their tenants list has

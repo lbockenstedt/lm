@@ -21,6 +21,34 @@ import routes.nw as nw
 SHARED = "tenant-shared"
 
 
+def test_scan_scope_does_not_expand_private_group_credentials(monkeypatch):
+    """A group-wide scan must not load a child's private stored login."""
+    monkeypatch.setattr(nw.access, "_GROUP_MEMBERS", {"group:parent": {"child"}})
+    private = {"tenant_id": "child", "vault_credential": {"bucket": "child", "name": "login"}}
+    assert nw._scan_credential_binding_allowed(private)
+    assert not nw._scan_credential_scope_allowed(private, "group:parent")
+    c, hub = _build()
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [
+        dict(private, id="child-login"), {"id": "shared-login", "tenant_id": SHARED},
+    ]
+    assert _ids(c.get("/setup/nw-scan-credentials?tenant=group:parent")) == ["shared-login"]
+
+
+def test_reassigned_shared_tenant_does_not_grant_old_bucket(monkeypatch):
+    """A literal old shared bucket is private after the shared tenant changes."""
+    monkeypatch.setattr(nw.access, "_SHARED_TENANT_ID", "public")
+    monkeypatch.setattr(nw.access, "shared_tenant_id", lambda: "public")
+    forged = {"tenant_id": "public", "vault_credential": {"bucket": "shared", "name": "login"}}
+    assert not nw._scan_credential_binding_allowed(forged)
+    assert not nw._scan_credential_scope_allowed({"tenant_id": "shared"}, "acme")
+    c, hub = _build(is_admin=False, own_tenants=["acme"])
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [
+        dict(forged, id="forged"), {"id": "old", "tenant_id": "shared"},
+        {"id": "current", "tenant_id": "public"},
+    ]
+    assert _ids(c.get("/setup/nw-scan-credentials?tenant=acme")) == ["current"]
+
+
 class _State:
     def __init__(self):
         self.system_state = {"global_config": {}}
@@ -206,7 +234,7 @@ def _vault(hub, secrets):
         b: {n: login for n in names} for b, names in secrets.items()}}
 
 
-@pytest.mark.parametrize("other", ["tenant-lrb", SHARED])
+@pytest.mark.parametrize("other", ["tenant-lrb"])
 def test_non_admin_gets_no_vault_logins_of_a_tenant_not_their_own(other):
     """Naming another tenant (or the shared one, without being a member) lists
     none of its vault logins: their names are that tenant's labels, and the
@@ -217,6 +245,56 @@ def test_non_admin_gets_no_vault_logins_of_a_tenant_not_their_own(other):
     assert _ids(c.get(f"/setup/nw-scan-credentials?tenant={other}")) == ["c-shared"]
     assert _ids(c.get("/setup/nw-scan-credentials?tenant=tenant-admin")) == [
         "c-admin", "c-shared", "vault:tenant-admin:mine"]
+
+
+@pytest.mark.parametrize("tenant", ["tenant-admin", "tenant-lrb", SHARED, ""])
+def test_shared_vault_logins_are_selectable_without_membership(tenant):
+    """A shared hub-mode login is an explicit scan-use grant, not a secret read."""
+    c, hub = _build(is_admin=False, own_tenants=["tenant-admin"])
+    _seed(hub)
+    _vault(hub, {SHARED: ["common"], "tenant-lrb": ["private"]})
+    response = c.get(f"/setup/nw-scan-credentials?tenant={tenant}")
+    assert "vault:tenant-shared:common" in _ids(response)
+    assert "vault:tenant-lrb:private" not in _ids(response)
+
+
+def test_scan_credential_list_never_returns_inline_or_nested_secrets():
+    """Only public metadata and secret-set flags leave the list endpoint."""
+    c, hub = _build()
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [{
+        "id": "shared", "name": "Shared", "tenant_id": SHARED,
+        "password": "test-password-canary", "enable_secret": "test-enable-canary",
+        "snmp_community": "test-snmp-canary",
+        "extra": {"password": "test-nested-canary"},
+    }]
+    response = c.get("/setup/nw-scan-credentials")
+    assert "canary" not in response.text
+    row = response.json()["instances"][0]
+    assert row["password_set"] and row["enable_secret_set"] and row["snmp_community_set"]
+    assert "extra" not in row
+
+
+def test_shared_set_cannot_refer_to_private_vault_bucket():
+    """Tagging a private reference shared does not make it available to tenants."""
+    c, hub = _build(is_admin=False, own_tenants=["tenant-admin"])
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [{
+        "id": "forged", "name": "Do not expose", "tenant_id": SHARED,
+        "vault_credential": {"bucket": "tenant-lrb", "name": "private"},
+    }]
+    assert _ids(c.get("/setup/nw-scan-credentials?tenant=tenant-admin")) == []
+    assert not nw._scan_credential_binding_allowed(
+        hub.state.system_state["global_config"]["nw_scan_credentials"][0])
+
+
+def test_public_scan_credential_alias_requires_network_access():
+    """The tenant-usable API alias is not an unrestricted credential directory."""
+    c, hub = _build(is_admin=False, own_tenants=["tenant-admin"])
+    _seed(hub)
+    assert c.get("/api/nw/scan-credentials").status_code == 403
+    admin, hub = _build()
+    _seed(hub)
+    assert _ids(admin.get("/api/nw/scan-credentials?tenant=tenant-admin")) == [
+        "c-admin", "c-shared"]
 
 
 def test_non_admin_gets_no_vault_error_of_another_tenant():

@@ -462,7 +462,7 @@ function _renderNwOverview(devices, counts) {
 // discovery scans on THIS tenant's NW spoke(s), plus per-tenant poll jitter/caps
 // and a recurring scan schedule. All state is read/written via
 // /api/nw/tenant-config (tenant-scoped; never clobbers the global admin config);
-// scans run via /setup/nw-scan/run (also tenant-scoped). Poll knobs left on
+// scans run via /api/nw/scan (also tenant-scoped). Poll knobs left on
 // "Inherit global" clear the tenant override so the admin default applies.
 const _NW_JITTER_OPTS = [['', 'Inherit global'], ['0', 'Off'], ['0.05', '±5%'],
     ['0.15', '±15%'], ['0.3', '±30%'], ['0.5', '±50%']];
@@ -1491,7 +1491,7 @@ async function _renderNwScanTab() {
             setupFetch(`/api/nw/tenant-config${tenantQs}`),
             // Same tenant scope as the config — otherwise an admin sees every
             // tenant's credential sets listed under whichever tenant is selected.
-            setupFetch(`/setup/nw-scan-credentials${tenantQs}`),
+            setupFetch(`/api/nw/scan-credentials${tenantQs}`),
         ]);
         if (!cfgR.ok) throw new Error(`Configuration unavailable (${cfgR.status})`);
         cfg = await cfgR.json();
@@ -1955,7 +1955,7 @@ async function runNwTenantScan(btn, dryRun) {
     if (_sp && !(distribution ? body.distributed : window._nwScanCfg?.scan?.distributed)) body.spoke_id = _sp;
     if (currentTenant) body.tenant = currentTenant;
     try {
-        const r = await setupFetch('/setup/nw-scan/run', {
+        const r = await setupFetch('/api/nw/scan', {
             method: 'POST', body: JSON.stringify(body),
         });
         const d = await r.json().catch(() => ({}));

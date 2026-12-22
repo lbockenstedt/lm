@@ -85,7 +85,7 @@ async function setupFetch(url, opts = {}) {
         return { ok: true, json: async () => ({ status: 'ok' }) };
     }
     const body = url.startsWith('/api/nw/tenant-config') ? CFG
-        : url.startsWith('/setup/nw-scan-credentials') ? CREDS : {};
+        : url.startsWith('/api/nw/scan-credentials') ? CREDS : {};
     return { ok: true, json: async () => body };
 }
 %(code)s
@@ -113,7 +113,7 @@ def _run(saved_ids, listed_ids, vault_error="", script="", spokes=()):
     out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     result = json.loads(out.stdout.strip().splitlines()[-1])
-    assert [p["url"] for p in result["posts"]] == ["/api/nw/tenant-config", "/setup/nw-scan/run"]
+    assert [p["url"] for p in result["posts"]] == ["/api/nw/tenant-config", "/api/nw/scan"]
     return result
 
 
