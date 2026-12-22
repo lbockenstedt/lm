@@ -257,6 +257,45 @@ async def test_error_envelope_is_unreachable_not_unmanaged():
 
 
 @pytest.mark.asyncio
+async def test_failed_listing_preserves_legacy_repair_controls():
+    hub = _FakeHub(connections={"spoke-1": object()}, responses={"spoke-1": {
+        "status": "ERROR", "eligible": True, "message": "listing failed",
+        "apply_blocker": "no helper", "features": ["fix_access"], "reboot_required": True,
+    }})
+    await hub.osu_check_fleet(refresh=False)
+    node = next(n for n in hub.osu_snapshot()["nodes"] if n["kind"] == "spoke")
+    assert node["check_failed"] is True and node["eligible"] is None
+    assert node["apply_blocker"] == "no helper" and "fix_access" in node["features"]
+    assert node["reboot_required"] is True
+    calls = []
+
+    async def relay(target, cmd, data, timeout=None):
+        calls.append((target, cmd))
+        return {"payload": {"data": {"status": "ERROR", "message": "test response"}}}
+
+    hub.request_response = relay
+    result = await hub.osu_fix_access("spoke:spoke-1", "root", "test", actor="admin")
+    assert calls == [("spoke-1", "OS_FIX_ACCESS")]
+    assert result == {"status": "ERROR", "message": "test response"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eligible,features,blocker", [
+    (False, ["fix_access"], "no helper"),
+    (True, "fix_access", "no helper"),
+    (True, ["fix_access"], ["no helper"]),
+])
+async def test_failed_listing_rejects_unusable_repair_metadata(eligible, features, blocker):
+    hub = _FakeHub(connections={"spoke-1": object()}, responses={"spoke-1": {
+        "status": "ERROR", "eligible": eligible, "features": features, "apply_blocker": blocker,
+        "reboot_required": "true",
+    }})
+    row = await hub._osu_check_one(next(t for t in hub._osu_targets() if t["kind"] == "spoke"), False)
+    assert row["check_failed"] and not row["_strict_ok"] and not row["reboot_required"]
+    assert not (row["apply_blocker"] and "fix_access" in row["features"])
+
+
+@pytest.mark.asyncio
 async def test_unmanaged_nodes_are_hidden_and_counted():
     hub = _FakeHub(
         connections={"spoke-1": object(), "spoke-2": object()},

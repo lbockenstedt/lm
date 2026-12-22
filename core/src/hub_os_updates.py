@@ -725,6 +725,11 @@ class HubOsUpdatesMixin:
         if str(d.get("status") or "").upper() == "ERROR":
             return {**base, "eligible": None, "check_failed": True,
                     "reason": str(d.get("message") or "OS update check failed"),
+                    "apply_blocker": d["apply_blocker"] if d.get("eligible") is True
+                    and isinstance(d.get("apply_blocker"), str) else "",
+                    "features": d["features"] if d.get("eligible") is True
+                    and isinstance(d.get("features"), list) else [],
+                    "reboot_required": d.get("reboot_required") is True,
                     "count": 0, "_strict_ok": False}
         # Normalised result. A strict reading is an eligible SUCCESS with a bool reboot flag.
         strict = (d.get("status") == "SUCCESS" and d.get("eligible") is True
