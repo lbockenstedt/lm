@@ -93,6 +93,60 @@ async def test_nw_scan_current_label_preserves_history_and_references(hub):
         await rotation.current_credential(hub, "t1")
 
 
+@pytest.mark.parametrize("bucket", [None, "ACME", " ACME "])
+@pytest.mark.parametrize("requested", ["acme", "ACME", " acme "])
+def test_nw_current_selection_uses_canonical_tenant_not_legacy_bucket(hub, bucket, requested):
+    """Current uses the live tenant key; named references keep their actual bucket."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    hub.state.tenant_state = {"tenants": {"acme": {}}}
+    hub.state.system_state["global_config"] = {
+        "credential_rotation": {"acme": {"current_password": "Local Admin Account - 12/25",
+            "groups": {"Local Admin Account - 12/25": {
+                "versions": [{"number": 1, "name": "snapshot"}]}}}},
+        "cred_vault": {"secrets": {bucket: {"historical": {"mode": "hub", "type": "login"}}}
+                      if bucket else {}},
+    }
+    rows = namespace["_vault_scan_sets"](hub, requested)
+    assert rows[0] == {"id": "current_password:acme",
+                      "name": "Current (Local Admin Account - 12/25)", "username": "",
+                      "tenant_id": "acme",
+                      "vault_credential": {"bucket": "acme", "source": "current_password"}}
+    if bucket:
+        assert rows[1]["id"] == f"vault:{bucket}:historical"
+        assert rows[1]["vault_credential"] == {"bucket": bucket, "name": "historical"}
+    else:
+        assert len(rows) == 1
+
+
+@pytest.mark.parametrize("requested", ["acme", "ACME", "Acme"])
+def test_nw_current_selection_never_merges_legacy_twin_tenants(hub, monkeypatch, requested):
+    """Distinct legacy tenants keep separate Current sources, never guessed aliases."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    tenants = {"acme": {}, "ACME": {}}
+    monkeypatch.setattr(access, "_AMBIGUOUS_TENANT_IDS", access._case_collisions(tenants))
+    hub.state.tenant_state = {"tenants": tenants}
+    hub.state.system_state["global_config"] = {"credential_rotation": {
+        tenant: {"current_password": tenant, "groups": {
+            tenant: {"versions": [{"number": 1, "name": "snapshot"}]}}}
+        for tenant in tenants}}
+    rows = namespace["_vault_scan_sets"](hub, requested)
+    if requested not in tenants:
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0]["id"] == f"current_password:{requested}"
+        assert rows[0]["name"] == f"Current ({requested})"
+        assert rows[0]["vault_credential"] == {"bucket": requested, "source": "current_password"}
+
+
 @pytest.mark.asyncio
 async def test_stage_keeps_old_secret_and_rejects_reuse(hub):
     """Staging leaves device authentication intact and exposes no plaintext."""

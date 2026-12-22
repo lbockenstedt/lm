@@ -2718,7 +2718,7 @@ def register(app, hub, ctx):
     def _scan_uses_vault_sets(cred_ids):
         """Whether a scan with ``cred_ids`` picked uses the tenant's vault login
         sets: with none picked every owned set is tried, else only picked
-        vault ids or the stable ``current_password:<bucket>`` id are."""
+        vault ids or the stable ``current_password:<tenant>`` id are."""
         return not cred_ids or any(str(c).startswith(("vault:", "current_password:"))
                                    for c in cred_ids)
 
@@ -4557,7 +4557,7 @@ def register(app, hub, ctx):
         bucket (login/console secrets, automation-readable), so a vault login is
         selectable on the scan tab without hand-creating a set. Ids are
         ``vault:<bucket>:<name>`` and resolve at scan time via the normal overlay.
-        The explicit ``current_password:<bucket>`` choice follows Current Password;
+        The explicit ``current_password:<tenant>`` choice follows Current Password;
         it is not included in the default try-all scan.
 
         Raises ValueError when several vault buckets name the tenant (in any
@@ -4581,9 +4581,8 @@ def register(app, hub, ctx):
                 "into one of these buckets and delete the others (Credential "
                 "Vault → Move a secret out…, then Delete this bucket)") from e
         tenants = (hub.state.tenant_state or {}).get("tenants", {})
-        if bucket is None and tid in tenants:
-            bucket = tid
-        if bucket is None:
+        tenant = access.tenant_key_in(tenants, tid)
+        if bucket is None and tenant is None:
             return []
         # One set per hub-mode login or console secret in the bucket.
         secrets = buckets.get(bucket) or {}
@@ -4595,15 +4594,15 @@ def register(app, hub, ctx):
         } for name, m in sorted(secrets.items())
             if isinstance(m, dict) and m.get("mode") == "hub"
             and m.get("type") in ("login", "console")]
-        if bucket in tenants:
+        if tenant is not None:
             import credential_rotation
-            current = credential_rotation._current_password(hub, bucket)
+            current = credential_rotation._current_password(hub, tenant)
             sets.insert(0, {
-                "id": f"current_password:{bucket}",
+                "id": f"current_password:{tenant}",
                 "name": f"Current ({current['name']})" if current else "Current (not selected)",
                 "username": "",
-                "tenant_id": tid,
-                "vault_credential": {"bucket": bucket, "source": "current_password"},
+                "tenant_id": tenant,
+                "vault_credential": {"bucket": tenant, "source": "current_password"},
             })
         return sets
 
