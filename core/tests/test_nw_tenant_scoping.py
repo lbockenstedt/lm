@@ -1305,7 +1305,8 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
     tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
     response = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
     assert response.status_code == 200, response.text
-    assert [row["id"] for row in response.json()["instances"]] == ["vault:shared:common-login"]
+    assert [row["id"] for row in response.json()["instances"]] == [
+        "current_password:acme", "vault:shared:common-login"]
     assert reads == []
     assert "private-login" not in response.text and "canary" not in response.text
     scan = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={

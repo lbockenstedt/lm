@@ -4637,7 +4637,8 @@ def register(app, hub, ctx):
         shared = access.shared_tenant_id()
         if shared and not access.same_tenant(tenant_id, shared):
             try:
-                sets += _vault_scan_sets(hub, shared)
+                sets += [c for c in _vault_scan_sets(hub, shared)
+                         if not c["id"].startswith("current_password:")]
             except ValueError as exc:
                 raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
         return sets
@@ -4790,7 +4791,8 @@ def register(app, hub, ctx):
                 # Shared labels are selectable even when the caller cannot administer shared.
                 try:
                     shared = access.shared_tenant_id()
-                    shared_sets = _vault_scan_sets(hub, shared) if shared else []
+                    shared_sets = [c for c in _vault_scan_sets(hub, shared)
+                                   if not c["id"].startswith("current_password:")] if shared else []
                     known = {row.get("id") for row in instances if isinstance(row, dict)}
                     instances += [row for row in shared_sets if row["id"] not in known]
                 except ValueError:
