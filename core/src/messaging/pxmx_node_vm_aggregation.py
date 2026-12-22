@@ -374,10 +374,12 @@ async def _vms_from_agent(cp, agent_id: str) -> Dict[str, Any]:
     annotation issued CONCURRENTLY (send_to_agent multiplexes in-flight
     requests per agent) with a 16-concurrent semaphore + 12s deadline,
     mirroring the Agent's ``_annotate_vm_interfaces``. ``cluster`` is stamped
-    from ``connected_agents`` (the Agent used ``self.cluster_name``). On an
-    unreachable agent returns ``{status:ERROR, message}`` (so the pinned path
-    surfaces it honestly, not as "0 VMs synced, success"); on a reachable-but-
-    failed query returns the Agent's ``{vms:[], cluster, error}`` shape."""
+    from ``connected_agents`` (the Agent used ``self.cluster_name``). An
+    unreachable agent or total required-query failure returns
+    ``{status: ERROR, message, vms: [], cluster}``. A failed per-node
+    ``/qemu`` or ``/lxc`` query keeps VMs from successful sibling queries and
+    sets ``partial: True``; only when every per-node query fails is the result
+    an ERROR, so a total failure is never an empty success."""
     # Cluster name for this agent (defaults to the agent id).
     info = (cp.connected_agents or {}).get(agent_id, {}) if cp else {}
     cluster = info.get("cluster_name", agent_id)
@@ -407,27 +409,43 @@ async def _vms_from_agent(cp, agent_id: str) -> Dict[str, Any]:
         if error:
             raise RuntimeError(error)
         vms = pve_cmd_builder.parse_cluster_resource_vms(r, cluster, pool_map)
+        partial = False
         if not vms:
             # Fallback: /nodes → per-node /qemu + /lxc.
             rn = await _send(pve_cmd_builder.nodes_list_cmd())
             error = _agent_response_error(rn)
             if error:
                 raise RuntimeError(error)
+            # Each per-node call is caught on its own: one failing command must
+            # not discard the VMs already parsed from its successful siblings.
+            node_ok = 0
+            node_errors: List[str] = []
             for node in pve_cmd_builder.node_names(rn):
-                rq = await _send(pve_cmd_builder.node_qemu_cmd(node))
-                error = _agent_response_error(rq)
-                if error:
-                    raise RuntimeError(error)
-                vms += pve_cmd_builder.parse_node_vm_list(rq, node, "qemu", cluster, pool_map)
-                rl = await _send(pve_cmd_builder.node_lxc_cmd(node))
-                error = _agent_response_error(rl)
-                if error:
-                    raise RuntimeError(error)
-                vms += pve_cmd_builder.parse_node_vm_list(rl, node, "lxc", cluster, pool_map)
+                for rtype, cmd in (("qemu", pve_cmd_builder.node_qemu_cmd(node)),
+                                   ("lxc", pve_cmd_builder.node_lxc_cmd(node))):
+                    try:
+                        rq = await _send(cmd)
+                        error = _agent_response_error(rq)
+                        if error:
+                            raise RuntimeError(error)
+                        vms += pve_cmd_builder.parse_node_vm_list(rq, node, rtype, cluster, pool_map)
+                        node_ok += 1
+                    except Exception as e:
+                        logger.warning("PXMX_LIST_VMS agent %s node %s %s failed: %s",
+                                       agent_id, node, rtype, e)
+                        node_errors.append(str(e))
+            # Every per-node query failed: no inventory was read, so report
+            # ERROR instead of a complete empty list.
+            if node_errors and not node_ok:
+                raise RuntimeError(f"all per-node VM queries failed: {node_errors[-1]}")
+            partial = bool(node_errors)
 
-        # Add interface details, then return the list.
+        # Add interface details, then return the list (partial when a query failed).
         await _annotate_vm_interfaces(vms, _send)
-        return {"vms": vms, "cluster": cluster}
+        result = {"vms": vms, "cluster": cluster}
+        if partial:
+            result["partial"] = True
+        return result
     except Exception as e:
         logger.warning("PXMX_LIST_VMS agent %s failed: %s", agent_id, e)
         return {"status": "ERROR", "message": str(e), "vms": [], "cluster": cluster}
@@ -530,9 +548,12 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                    if tag_filter in [t.lower() for t in (v.get("tags") or [])]]
         logger.info("PXMX_LIST_VMS pinned agent=%s tag_filter=%r -> %d VMs (%s)",
                     agent_id, tag_filter, len(vms), source)
-        # Return the pinned agent's list.
-        return {"status": "SUCCESS", "vms": vms, "source": source,
-                "agent_count": 1}
+        # Return the pinned agent's list, keeping its partial marker.
+        pinned = {"status": "SUCCESS", "vms": vms, "source": source,
+                  "agent_count": 1}
+        if result.get("partial") is True:
+            pinned["partial"] = True
+        return pinned
 
     # Aggregate from telemetry cache first (fast, no PVE API call).
     # Dedup by (node, vmid) — vmid alone isn't safe across genuinely distinct
@@ -583,6 +604,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     seen_vms = set()
     failed_agents = []
     live_ok = 0  # agents whose live reply was healthy, even when their VM list is empty
+    partial_live = False  # a healthy agent reply that is itself partial (a node query failed)
     for aid, res in zip(aids, results):
         if isinstance(res, Exception) or not isinstance(res, dict):
             failed_agents.append(aid)
@@ -592,6 +614,8 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
             failed_agents.append(aid)
             continue
         live_ok += 1
+        if res.get("partial") is True:
+            partial_live = True
         cluster = res.get("cluster", aid)
         for vm in res.get("vms", []):
             vmid = vm.get("vmid", "?")
@@ -618,7 +642,7 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
                     tag_filter, len(all_vms), len(cp.connected_agents))
         result = {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
                   "agent_count": len(cp.connected_agents)}
-        if failed_agents:
+        if failed_agents or partial_live:
             result["partial"] = True
         return result
 
@@ -669,6 +693,6 @@ async def list_vms(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     # Nothing anywhere: return the empty list, marked partial if any agent failed.
     result = {"status": "SUCCESS", "vms": all_vms, "source": "live_query",
               "agent_count": len(cp.connected_agents)}
-    if failed_agents:
+    if failed_agents or partial_live:
         result["partial"] = True
     return result

@@ -613,6 +613,101 @@ def test_list_vms_mixed_empty_success_and_nested_runner_failure_is_partial():
     assert "stale" not in result
 
 
+def _node_scripted_queue(node_replies):
+    """Scripted RUN_COMMAND replies for one agent: pools, cluster resources
+    (empty, so the /nodes fallback runs), the /nodes list, then per-node
+    qemu/lxc replies in the order given by ``node_replies``."""
+    nodes = [node for node, _, _ in node_replies]
+    queue = [_runner_response([]), _runner_response([]),
+             _runner_response([{"node": n} for n in nodes])]
+    for _, qemu, lxc in node_replies:
+        queue += [qemu, lxc]
+    return queue
+
+
+def test_vms_from_agent_qemu_failure_keeps_earlier_node_vms_as_partial():
+    """A qemu runner failure on a later node keeps the VMs from an earlier node
+    and marks the list partial instead of discarding it as ERROR."""
+    cp = _ScriptedCP(
+        {"agent-1": _node_scripted_queue([
+            ("pve1", _runner_response([{"vmid": 101, "name": "vm-101", "status": "running"}]),
+             _runner_response([])),
+            ("pve2", _runner_failure("qemu error"), _runner_response([])),
+        ])},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg._vms_from_agent(cp, "agent-1"))
+    assert result.get("status") != "ERROR"
+    assert [vm["vmid"] for vm in result["vms"]] == [101]
+    assert result["partial"] is True
+
+
+def test_list_vms_pinned_lxc_failure_keeps_earlier_node_vms_as_partial():
+    """An lxc exception on a later node (raised, not a runner envelope) keeps the
+    earlier node's VMs, and the pinned list_vms answer stays partial."""
+    class _RaisingLxcCP(_ScriptedCP):
+        """Raise on the second node's lxc query, as a transport timeout would."""
+
+        async def send_to_agent(self, cmd, data, agent_id=None, timeout=None):
+            """Raise for the pve2 lxc query; otherwise answer as the script says."""
+            if "/nodes/pve2/lxc" in data.get("command", ""):
+                self.calls.append((cmd, data, agent_id))
+                raise TimeoutError("lxc timed out")
+            return await super().send_to_agent(cmd, data, agent_id=agent_id, timeout=timeout)
+
+    cp = _RaisingLxcCP(
+        {"agent-1": _node_scripted_queue([
+            ("pve1", _runner_response([]),
+             _runner_response([{"vmid": 201, "name": "ct-201", "status": "running"}])),
+            ("pve2", _runner_response([]), _runner_response([])),
+        ])},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.list_vms(cp, {"agent_id": "agent-1"}))
+    assert result["status"] == "SUCCESS"
+    assert [vm["vmid"] for vm in result["vms"]] == [201]
+    assert result["partial"] is True
+
+
+def test_vms_from_agent_all_per_node_queries_failing_returns_error():
+    """When every per-node qemu/lxc query fails, the result is ERROR, never a
+    complete empty list."""
+    cp = _ScriptedCP(
+        {"agent-1": _node_scripted_queue([
+            ("pve1", _runner_failure("qemu error"), _runner_failure("lxc error")),
+        ])},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg._vms_from_agent(cp, "agent-1"))
+    assert result["status"] == "ERROR"
+    assert "partial" not in result
+
+
+def test_list_vms_aggregate_preserves_partial_from_one_agent():
+    """In aggregate mode, a partial agent's VMs are kept and the reply stays
+    partial even though no agent failed outright."""
+    cp = _ScriptedCP(
+        {
+            "agent-1": _node_scripted_queue([
+                ("pve1", _runner_response([{"vmid": 101, "name": "vm-101", "status": "running"}]),
+                 _runner_response([])),
+                ("pve2", _runner_failure("qemu error"), _runner_response([])),
+            ]),
+            "agent-2": _node_scripted_queue([
+                ("pve3", _runner_response([{"vmid": 202, "name": "vm-202", "status": "running"}]),
+                 _runner_response([])),
+            ]),
+        },
+        {"agent-1": {"cluster_name": "clusterA"},
+         "agent-2": {"cluster_name": "clusterB"}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert sorted(vm["vmid"] for vm in result["vms"]) == [101, 202]
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
 # ── handle_system_command wiring (mirrors GET_AGENTS) ────────────────────
 
 class _CPWithDispatch(BaseControlPlane):
