@@ -285,9 +285,9 @@ class TruenasDiscoverySyncMixin:
             skipped = int((rd or {}).get("skipped", 0) or 0)
             deleted = int((rd or {}).get("deleted", 0) or 0)
             message = (rd or {}).get("message", "")
-            rstate = "success" if rstatus != "ERROR" else "error"
+            rstate = "success" if rstatus == "SUCCESS" and errors == 0 else "error"
             # Errors go to the error-log feed; a clean run logs at info.
-            if errors > 0 or rstatus == "ERROR":
+            if rstate == "error":
                 logger.warning("[sync-error] truenas-discovery tenant=%s(%s) status=%s "
                                "sent=%d pushed=%d skipped=%d deleted=%d errors=%d — %s",
                                tenant_id, tenant_name, rstate, len(devices),
@@ -302,7 +302,7 @@ class TruenasDiscoverySyncMixin:
                       "pushed": pushed, "errors": errors, "skipped": skipped,
                       "deleted": deleted,
                       "message": message or (f"{len(devices)} device(s) sent"
-                                              if rstatus != "ERROR" else "NetBox error")}
+                                              if rstate == "success" else "NetBox sync incomplete")}
         # Exception: log it and record an error.
         except Exception as e:
             logger.warning("[sync-error] truenas-discovery tenant=%s push failed: %s",

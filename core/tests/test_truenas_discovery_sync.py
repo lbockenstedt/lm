@@ -199,6 +199,23 @@ async def test_tenant_without_netbox_slug_is_skipped_not_pushed():
     assert "netbox_tenant_slug" in agg["per_tenant"]["acme"]["message"]
 
 
+@pytest.mark.parametrize(("sink_status", "errors"), [("PARTIAL", 1), ("PARTIAL", 0), ("SUCCESS", 1), ("", 0)])
+async def test_unconfirmed_netbox_sync_is_not_success(sink_status, errors):
+    """Pending ownership and record errors remain visible in TrueNAS status."""
+    hub = _Hub(gc={}, appliances_by_spoke={}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+
+    async def response(*_args, **_kwargs):
+        return {"status": sink_status, "pushed": 0, "errors": errors,
+                "ownership_pending": [42] if sink_status == "PARTIAL" else []}
+
+    hub.request_response = response
+    result = await hub._truenas_push_tenant("acme", [{"hostname": "nas"}])
+    assert result["status"] == "error"
+    assert result["message"] == "NetBox sync incomplete"
+    assert hub.simulations_store.saved["acme"] == result
+
+
 async def test_netbox_down_records_error_status_no_push():
     hub = _Hub(
         gc={"truenas_discovery_sync": {"enabled": True}},

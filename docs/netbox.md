@@ -95,6 +95,7 @@ Plus `GET_VERSION`, `UPDATE_CONFIG`, `SPOKE_UPDATE`.
 **Known ownership risk.** A delayed or timed-out discovery write can finish after ownership changes and restore an old tenant or delete a newly owned device. Current syncs do not provide an end-to-end stale-write fence; a timeout does not prove that the write stopped. The proposed daily audit and shared-console tenant return are not yet implemented.
 
 NW device ownership changes must be made through Lab Manager; direct NetBox changes cannot be reliably protected by LM ownership provenance. A bulk replacement of NW devices through `/setup/config` clears automatic ownership provenance for changed or ambiguous records.
+Firewall and TrueNAS syncs report partial or unconfirmed NetBox replies as errors, including ownership decisions left pending.
 
 **Source of truth.** Most syncs accept a `source_of_truth` of `"external"` (the discovery feed is authoritative — it can overwrite fields and rename things) or `"netbox"` (NetBox's existing data wins — the sync only fills in what's missing, never overwrites). This is set per-sync from the hub's configuration (source-of-truth selector in the WebUI), not hard-coded in this module.
 

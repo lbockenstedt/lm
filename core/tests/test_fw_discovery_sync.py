@@ -471,6 +471,26 @@ async def test_push_with_errors_emits_sync_error_marker_with_message(caplog):
                and "tenant=acme" in r.getMessage() for r in warns), \
         "expected a [sync-error] WARNING with the sink's first-error message"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sink_status", "errors"), [("PARTIAL", 1), ("PARTIAL", 0), ("", 0)])
+async def test_pending_netbox_sync_is_not_cached_as_success(sink_status, errors):
+    """A partial ownership result is reported as an error and may be retried."""
+    h = _SyncHub(responses={
+        ("opn-fw1", "OPNSENSE_GET_DHCP_LEASES"): _dhcp_payload(),
+        ("opn-fw1", "OPNSENSE_GET_ARP_TABLE"): _arp_payload(),
+        ("netbox-spoke-1", "NETBOX_GET_PREFIXES"): _prefixes_payload(),
+        ("netbox-spoke-1", "NETBOX_SYNC_DEVICES"):
+            {"payload": {"data": {"status": sink_status, "pushed": 0, "errors": errors,
+                                  "ownership_pending": [42]}}},
+    })
+    first = await h.sync_tenant_devices("acme")
+    second = await h.sync_tenant_devices("acme")
+    assert first["status"] == second["status"] == "error"
+    assert first["message"] == "NetBox sync incomplete"
+    assert sum(cmd == "NETBOX_SYNC_DEVICES" for _, cmd, _ in h.request_log) == 2
+
+
 # ── Kea (LM DHCP) source ────────────────────────────────────────────────────
 # When DHCP moves off the firewall onto the LM DHCP module, OPNsense stops
 # seeing leases and nothing reaches NetBox — the leases are visible in the DHCP

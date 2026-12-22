@@ -510,12 +510,12 @@ class FwDiscoverySyncMixin:
             # count (e.g. "1 upserted, 180 errors"); treating that as
             # "success" (the previous behavior) hid a mostly-failed push
             # behind a green status.
-            rstate = "success" if (rstatus != "ERROR" and errors == 0) else "error"
+            rstate = "success" if (rstatus == "SUCCESS" and errors == 0) else "error"
             # Hub-authoritative sync log: on a clean push keep the INFO summary,
             # but on any errors/failure emit a [sync-error] WARNING carrying the
             # sink's message (the first-error text) so the cause lands in the hub
             # log + GET_ERROR_LOGS (ab) — one place to go, no spoke-log dig.
-            if errors > 0 or rstatus == "ERROR":
+            if rstate == "error":
                 logger.warning("[sync-error] fw-discovery tenant=%s(%s) source=%s status=%s "
                                "sent=%d pushed=%d skipped=%d deleted=%d errors=%d — %s",
                                tenant_id, tenant_name, source_label, rstate, len(devices),
@@ -530,7 +530,7 @@ class FwDiscoverySyncMixin:
                       "pushed": pushed, "errors": errors, "skipped": skipped,
                       "deleted": deleted,
                       "message": message or (f"{len(devices)} device(s) sent"
-                                              if rstatus != "ERROR" else "NetBox error")}
+                                              if rstate == "success" else "NetBox sync incomplete")}
             if rstate == "success":
                 pushed_before[(tenant_id, source_label)] = (key, time.monotonic(), status)
         # Network/timeout/unexpected errors become an error status.
