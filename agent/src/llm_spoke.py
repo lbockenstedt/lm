@@ -528,6 +528,7 @@ class LlmSpoke(BaseSpoke):
 
     async def _await_reported_job(self, job, execution_id):
         """Report this worker's active job without reporting prompts or claiming inference."""
+        # Older hubs do not send an execution identifier.
         if not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{32}", execution_id):
             return await asyncio.shield(job)
 
@@ -543,6 +544,7 @@ class LlmSpoke(BaseSpoke):
                 logger.exception("LLM worker execution reporting failed")
 
         reporter = asyncio.create_task(report())
+        # The inference survives a lost command waiter, but its telemetry must expire.
         try:
             return await asyncio.shield(job)
         finally:
