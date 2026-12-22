@@ -869,10 +869,20 @@ class HubOsUpdatesMixin:
                 if entries is None and scan_token and covered:
                     entries = self._osu_scan_events = {}
                 route = _osu_route(n)
+                current = entries.get(route) if entries is not None else None
+                current_id = current.get("scan_identity") if current else None
+                same_boot = not current or (current_id and scan_token
+                                            and current_id[2] == scan_token[2])
+                observed_upper = current.get("observed_upper") if current else None
+                newer_check = (current and current.get("display") != "verified"
+                               and isinstance(observed_upper, (int, float))
+                               and isinstance(scan_checked_mono, (int, float))
+                               and scan_checked_mono > observed_upper)
                 if (scan_token and covered and isinstance(scan_checked_mono, (int, float))
-                        and entries is not None and entries.get(route) is scan_entry_at_start
+                        and entries is not None and same_boot
+                        and (current is scan_entry_at_start or newer_check)
                         and self._osu_scan_target(route, n.get("_scan_owner", ""))):
-                    settled_token = scan_entry_at_start["scan_identity"] if scan_entry_at_start else scan_token
+                    settled_token = current_id if current else scan_token
                     entries[route] = {"scan_identity": settled_token, "owner": n.get("_scan_owner", ""),
                                       "display": "verified", "verified_boot": scan_token[2],
                                       "verified_mono": scan_checked_mono}
@@ -967,10 +977,12 @@ class HubOsUpdatesMixin:
             else:
                 entries[route] = {"scan_identity": token, "owner": owner,
                                   "display": "checking" if state == "completed" else state}
+                if token and token[1] == "completed":
+                    entries[route]["observed_upper"] = self._osu_monotonic() - scan["age_seconds"]
         entry = entries[route]
         if not token or token[1] != "completed" or entry["display"] == "verified":
             return
-        if token[6] != "succeeded" or scan["age_seconds"] > 300:
+        if token[6] != "succeeded":
             entry["display"] = "error"
             return
         # Bound retries and serialize the read-only verification.
@@ -984,9 +996,12 @@ class HubOsUpdatesMixin:
             if tasks[stale].done():
                 tasks.pop(stale, None)
         if route not in tasks or tasks[route].done():
-            tasks[route] = asyncio.create_task(self._osu_refresh_startup_scan(route, owner, token))
+            older_than = self._osu_monotonic() - scan["age_seconds"] if scan["age_seconds"] > 300 else None
+            tasks[route] = asyncio.create_task(
+                self._osu_refresh_startup_scan(route, owner, token, older_than))
 
-    async def _osu_refresh_startup_scan(self, route: tuple, owner: str, token: tuple) -> None:
+    async def _osu_refresh_startup_scan(self, route: tuple, owner: str, token: tuple,
+                                        older_than: Optional[float] = None) -> None:
         """Fetch the matching scan through the existing serialized, read-only OS check."""
         try:
             async with self._osu_check_lock():
@@ -1011,7 +1026,13 @@ class HubOsUpdatesMixin:
                         or entry["scan_identity"] != token or entry["owner"] != owner
                         or current is not run or (current_item or {}).get("status") != phase):
                     return
-                if row.get("_scan_token") != token or row.get("_strict_ok") is not True:
+                result_token = row.get("_scan_token")
+                newer_scan = (older_than is not None
+                              and isinstance(row.get("_scan_checked_mono"), (int, float))
+                              and row["_scan_checked_mono"] > older_than)
+                if (not result_token or result_token[2] != token[2]
+                        or (result_token != token and not newer_scan)
+                        or row.get("_strict_ok") is not True):
                     entry["display"] = "error"
                     return
                 self._osu_merge_results([row], full_scan=False, reconcile=False)
