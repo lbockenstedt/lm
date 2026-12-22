@@ -32,33 +32,36 @@ function markup(state) {
     const selected = data.firewalls.find(f => f.id === state.selected);
     const evidence = selected?.evidence;
     return safeHtml`<div class="space-y-4">
-        <h2 class="text-xl font-bold text-slate-800">Compliance - ${data.tenant_name}</h2>
+        <h2 class="text-lg font-bold text-navy">Compliance - ${data.tenant_name}</h2>
         <p class="text-sm text-slate-500">Read-only evidence for tenant-owned systems.
             Firewall criteria are not configured: policies are <strong>Not assessed</strong>.
             Missing, failed or stale audits are <strong>Unknown</strong>, never compliant.</p>
         <div class="flex justify-between items-center gap-3">
             <span class="text-sm">Collected: ${data.coverage.collected} | Partial: ${data.coverage.partial} | Unknown: ${data.coverage.unknown}</span>
             <button data-action="refresh" title="Refresh cached evidence without contacting devices"
-                ${state.busy ? safeHtml`disabled` : ''} class="border border-slate-200 rounded px-3 py-1">Refresh report</button>
+                ${state.busy ? safeHtml`disabled` : ''} class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-3 py-1.5 text-xs font-bold">Refresh report</button>
         </div>
-        <h3 class="font-semibold">External firewalls</h3>
+        <section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+        <h3 class="text-lg font-bold text-navy">External firewalls</h3>
         <p class="text-xs text-slate-500">Add pfSense systems through device inventory, select a tenant NW agent and a tenant-vault SSH credential.</p>
         <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-            <thead><tr class="text-left border-b"><th>Firewall</th><th>Address</th><th>Evidence</th><th>Last successful audit</th><th>Actions</th></tr></thead>
-            <tbody>${data.firewalls.map(f => safeHtml`<tr class="border-b">
-                <td class="py-2 pr-3">${f.name}</td><td class="pr-3">${f.address}</td>
-                <td title="${f.reason}" class="pr-3">${f.status}${f.cached ? ' (cached)' : ''}</td>
-                <td class="pr-3">${date(f.last_success_at)}</td>
-                <td class="space-x-2"><button data-action="select" data-id="${f.id}"
-                    title="View cached configured rules and NAT mappings" class="border rounded px-2 py-1">View policies</button>
+            <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Firewall</th><th class="px-4 py-2 font-medium">Address</th><th class="px-4 py-2 font-medium">Evidence</th><th class="px-4 py-2 font-medium">Last successful audit</th><th class="px-4 py-2 font-medium">Actions</th></tr></thead>
+            <tbody>${data.firewalls.map(f => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50">
+                <td class="px-4 py-2">${f.name}</td><td class="px-4 py-2">${f.address}</td>
+                <td title="${f.reason}" class="px-4 py-2">${f.status}${f.cached ? ' (cached)' : ''}</td>
+                <td class="px-4 py-2">${date(f.last_success_at)}</td>
+                <td class="px-4 py-2 space-x-2"><button data-action="select" data-id="${f.id}"
+                    title="View cached configured rules and NAT mappings" class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-2 py-1 text-xs font-bold">View policies</button>
                     ${state.canAudit ? safeHtml`<button data-action="audit" data-id="${f.id}"
                         title="Read configuration and active-rule evidence over SSH; never change the firewall"
                         ${state.busy ? safeHtml`disabled` : ''}
-                        class="bg-[#01A982]/10 hover:bg-[#01A982]/20 text-[#01A982] border border-[#01A982] rounded px-2 py-1">Audit now</button>` : ''}</td>
+                        class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand rounded-full px-2 py-1 text-xs font-bold">Audit now</button>` : ''}</td>
             </tr>`)}</tbody></table></div>
         ${!data.firewalls.length ? safeHtml`<p class="text-sm text-slate-500">No pfSense firewalls in this tenant's inventory.</p>` : ''}
+        </section>
         ${scanPasswordMarkup(data.credentials)}
-        <h3 class="font-semibold">API-key age and rotation</h3>
+        <section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+        <h3 class="text-lg font-bold text-navy">API-key age and rotation</h3>
         <p class="text-xs text-slate-500">Track LabManager, Aruba Central, Mist or other providers using a tenant vault reference.
             Enter the issue date or last known rotation date of the current key. Unknown dates are not inferred from vault edits.
             External dates are tenant-admin reported, not vendor-verified. Rotation due dates use the Credential Vault policy.
@@ -78,18 +81,19 @@ function markup(state) {
             </div>
             <div class="text-right"><button title="Save reported key dates; never change the provider key"
                 ${state.busy || !data.vault_names?.length ? safeHtml`disabled` : ''}
-                type="submit" class="bg-[#01A982]/10 text-[#01A982] border border-[#01A982] rounded px-3 py-1">Save key tracking</button></div>
+                type="submit" class="bg-primary hover:bg-primary-hover text-white rounded-full px-4 py-2 text-sm font-bold">Save key tracking</button></div>
         </form>` : ''}
         <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-            <thead><tr class="text-left border-b"><th>Provider / key</th><th>Vault credential</th><th>Issued / last rotated</th>
-                <th>Age (days)</th><th>Next due</th><th>Expiry</th><th>Status / date source</th></tr></thead>
-            <tbody>${(data.api_keys || []).map(k => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${k.provider} / ${k.name}</td>
-                <td class="pr-3">${k.vault_name || 'LM hash-only key'}</td><td class="pr-3">${k.issued_at ? date(k.issued_at) : 'Unknown'}</td>
-                <td class="pr-3">${k.age_days ?? 'Unknown'}</td><td class="pr-3">${k.next_due_at ? date(k.next_due_at) : 'Unknown'}</td>
-                <td class="pr-3">${k.expires_at ? date(k.expires_at) : 'Not recorded'}</td>
-                <td title="${k.date_source}">${k.status} / ${k.date_source}</td></tr>`)}</tbody></table></div>
-        ${selected ? safeHtml`<section class="space-y-3">
-            <h3 class="font-semibold">${selected.name} - configured firewall policies</h3>
+            <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Provider / key</th><th class="px-4 py-2 font-medium">Vault credential</th><th class="px-4 py-2 font-medium">Issued / last rotated</th>
+                <th class="px-4 py-2 font-medium">Age (days)</th><th class="px-4 py-2 font-medium">Next due</th><th class="px-4 py-2 font-medium">Expiry</th><th class="px-4 py-2 font-medium">Status / date source</th></tr></thead>
+            <tbody>${(data.api_keys || []).map(k => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${k.provider} / ${k.name}</td>
+                <td class="px-4 py-2">${k.vault_name || 'LM hash-only key'}</td><td class="px-4 py-2">${k.issued_at ? date(k.issued_at) : 'Unknown'}</td>
+                <td class="px-4 py-2">${k.age_days ?? 'Unknown'}</td><td class="px-4 py-2">${k.next_due_at ? date(k.next_due_at) : 'Unknown'}</td>
+                <td class="px-4 py-2">${k.expires_at ? date(k.expires_at) : 'Not recorded'}</td>
+                <td class="px-4 py-2" title="${k.date_source}">${k.status} / ${k.date_source}</td></tr>`)}</tbody></table></div>
+        </section>
+        ${selected ? safeHtml`<section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+            <h3 class="text-lg font-bold text-navy">${selected.name} - configured firewall policies</h3>
             <p class="text-sm">Evidence: ${selected.status} | Policy compliance: Not assessed.
                 ${selected.status === 'unknown' && evidence ? 'The following evidence is historical, not current.' : ''}</p>
             ${evidence ? safeHtml`
@@ -99,33 +103,35 @@ function markup(state) {
                     active NAT read: ${evidence.runtime?.nat?.collected ? 'collected' : 'unavailable'}.
                     These reads do not certify effective packet reachability.</p>
                 <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                    <thead><tr class="text-left border-b"><th>Order</th><th>Interface / direction</th><th>Action</th><th>Protocol</th>
-                        <th>Source</th><th>Source ports</th><th>Destination</th><th>Destination ports</th><th>Flags</th><th>Description</th></tr></thead>
-                    <tbody>${evidence.rules.map(r => safeHtml`<tr class="border-b">
-                        <td class="py-2 pr-3">${r.order}</td><td class="pr-3">${r.interface} / ${r.direction}</td>
-                        <td class="pr-3">${r.action}${r.disabled ? ' (disabled)' : ''}</td><td class="pr-3">${r.protocol} / ${r.ip_version}</td>
-                        <td class="pr-3">${endpoint(r.source)}</td><td class="pr-3">${ports(r.source)}</td>
-                        <td class="pr-3">${endpoint(r.destination)}</td><td class="pr-3">${ports(r.destination)}</td>
-                        <td class="pr-3">${r.floating ? 'Floating ' : ''}${r.quick ? 'Quick ' : ''}${r.logging ? 'Logging ' : ''}${r.resolution === 'partial' ? 'Unresolved ' : ''}${r.schedule ? `Schedule: ${r.schedule} ` : ''}${r.gateway ? `Gateway: ${r.gateway}` : ''}</td>
-                        <td>${r.description}</td></tr>`)}</tbody></table></div>
-                <h4 class="font-semibold">Configured NAT mappings</h4>
+                    <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Order</th><th class="px-4 py-2 font-medium">Interface / direction</th><th class="px-4 py-2 font-medium">Action</th><th class="px-4 py-2 font-medium">Protocol</th>
+                        <th class="px-4 py-2 font-medium">Source</th><th class="px-4 py-2 font-medium">Source ports</th><th class="px-4 py-2 font-medium">Destination</th><th class="px-4 py-2 font-medium">Destination ports</th><th class="px-4 py-2 font-medium">Flags</th><th class="px-4 py-2 font-medium">Description</th></tr></thead>
+                    <tbody>${evidence.rules.map(r => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50">
+                        <td class="px-4 py-2">${r.order}</td><td class="px-4 py-2">${r.interface} / ${r.direction}</td>
+                        <td class="px-4 py-2">${r.action}${r.disabled ? ' (disabled)' : ''}</td><td class="px-4 py-2">${r.protocol} / ${r.ip_version}</td>
+                        <td class="px-4 py-2">${endpoint(r.source)}</td><td class="px-4 py-2">${ports(r.source)}</td>
+                        <td class="px-4 py-2">${endpoint(r.destination)}</td><td class="px-4 py-2">${ports(r.destination)}</td>
+                        <td class="px-4 py-2">${r.floating ? 'Floating ' : ''}${r.quick ? 'Quick ' : ''}${r.logging ? 'Logging ' : ''}${r.resolution === 'partial' ? 'Unresolved ' : ''}${r.schedule ? `Schedule: ${r.schedule} ` : ''}${r.gateway ? `Gateway: ${r.gateway}` : ''}</td>
+                        <td class="px-4 py-2">${r.description}</td></tr>`)}</tbody></table></div>
+                <h4 class="text-sm font-bold text-slate-500">Configured NAT mappings</h4>
                 <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-                    <thead><tr class="text-left border-b"><th>Order</th><th>Interface</th><th>Protocol</th><th>Source</th>
-                        <th>Destination / ports</th><th>Translation / ports</th><th>Description</th></tr></thead>
-                    <tbody>${evidence.nat.map(n => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${n.order}${n.disabled ? ' (disabled)' : ''}</td>
-                        <td class="pr-3">${n.interface}</td><td class="pr-3">${n.protocol}</td><td class="pr-3">${endpoint(n.source)}</td>
-                        <td class="pr-3">${endpoint(n.destination)} / ${ports(n.destination)}</td>
-                        <td class="pr-3">${n.target} / ${n.target_port}</td><td>${n.description}</td></tr>`)}</tbody></table></div>
+                    <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Order</th><th class="px-4 py-2 font-medium">Interface</th><th class="px-4 py-2 font-medium">Protocol</th><th class="px-4 py-2 font-medium">Source</th>
+                        <th class="px-4 py-2 font-medium">Destination / ports</th><th class="px-4 py-2 font-medium">Translation / ports</th><th class="px-4 py-2 font-medium">Description</th></tr></thead>
+                    <tbody>${evidence.nat.map(n => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${n.order}${n.disabled ? ' (disabled)' : ''}</td>
+                        <td class="px-4 py-2">${n.interface}</td><td class="px-4 py-2">${n.protocol}</td><td class="px-4 py-2">${endpoint(n.source)}</td>
+                        <td class="px-4 py-2">${endpoint(n.destination)} / ${ports(n.destination)}</td>
+                        <td class="px-4 py-2">${n.target} / ${n.target_port}</td><td class="px-4 py-2">${n.description}</td></tr>`)}</tbody></table></div>
                 ${evidence.limitations.map(note => safeHtml`<p class="text-xs text-slate-500">${note}</p>`)}`
                 : safeHtml`<p class="text-sm text-slate-500">No usable audit evidence.</p>`}
         </section>` : ''}
-        <h3 class="font-semibold">Credential rotation</h3>
+        <section class="hpe-card rounded-lg shadow-sm p-5 space-y-3">
+        <h3 class="text-lg font-bold text-navy">Credential rotation</h3>
         <p class="text-xs text-slate-500">Manage policy, stage new versions and verify SSH credentials in Credential Vault. Staging does not reset a device password.</p>
         <div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">
-            <thead><tr class="text-left border-b"><th>Target</th><th>Credential</th><th>Status</th><th>Last verified change</th><th>Next due</th></tr></thead>
-            <tbody>${data.credentials.targets.map(r => safeHtml`<tr class="border-b"><td class="py-2 pr-3">${r.target}</td>
-                <td class="pr-3">${r.credential}</td><td class="pr-3" title="${r.reason}">${credentialLabels[r.status] || 'Unknown'}</td>
-                <td class="pr-3">${date(r.last_verified_rotation_at)}</td><td>${date(r.next_due_at)}</td></tr>`)}</tbody></table></div>
+            <thead class="bg-slate-50 text-xs text-slate-500"><tr class="text-left border-b border-slate-100"><th class="px-4 py-2 font-medium">Target</th><th class="px-4 py-2 font-medium">Credential</th><th class="px-4 py-2 font-medium">Status</th><th class="px-4 py-2 font-medium">Last verified change</th><th class="px-4 py-2 font-medium">Next due</th></tr></thead>
+            <tbody>${data.credentials.targets.map(r => safeHtml`<tr class="border-b border-slate-100 hover:bg-slate-50"><td class="px-4 py-2">${r.target}</td>
+                <td class="px-4 py-2">${r.credential}</td><td class="px-4 py-2" title="${r.reason}">${credentialLabels[r.status] || 'Unknown'}</td>
+                <td class="px-4 py-2">${date(r.last_verified_rotation_at)}</td><td class="px-4 py-2">${date(r.next_due_at)}</td></tr>`)}</tbody></table></div>
+        </section>
         <p class="text-sm text-red-600" role="status">${state.error}</p>
     </div>`;
 }
