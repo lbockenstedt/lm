@@ -19,6 +19,7 @@ import { html as phtml, render, useState, useEffect } from '../../assets/preact-
 // unsupported OS) are left out by the hub; the Nodes card shows how many were
 // hidden.
 let _osuPoll = null;
+let _osuPollRoot = null;
 
 // Format labels only; node keys and routing values remain unchanged.
 function _osuName(label, kind) {
@@ -678,21 +679,29 @@ async function osuReboot(key) {
 
 function _osuStartPoll() {
     if (_osuPoll) clearInterval(_osuPoll);
-    // Poll data while a run or startup scan is in progress, without reloading settings.
-    _osuPoll = setInterval(async () => {
-        if (!document.getElementById('osu-body')) { clearInterval(_osuPoll); _osuPoll = null; return; }
+    const root = document.getElementById('osu-body');
+    _osuPollRoot = root;
+    let polling = false;
+    let failed = false;
+    // Poll cached node data while this page is open, without reloading settings.
+    const timer = setInterval(async () => {
+        if (_osuPoll !== timer) return;
+        if (document.getElementById('osu-body') !== root) {
+            clearInterval(timer); _osuPoll = null; _osuPollRoot = null; return;
+        }
+        if (polling) return;
+        polling = true;
         try {
             const d = await apiJson('/api/os-updates');
-            _osuRender(d);
-            if (!_osuNeedsPoll(d)) { clearInterval(_osuPoll); _osuPoll = null; }
-        } catch (e) { clearInterval(_osuPoll); _osuPoll = null; }
+            failed = false;
+            if (_osuPoll === timer && document.getElementById('osu-body') === root) _osuRender(d);
+        } catch (e) {
+            if (!failed) console.warn('OS Updates refresh failed; retrying.');
+            failed = true;
+        }
+        finally { polling = false; }
     }, 5000);
-}
-
-// Idle pages retain their existing non-polling behavior.
-function _osuNeedsPoll(data) {
-    return data.run?.status === 'running'
-        || (data.nodes || []).some(n => n.scan_status === 'scanning' || n.scan_status === 'checking');
+    _osuPoll = timer;
 }
 
 // Literal class strings: Tailwind is precompiled, so built-up names wouldn't exist.
@@ -772,7 +781,7 @@ function _osuRender(d) {
     // component at the same root: Preact keeps its search and result.
     const cveEl = document.getElementById('osu-cve');
     if (cveEl) render(phtml`<${CveLookup} />`, cveEl);
-    if (_osuNeedsPoll(d) && !_osuPoll) _osuStartPoll();
+    if (!_osuPoll || _osuPollRoot !== document.getElementById('osu-body')) _osuStartPoll();
 }
 
 // Failed nodes of the last run that share a cause (e.g. one offline spoke),

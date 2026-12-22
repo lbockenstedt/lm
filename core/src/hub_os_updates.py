@@ -215,9 +215,13 @@ def _osu_scan_token(scan: Any) -> Optional[tuple]:
         return None
     state, boot, scan_id = scan.get("state"), scan.get("boot_id"), scan.get("scan_id")
     start, finish, age = scan.get("started_at"), scan.get("finished_at"), scan.get("age_seconds")
+    refresh_state, refresh_age = scan.get("refresh_state"), scan.get("refresh_age_seconds")
     if (state not in ("scanning", "completed", "error") or not _valid_boot_id(scan_id)
             or not isinstance(boot, str) or (boot and not _valid_boot_id(boot))
             or type(scan.get("refresh")) is not bool
+            or refresh_state not in ("succeeded", "failed", "unknown")
+            or (refresh_state == "succeeded" and (not finite(refresh_age) or refresh_age < 0))
+            or (refresh_state != "succeeded" and refresh_age is not None)
             or not finite(start) or start <= 0):
         return None
     if state == "completed":
@@ -228,7 +232,7 @@ def _osu_scan_token(scan: Any) -> Optional[tuple]:
     elif age is not None or (state == "scanning" and finish is not None) \
             or (finish is not None and (not finite(finish) or finish < start)):
         return None
-    return (scan_id, state, boot, start, finish, scan["refresh"])
+    return (scan_id, state, boot, start, finish, scan["refresh"], refresh_state)
 
 
 def _osu_same_owner(left: str, right: str) -> bool:
@@ -676,21 +680,39 @@ class HubOsUpdatesMixin:
                     "reason": "malformed response", "count": 0}
         scan_token = None
         checked_at = time.time()
+        reboot_evidence = None
         if "os_update_scan" in d:
             scan = d["os_update_scan"]
             scan_token = _osu_scan_token(scan)
             if scan_token and scan_token[1] == "scanning":
                 return {**base, "eligible": None, "scan_status": "scanning",
                         "reason": "Startup package scan in progress", "count": 0,
-                        "_strict_ok": False}
-            if (not scan_token or scan_token[1] != "completed" or d.get("status") != "SUCCESS"
-                    or d.get("scan_state") != "completed" or d.get("boot_id") != scan_token[2]
-                    or d.get("scan_checked_at") != scan_token[4] or scan["age_seconds"] > 300
-                    or (t["kind"] == "agent" and not _osu_same_owner(
-                        owner_before, self._osu_node_tenant_id(t)))):
+                        "_strict_ok": False, "_reboot_evidence": None}
+            sample_ok = (scan_token and scan_token[1] == "completed"
+                         and d.get("status") == "SUCCESS"
+                         and d.get("scan_state") == "completed" and d.get("boot_id") == scan_token[2]
+                         and d.get("scan_checked_at") == scan_token[4]
+                         and scan["age_seconds"] + max(0, checked_at - request_started_at) <= 300
+                         and (t["kind"] != "agent" or _osu_same_owner(
+                             owner_before, self._osu_node_tenant_id(t))))
+            live = d.get("live_status")
+            if sample_ok and isinstance(live, dict) and live.get("schema") == "pxmx-os-live-status-v1" \
+                    and live.get("scan_id") == scan_token[0] \
+                    and (t["kind"] != "agent" or self._osu_scan_target(_osu_route(t), owner_before)):
+                boot = live.get("boot_id")
+                reboot = live.get("reboot_required")
+                if (isinstance(boot, dict) and boot.get("state") == "verified"
+                        and boot.get("value") == scan_token[2]
+                        and isinstance(reboot, dict) and reboot.get("state") == "verified"
+                        and type(reboot.get("value")) is bool and d.get("eligible") is True
+                        and isinstance(d.get("features"), list)):
+                    reboot_evidence = {"eligible": True, "features": d["features"],
+                                       "reboot_required": reboot["value"],
+                                       "_boot_id": boot["value"], "_strict_ok": True}
+            if not sample_ok or scan_token[6] != "succeeded":
                 return {**base, "eligible": None, "check_failed": True,
                         "reason": "Package scan failed or could not be verified",
-                        "count": 0, "_strict_ok": False}
+                        "count": 0, "_strict_ok": False, "_reboot_evidence": reboot_evidence}
             checked_at = request_started_at - scan["age_seconds"]
         if str(d.get("status") or "").upper() == "ERROR" and "eligible" not in d:
             # A timed-out/draining spoke answers with an error envelope, not an
@@ -726,6 +748,7 @@ class HubOsUpdatesMixin:
             # Internal, never stored: a strict reading of the raw reply for the reboot gate.
             "_strict_ok": strict,
             "_scan_token": scan_token,
+            **({"_reboot_evidence": reboot_evidence} if scan_token else {}),
             **({"_scan_owner": owner_before} if scan_token and t["kind"] == "agent" else {}),
             # Internal, never stored: a valid SUCCESS reply is complete (strict, or ineligible),
             # so the catch-up need not retry it. An ERROR reply is not complete.
@@ -826,6 +849,7 @@ class HubOsUpdatesMixin:
             key = f"{n['kind']}:{n['id']}"
             n.pop("_boot_id", None)  # internal to the reboot check; never stored
             n.pop("_scan_token", None)
+            n.pop("_reboot_evidence", None)
             # Captured before the pop: the drained-run reconciliation needs the strict reading.
             strict_ok[key] = n.pop("_strict_ok", None) is True
             # The attempt outcome: a complete reply is covered and never retried, anything else
@@ -917,7 +941,7 @@ class HubOsUpdatesMixin:
         entry = entries[route]
         if not token or token[1] != "completed" or entry["display"] == "verified":
             return
-        if scan["age_seconds"] > 300:
+        if token[6] != "succeeded" or scan["age_seconds"] > 300:
             entry["display"] = "error"
             return
         last_attempt = entry.get("last_attempt")
@@ -1592,6 +1616,7 @@ class HubOsUpdatesMixin:
                 row.pop("_boot_id", None)  # internal to the reboot check; never stored
                 row.pop("_scan_token", None)
                 row.pop("_strict_ok", None)
+                row.pop("_reboot_evidence", None)
                 self._osu_state()["nodes"][node_key] = row
                 self._osu_save()
         return {"status": "SUCCESS" if ok else "ERROR",
@@ -2707,6 +2732,8 @@ class HubOsUpdatesMixin:
         if boot_capable:
             target = next((t for t in self._osu_targets() if f"{t['kind']}:{t['id']}" == key), None)
             pre = await self._osu_check_one(target, False) if target is not None else {}
+            if "_reboot_evidence" in pre:
+                pre = pre["_reboot_evidence"] or {}
             pre_boot = pre.pop("_boot_id", "")
             pre_strict = pre.pop("_strict_ok", False)
             if not (pre.get("eligible") and _BOOT_ID_FEATURE in (pre.get("features") or [])
@@ -2756,17 +2783,26 @@ class HubOsUpdatesMixin:
                            if f"{t['kind']}:{t['id']}" == key), None)
             if target is not None:
                 chk = await self._osu_check_one(target, False)
-                boot = chk.pop("_boot_id", "")  # internal; never stored
-                strict = chk.pop("_strict_ok", False)
+                has_live_contract = "_reboot_evidence" in chk
+                evidence = chk.pop("_reboot_evidence", chk)
+                boot = (evidence or {}).get("_boot_id", "")
+                strict = (evidence or {}).get("_strict_ok", False)
+                chk.pop("_boot_id", None)
+                chk.pop("_strict_ok", None)
                 # A boot-ID node is released only by a strict clean check (SUCCESS, eligible, a bool
                 # reboot_required that is False) and a valid boot ID that differs from the pre-reboot
                 # one. Same ID or none: the reboot did not happen, so keep polling until the timeout.
                 if boot_capable:
-                    released = (strict and not chk.get("reboot_required")
+                    released = (strict and (evidence or {}).get("reboot_required") is False
                                 and _valid_boot_id(boot) and boot != pre_boot)
+                elif has_live_contract:
+                    released = strict and (evidence or {}).get("reboot_required") is False
                 else:
                     released = chk.get("eligible") and not chk.get("reboot_required")
                 if released:
+                    chk.pop("_scan_token", None)
+                    chk.pop("_covered", None)
+                    chk.pop("_inventory", None)
                     self._osu_state()["nodes"][key] = chk
                     break
             if time.time() > deadline:

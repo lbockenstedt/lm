@@ -180,6 +180,41 @@ def test_node_names_uppercase_without_changing_keys(hub_url_and_session):  # noq
             browser.close()
 
 
+def test_idle_page_observes_post_reboot_scan(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    data = {"totals": {}, "nodes": [_node("pve1", "Acme", 2)]}
+    fail_next = [False]
+
+    def respond(route):
+        if fail_next[0]:
+            fail_next[0] = False
+            route.fulfill(status=503, content_type="application/json", body="{}")
+        else:
+            route.fulfill(content_type="application/json", body=json.dumps(data))
+
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/api/os-updates", respond)
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            row = page.locator("#osu-node-agent\\:pve1")
+            row.get_by_text("2 pending", exact=True).wait_for(state="attached")
+            fail_next[0] = True
+            data["nodes"][0].update(scan_status="scanning", count=0, eligible=None)
+            row.get_by_text("scanning…", exact=True).wait_for(state="attached", timeout=22000)
+            data["nodes"][0].update(scan_status=None, count=3, eligible=True)
+            row.get_by_text("3 pending", exact=True).wait_for(state="attached", timeout=12000)
+        finally:
+            browser.close()
+
+
 def test_failed_check_is_not_up_to_date(hub_url_and_session):  # noqa: F811
     base, token = hub_url_and_session
     data = {"totals": {}, "nodes": [

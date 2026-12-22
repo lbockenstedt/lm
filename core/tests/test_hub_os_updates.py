@@ -3972,12 +3972,124 @@ def _startup_scan(state="completed", *, scan_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaa
     return {"schema": "pxmx-os-update-scan-v1", "scan_id": scan_id, "state": state,
             "boot_id": boot_id, "started_at": 1000.0,
             "finished_at": 1001.0 if state == "completed" else None,
-            "refresh": True, "age_seconds": age if state == "completed" else None}
+            "refresh": True, "age_seconds": age if state == "completed" else None,
+            "refresh_state": "succeeded", "refresh_age_seconds": age}
 
 
 def _startup_reply(scan, **extra):
     return _ok(**{"os_update_scan": dict(scan), "scan_state": "completed",
                   "scan_checked_at": scan["finished_at"], "boot_id": scan["boot_id"], **extra})
+
+
+def _live_scan_reply(boot_id, reboot_required):
+    """A completed inventory with independently verified live reboot evidence."""
+    scan = _startup_scan(boot_id=boot_id)
+    scan.update(refresh=False, refresh_state="unknown", refresh_age_seconds=None)
+    live = {"schema": "pxmx-os-live-status-v1", "scan_id": scan["scan_id"],
+            "boot_id": {"state": "verified", "value": boot_id},
+            "reboot_required": {"state": "verified", "value": reboot_required},
+            "maintenance": {"state": "unknown", "value": None}}
+    return _startup_reply(scan, features=_BOOT_CAP, reboot_required=reboot_required,
+                          live_status=live)
+
+
+@pytest.mark.asyncio
+async def test_rolling_reboot_uses_live_evidence_without_claiming_fresh_packages(monkeypatch):
+    pre = _live_scan_reply(_BOOT_A, True)
+    post = _live_scan_reply(_BOOT_B, False)
+    hub, events, _, n = _raw_check_hub(monkeypatch, [pre, post])
+    item = {}
+    hub._osu_apply_one = lambda _: asyncio.sleep(0, result={
+        "status": "SUCCESS", "reboot_required": True})
+    run = {"current": "", "reboot_after": ["agent:pve1"]}
+    text, stop, state = await hub._osu_cluster_reboot_steps(
+        n, run, "auto-reboot", {"reboot": False}, apply_item=item)
+    assert ("reboot", "pve1", "auto-reboot") in events
+    assert ("maint", "pve1", "disable") in events
+    assert text == "rebooted (cluster maintenance mode)" and not stop and state == "ok"
+    stored = hub._osu_state()["nodes"]["agent:pve1"]
+    assert stored["check_failed"] is True and stored["eligible"] is None
+    assert "_reboot_evidence" not in repr(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["missing", "schema", "scan_id", "boot", "boot_unknown",
+                                    "reboot_unknown", "reboot_type", "stale", "features",
+                                    "eligible"])
+async def test_rolling_reboot_rejects_unverified_live_evidence(monkeypatch, change):
+    pre = _live_scan_reply(_BOOT_A, True)
+    live = pre["live_status"]
+    if change == "missing":
+        del pre["live_status"]
+    elif change == "schema":
+        live["schema"] = "other"
+    elif change == "scan_id":
+        live["scan_id"] = _BOOT_B
+    elif change == "boot":
+        live["boot_id"]["value"] = _BOOT_B
+    elif change == "boot_unknown":
+        live["boot_id"]["state"] = "unknown"
+    elif change == "reboot_unknown":
+        live["reboot_required"]["state"] = "unknown"
+    elif change == "reboot_type":
+        live["reboot_required"]["value"] = 1
+    elif change == "stale":
+        pre["os_update_scan"]["age_seconds"] = 301
+    elif change == "features":
+        pre["features"] = ["reboot"]
+    elif change == "eligible":
+        pre["eligible"] = False
+    hub, events, _, n = _raw_check_hub(monkeypatch, [pre])
+    text, stop, state = await hub._osu_cluster_reboot_steps(
+        n, {"current": ""}, "auto-reboot", {"reboot": False})
+    assert not any(e[0] == "reboot" for e in events)
+    assert ("maint", "pve1", "disable") not in events
+    assert stop and state == "drained" and "boot ID not readable" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["route", "owner"])
+async def test_live_reboot_evidence_rejects_route_or_owner_change(change):
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Acme"
+    hub._responses = {"pve-1": _live_scan_reply(_BOOT_A, True)}
+    hub.holds["pve-1"] = asyncio.Event()
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    task = asyncio.create_task(hub._osu_check_one(target, False))
+    await _spin_until(lambda: hub.inflight == 1)
+    if change == "owner":
+        hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Other"
+    else:
+        hub.agent_info["guid-1"]["agent_id"] = "new-agent"
+    hub.holds["pve-1"].set()
+    row = await task
+    assert row["_reboot_evidence"] is None
+
+
+@pytest.mark.asyncio
+async def test_unverified_live_status_after_reboot_keeps_maintenance(monkeypatch):
+    pre = _live_scan_reply(_BOOT_A, True)
+    post = _live_scan_reply(_BOOT_B, False)
+    post["live_status"]["reboot_required"] = {
+        "state": "unknown", "value": None, "error": "reboot_marker_unavailable"}
+    hub, events, _, n = _raw_check_hub(monkeypatch, [pre, post])
+    text, stop, state = await hub._osu_cluster_reboot_steps(
+        n, {"current": ""}, "auto-reboot", {"reboot": False})
+    assert ("reboot", "pve1", "auto-reboot") in events
+    assert ("maint", "pve1", "disable") not in events
+    assert stop and state == "drained" and "left in maintenance" in text
+
+
+@pytest.mark.asyncio
+async def test_live_reboot_evidence_is_not_stored_in_normal_inventory():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub._responses = {"pve-1": _live_scan_reply(_BOOT_A, True)}
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    row = await hub._osu_check_one(target, False)
+    assert row["_reboot_evidence"] is not None
+    hub._osu_merge_results([row], full_scan=False)
+    assert "_reboot_evidence" not in repr(hub._osu_state())
+    assert hub._osu_state()["nodes"]["agent:guid-1"]["check_failed"] is True
 
 
 @pytest.mark.asyncio
@@ -4092,10 +4204,17 @@ async def test_scan_check_rejects_pending_mismatched_and_malformed_replies():
         _startup_reply(completed, boot_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
         _startup_reply(_startup_scan(age=301)),
         _startup_reply({**completed, "age_seconds": float("nan")}),
+        _startup_reply({**completed, "refresh_state": "failed", "refresh_age_seconds": None}),
+        _startup_reply({**completed, "refresh_state": "unknown", "refresh_age_seconds": None}),
+        _startup_reply({**completed, "refresh_age_seconds": float("nan")}),
     ):
         hub._responses["pve-1"] = bad
         row = await hub._osu_check_one(target, False)
         assert row["check_failed"] is True and row["_strict_ok"] is False
+    older_refresh = {**completed, "refresh": False, "refresh_age_seconds": 3600}
+    hub._responses["pve-1"] = _startup_reply(older_refresh, count=2)
+    row = await hub._osu_check_one(target, False)
+    assert row["_strict_ok"] is True and row["count"] == 2
 
 
 @pytest.mark.asyncio
