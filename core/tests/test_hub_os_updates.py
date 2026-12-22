@@ -4168,6 +4168,65 @@ async def test_startup_scan_failed_or_stale_never_becomes_fresh():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("old_state", ["stale", "failed"])
+async def test_successful_check_settles_old_startup_signal(old_state):
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    old = _startup_scan(age=301) if old_state == "stale" else _startup_scan("error")
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", old)
+    assert next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")["scan_status"] == "error"
+    fresh = _startup_scan(scan_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    hub._responses = {"pve-1": _startup_reply(fresh, count=3)}
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    hub._osu_merge_results([await hub._osu_check_one(target, True)], full_scan=False)
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", old)
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["eligible"] is True and row["count"] == 3 and not row.get("scan_status")
+
+
+@pytest.mark.asyncio
+async def test_late_stale_heartbeat_does_not_mask_a_newer_successful_check():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    fresh = _startup_scan(scan_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    hub._responses = {"pve-1": _startup_reply(fresh, count=3)}
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    hub._osu_merge_results([await hub._osu_check_one(target, True)], full_scan=False)
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", _startup_scan(age=301))
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["eligible"] is True and row["count"] == 3 and not row.get("scan_status")
+
+
+@pytest.mark.asyncio
+async def test_stale_heartbeat_from_another_boot_is_not_settled():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub._responses = {"pve-1": _startup_reply(_startup_scan(), count=3)}
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    hub._osu_merge_results([await hub._osu_check_one(target, True)], full_scan=False)
+    other_boot = _startup_scan(age=301, boot_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", other_boot)
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["scan_status"] == "error" and row["eligible"] is None
+
+
+@pytest.mark.asyncio
+async def test_check_does_not_settle_a_newer_signal_arriving_in_flight():
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    old = _startup_scan(age=301)
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", old)
+    fresh = _startup_scan(scan_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    hub._responses = {"pve-1": _startup_reply(fresh, count=3)}
+    hub.holds["pve-1"] = asyncio.Event()
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    task = asyncio.create_task(hub._osu_check_one(target, True))
+    await _spin_until(lambda: hub.inflight == 1)
+    newer = _startup_scan("error", scan_id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+    hub._osu_note_startup_scan("spoke-1", "guid-1", "pve-1", newer)
+    hub.holds["pve-1"].set()
+    hub._osu_merge_results([await task], full_scan=False)
+    row = next(n for n in hub.osu_snapshot()["nodes"] if n["id"] == "guid-1")
+    assert row["scan_status"] == "error" and row["eligible"] is None
+
+
+@pytest.mark.asyncio
 async def test_startup_scan_waits_for_apply_and_retries_failed_fetch_on_floor():
     hub = _catchup_hub([("guid-1", "pve-1")])
     scan = _startup_scan()

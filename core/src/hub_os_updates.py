@@ -649,6 +649,8 @@ class HubOsUpdatesMixin:
             return {**base, "eligible": False, "unmanaged": True,
                     "reason": _NEVER_PROBE_REASON[mtype], "count": 0}
         request_started_at = time.time()
+        request_started_mono = self._osu_monotonic()
+        scan_entry_at_start = getattr(self, "_osu_scan_events", {}).get(_osu_route(t))
         owner_before = self._osu_node_tenant_id(t) if t["kind"] == "agent" else ""
         try:
             # Hub: run the check locally in a thread.
@@ -749,6 +751,9 @@ class HubOsUpdatesMixin:
             "_strict_ok": strict,
             "_scan_token": scan_token,
             **({"_reboot_evidence": reboot_evidence} if scan_token else {}),
+            **({"_scan_entry_at_start": scan_entry_at_start,
+                "_scan_checked_mono": request_started_mono - scan["age_seconds"]}
+               if scan_token and t["kind"] == "agent" else {}),
             **({"_scan_owner": owner_before} if scan_token and t["kind"] == "agent" else {}),
             # Internal, never stored: a valid SUCCESS reply is complete (strict, or ineligible),
             # so the catch-up need not retry it. An ERROR reply is not complete.
@@ -848,8 +853,10 @@ class HubOsUpdatesMixin:
         for n in nodes:
             key = f"{n['kind']}:{n['id']}"
             n.pop("_boot_id", None)  # internal to the reboot check; never stored
-            n.pop("_scan_token", None)
+            scan_token = n.pop("_scan_token", None)
             n.pop("_reboot_evidence", None)
+            scan_entry_at_start = n.pop("_scan_entry_at_start", None)
+            scan_checked_mono = n.pop("_scan_checked_mono", None)
             # Captured before the pop: the drained-run reconciliation needs the strict reading.
             strict_ok[key] = n.pop("_strict_ok", None) is True
             # The attempt outcome: a complete reply is covered and never retried, anything else
@@ -857,6 +864,17 @@ class HubOsUpdatesMixin:
             covered = n.pop("_covered", False) is True
             if n["kind"] == "agent":
                 attempts[_osu_route(n)] = (mono, covered)
+                entries = getattr(self, "_osu_scan_events", None)
+                if entries is None and scan_token and covered:
+                    entries = self._osu_scan_events = {}
+                route = _osu_route(n)
+                if (scan_token and covered and isinstance(scan_checked_mono, (int, float))
+                        and entries is not None and entries.get(route) is scan_entry_at_start
+                        and self._osu_scan_target(route, n.get("_scan_owner", ""))):
+                    settled_token = scan_entry_at_start["token"] if scan_entry_at_start else scan_token
+                    entries[route] = {"token": settled_token, "owner": n.get("_scan_owner", ""),
+                                      "display": "verified", "verified_boot": scan_token[2],
+                                      "verified_mono": scan_checked_mono}
             inv = n.pop("_inventory", None)
             if inv is None:
                 continue  # unreachable/unmanaged: keep the last inventory we had
@@ -936,8 +954,16 @@ class HubOsUpdatesMixin:
         old = entries.get(route)
         if old is None or old["token"] != token or old["owner"] != owner:
             state = token[1] if token else "error"
-            entries[route] = {"token": token, "owner": owner,
-                              "display": "checking" if state == "completed" else state}
+            older_than_verified = (old and old.get("display") == "verified" and token
+                                   and token[1] == "completed" and old.get("owner") == owner
+                                   and old.get("verified_boot") == token[2]
+                                   and isinstance(old.get("verified_mono"), (int, float))
+                                   and old["verified_mono"] > self._osu_monotonic() - scan["age_seconds"])
+            if older_than_verified:
+                old["token"] = token
+            else:
+                entries[route] = {"token": token, "owner": owner,
+                                  "display": "checking" if state == "completed" else state}
         entry = entries[route]
         if not token or token[1] != "completed" or entry["display"] == "verified":
             return
@@ -1617,6 +1643,8 @@ class HubOsUpdatesMixin:
                 row.pop("_scan_token", None)
                 row.pop("_strict_ok", None)
                 row.pop("_reboot_evidence", None)
+                row.pop("_scan_entry_at_start", None)
+                row.pop("_scan_checked_mono", None)
                 self._osu_state()["nodes"][node_key] = row
                 self._osu_save()
         return {"status": "SUCCESS" if ok else "ERROR",
@@ -2803,6 +2831,8 @@ class HubOsUpdatesMixin:
                     chk.pop("_scan_token", None)
                     chk.pop("_covered", None)
                     chk.pop("_inventory", None)
+                    chk.pop("_scan_entry_at_start", None)
+                    chk.pop("_scan_checked_mono", None)
                     self._osu_state()["nodes"][key] = chk
                     break
             if time.time() > deadline:
