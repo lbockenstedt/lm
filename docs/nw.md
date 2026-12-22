@@ -82,6 +82,10 @@ No port served. Per-device transports (chosen by `object_type` + `transport`):
   SSH-managed AOS-CX accounts and named AOS-S managers, with new-login and saved-configuration verification.
   Other unsaved/concurrent edits block persistence; recovery retains the old
   vault version. See [Compliance](compliance.md) for the first-release limits.
+- **Current scan credential** — Select **Current (credential name)** to follow the
+  tenant's Current Password at scan time; the checkbox stays selected when that password changes.
+  Named and historical versions retain their fixed references. Current requires
+  an own-tenant NW spoke and is not added to the default scan with no boxes selected.
 
 - **Current-password scan report** — An owning tenant admin selects a current password in Credential Vault → Credential rotation. Ordinary NW scans compare trusted, pinned password-only SSH evidence for the inventory username on port 22 with that immutable password; matching and different passwords appear as Current and Non-compliant in the vault and Compliance reports. Missing pins, SNMP/key/legacy authentication, ambiguous identities, changed targets and evidence older than 24 hours are Unknown. This reporting does not reset passwords or establish when a password changed.
   Devices and scan credential sets can explicitly use **Current Password** instead of a named vault entry. The owning tenant's latest staged password is resolved on push/scan, while the configured username is retained. Only an own-tenant NW spoke may receive this source. Same-entry ancillary secrets remain available; a separate API/SNMP credential still uses a named entry. No inline or retained fallback is used if the current source is unavailable. Saving or staging refreshes configuration, not the device password; pending/offline delivery is not verified rotation. Polling may fail until affected devices accept the newly staged password.

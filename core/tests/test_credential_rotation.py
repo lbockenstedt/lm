@@ -41,6 +41,113 @@ async def seed(hub):
 
 
 @pytest.mark.asyncio
+async def test_nw_scan_current_label_preserves_history_and_references(hub):
+    """Current has a stable dynamic reference while named versions remain fixed."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    scan_sets = namespace["_vault_scan_sets"]
+    await seed(hub)
+    await cv.put_secret(hub, "t1", "manual (rotation 1 example)", {"password": "manual-test"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    current = scan_sets(hub, "t1")[0]
+    assert current == {"id": "current_password:t1", "name": "Current (not selected)", "username": "",
+                       "tenant_id": "t1",
+                       "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    await rotation.set_current_password(hub, "t1", "network", "test-passphrase", "admin")
+    current["name"] = "Current (network)"
+    first = rotation._current_password(hub, "t1")["version_name"]
+    await rotation.stage(hub, "t1", "network", {"password": "new-test-password"},
+                         "test-passphrase", "admin")
+    latest = rotation._current_password(hub, "t1")["version_name"]
+    before = copy.deepcopy(hub.state.system_state)
+    assert scan_sets(hub, "t1")[0] == current
+    assert scan_sets(hub, " T1 ")[0]["id"] == current["id"]
+    rows = {row["vault_credential"]["name"]: row for row in scan_sets(hub, "t1")
+            if row["vault_credential"].get("name")}
+    for name in ("network", first, latest, "manual (rotation 1 example)"):
+        assert rows[name]["name"] == f"{name} (vault)"
+    for name, row in rows.items():
+        assert row["id"] == f"vault:t1:{name}"
+        assert row["vault_credential"] == {"bucket": "t1", "name": name}
+    assert hub.state.system_state == before
+    assert "test-password" not in str(rows)
+    assert await cv.automation_get(hub, "t1", latest) == {"password": "new-test-password"}
+    assert await rotation.current_credential(hub, "t1") == {"password": "new-test-password"}
+    await cv.set_bucket_psk(hub, "t2", "other-test-passphrase")
+    await cv.put_secret(hub, "t2", latest, {"password": "other-test-password"},
+                        mode="hub", sec_type="login", psk="other-test-passphrase")
+    assert scan_sets(hub, "t2")[1]["name"] == f"{latest} (vault)"
+    await cv.put_secret(hub, "t1", "Local Admin Account - 12/25", {"password": "replacement-test"},
+                        mode="hub", sec_type="login", psk="test-passphrase")
+    await rotation.set_current_password(hub, "t1", "Local Admin Account - 12/25",
+                                        "test-passphrase", "admin")
+    current["name"] = "Current (Local Admin Account - 12/25)"
+    assert scan_sets(hub, "t1")[0] == current
+    await rotation.set_current_password(hub, "t1", "", "", "admin")
+    current["name"] = "Current (not selected)"
+    assert scan_sets(hub, "t1")[0] == current
+    with pytest.raises(cv.CredVaultError):
+        await rotation.current_credential(hub, "t1")
+
+
+@pytest.mark.parametrize("bucket", [None, "ACME", " ACME "])
+@pytest.mark.parametrize("requested", ["acme", "ACME", " acme "])
+def test_nw_current_selection_uses_canonical_tenant_not_legacy_bucket(hub, bucket, requested):
+    """Current uses the live tenant key; named references keep their actual bucket."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    hub.state.tenant_state = {"tenants": {"acme": {}}}
+    hub.state.system_state["global_config"] = {
+        "credential_rotation": {"acme": {"current_password": "Local Admin Account - 12/25",
+            "groups": {"Local Admin Account - 12/25": {
+                "versions": [{"number": 1, "name": "snapshot"}]}}}},
+        "cred_vault": {"secrets": {bucket: {"historical": {"mode": "hub", "type": "login"}}}
+                      if bucket else {}},
+    }
+    rows = namespace["_vault_scan_sets"](hub, requested)
+    assert rows[0] == {"id": "current_password:acme",
+                      "name": "Current (Local Admin Account - 12/25)", "username": "",
+                      "tenant_id": "acme",
+                      "vault_credential": {"bucket": "acme", "source": "current_password"}}
+    if bucket:
+        assert rows[1]["id"] == f"vault:{bucket}:historical"
+        assert rows[1]["vault_credential"] == {"bucket": bucket, "name": "historical"}
+    else:
+        assert len(rows) == 1
+
+
+@pytest.mark.parametrize("requested", ["acme", "ACME", "Acme"])
+def test_nw_current_selection_never_merges_legacy_twin_tenants(hub, monkeypatch, requested):
+    """Distinct legacy tenants keep separate Current sources, never guessed aliases."""
+    path = Path(__file__).resolve().parents[1] / "src/routes/nw.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.FunctionDef) and node.name == "_vault_scan_sets")
+    namespace = {"access": access}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    tenants = {"acme": {}, "ACME": {}}
+    monkeypatch.setattr(access, "_AMBIGUOUS_TENANT_IDS", access._case_collisions(tenants))
+    hub.state.tenant_state = {"tenants": tenants}
+    hub.state.system_state["global_config"] = {"credential_rotation": {
+        tenant: {"current_password": tenant, "groups": {
+            tenant: {"versions": [{"number": 1, "name": "snapshot"}]}}}
+        for tenant in tenants}}
+    rows = namespace["_vault_scan_sets"](hub, requested)
+    if requested not in tenants:
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0]["id"] == f"current_password:{requested}"
+        assert rows[0]["name"] == f"Current ({requested})"
+        assert rows[0]["vault_credential"] == {"bucket": requested, "source": "current_password"}
+
+
+@pytest.mark.asyncio
 async def test_stage_keeps_old_secret_and_rejects_reuse(hub):
     """Staging leaves device authentication intact and exposes no plaintext."""
     await seed(hub)
