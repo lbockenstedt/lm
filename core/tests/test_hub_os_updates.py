@@ -984,8 +984,9 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     hub, events = _autoreboot_hub({"pve1": 1, "pve2": 1})
     hub.state.system_state["module_metadata"]["sp"] = {"tenant_id": "tenant-a"}
     hub.osu_snapshot = lambda: {"nodes": nodes}
+    hub._osu_targets = lambda: [{**n, "spoke_module_type": "hypervisor"} for n in nodes]
     async def _preflight(_node, _run):
-        return "1" * 32
+        return "1" * 32, lambda: None
 
     hub._osu_preflight_cluster = _preflight
     apply_one = hub._osu_apply_one
@@ -1014,7 +1015,6 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
         checks["n"] += 1
         return {"eligible": True, "reboot_required": checks["n"] < back_after}
     hub._osu_check_one = _check
-    hub._osu_targets = lambda: [{"kind": "agent", "id": a} for a in ("pve1", "pve2")]
     return hub, events
 
 
@@ -1186,10 +1186,11 @@ async def test_clustered_pending_state_waits_then_reboots_once(monkeypatch, patc
 def _many_preflight_nodes(hub, count):
     """Make one dedicated cluster large enough to exercise queued requests."""
     nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1", "maintenance-safety-v2")),
-              "spoke_id": "sp", "agent_id": f"pve{i}",
+              "spoke_id": "sp", "agent_id": f"pve{i}", "_approved_tenant": "tenant-a",
               "pve_cluster": {"name": "lab", "node": f"pve{i}", "nodes": count}}
              for i in range(count)]
     hub.osu_snapshot = lambda: {"nodes": nodes}
+    hub._osu_targets = lambda: [{**n, "spoke_module_type": "hypervisor"} for n in nodes]
     return nodes
 
 
@@ -1316,6 +1317,165 @@ async def test_cluster_preflight_refuses_other_tenant_or_shared_nodes(monkeypatc
     assert "same-tenant" in item["message"]
 
 
+def _pin_shared_cluster(hub):
+    """Explicitly assign both agents on the shared spoke to the same tenant."""
+    hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "shared"
+    hub.state.system_state["agent_config"] = {
+        node["id"]: {"client_simulation": {"tenant_id": "tenant-a", "tenant_pinned": True}}
+        for node in hub.osu_snapshot()["nodes"]
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_reboot", [False, True])
+async def test_shared_spoke_same_tenant_cluster_uses_guarded_rolling_path(monkeypatch, manual_reboot):
+    """Both manual entry points allow a fully pinned same-tenant shared cluster."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    _pin_shared_cluster(hub)
+    if manual_reboot:
+        assert (await hub.osu_reboot_node("agent:pve1", actor="alice"))["status"] == "SUCCESS"
+    else:
+        await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(8):
+        await _drain()
+    assert ("maint", "pve1", "enable") in events
+    assert ("reboot", "pve1", "alice" if manual_reboot else "auto-reboot") in events
+    assert ("maint", "pve1", "disable") in events
+    if not manual_reboot:
+        assert any(e[0] == "apply" and e[1] == "pve1" for e in events)
+    assert hub._osu_state()["run"]["items"][0]["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["missing", "unpinned", "blank", "shared", "other",
+                                   "unassigned-spoke", "non-hypervisor"])
+async def test_shared_spoke_cluster_refuses_uncertain_or_mixed_scope(monkeypatch, scope):
+    """Never preflight a shared cluster unless every agent is explicitly pinned to one tenant."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    _pin_shared_cluster(hub)
+    config = hub.state.system_state["agent_config"]
+    if scope == "missing":
+        del config["pve2"]
+    elif scope == "unpinned":
+        config["pve2"]["client_simulation"]["tenant_pinned"] = False
+    elif scope == "blank":
+        config["pve2"]["client_simulation"]["tenant_id"] = "  "
+    elif scope == "shared":
+        config["pve2"]["client_simulation"]["tenant_id"] = "shared"
+    elif scope == "other":
+        config["pve2"]["client_simulation"]["tenant_id"] = "tenant-b"
+    elif scope == "unassigned-spoke":
+        hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = ""
+    else:
+        nodes = hub.osu_snapshot()["nodes"]
+        hub._osu_targets = lambda: [{**n, "spoke_module_type": "client-sim"} for n in nodes]
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(6):
+        await _drain()
+    assert events == []
+    assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_all", [False, True])
+async def test_shared_scope_change_during_prepatch_snapshot_blocks_enable(monkeypatch, change_all):
+    """A tenant change after preflight but before enable must not drain or patch the host."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    _pin_shared_cluster(hub)
+
+    async def snapshot(_node, _run, _item):
+        """Simulate an agent being reassigned during the asynchronous snapshot."""
+        hub.state.system_state["agent_config"]["pve2"]["client_simulation"]["tenant_id"] = "tenant-b"
+        if change_all:
+            hub.state.system_state["agent_config"]["pve1"]["client_simulation"]["tenant_id"] = "tenant-b"
+        return True
+
+    hub._osu_prepatch_snapshot = snapshot
+    await hub.osu_apply_fleet(node_keys=["agent:pve1"], reboot_after=["agent:pve1"])
+    for _ in range(8):
+        await _drain()
+    assert events == []
+    assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_reboot", [False, True])
+async def test_shared_scope_change_after_approval_blocks_preflight(monkeypatch, manual_reboot):
+    """Reassigning the whole cluster after approval cannot redirect the approved action."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    _pin_shared_cluster(hub)
+    if manual_reboot:
+        await hub.osu_reboot_node("agent:pve1", actor="alice")
+    else:
+        await hub.osu_apply_fleet(node_keys=["agent:pve1"])
+    for agent in hub.state.system_state["agent_config"].values():
+        agent["client_simulation"]["tenant_id"] = "tenant-b"
+    for _ in range(8):
+        await _drain()
+    assert events == []
+    assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual_reboot", [False, True])
+async def test_dedicated_spoke_reassignment_after_approval_blocks_preflight(monkeypatch, manual_reboot):
+    """A dedicated spoke reassigned after approval cannot redirect the approved action."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    if manual_reboot:
+        await hub.osu_reboot_node("agent:pve1", actor="alice")
+    else:
+        await hub.osu_apply_fleet(node_keys=["agent:pve1"])
+    hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-b"
+    for _ in range(8):
+        await _drain()
+    assert events == []
+    assert hub._osu_state()["run"]["items"][0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["tenant", "pin", "route", "spoke"])
+async def test_shared_scope_change_stops_queued_preflight_requests(monkeypatch, change):
+    """Queued preflight operations and cancellation stop if a pin or route changes."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 12)
+    _pin_shared_cluster(hub)
+    nodes[0]["_approved_tenant"] = "tenant-a"
+    names = sorted(n["id"] for n in nodes)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def preflight(n, action):
+        """Hold the first eight requests so the remaining operations queue."""
+        sent.append((action.split(":")[0], n["id"]))
+        if len(sent) == 8:
+            entered.set()
+        await release.wait()
+        return {"status": "SUCCESS", "preflight": "ready", "cluster": "lab",
+                "node": n["id"], "nodes": names, "maintenance_safety_v2": True}
+
+    hub._osu_maintenance = preflight
+    task = asyncio.create_task(hub._osu_preflight_cluster(nodes[0], {}))
+    await asyncio.wait_for(entered.wait(), 5)
+    if change == "tenant":
+        hub.state.system_state["agent_config"][nodes[-1]["id"]]["client_simulation"]["tenant_id"] = "tenant-b"
+    elif change == "pin":
+        hub.state.system_state["agent_config"][nodes[-1]["id"]]["client_simulation"]["tenant_pinned"] = False
+    elif change == "route":
+        nodes[-1]["agent_id"] = "different-agent"
+    else:
+        hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-a"
+    release.set()
+    with pytest.raises(RuntimeError, match="same-tenant"):
+        await task
+    assert len(sent) == 8 and all(verb == "preflight-start" for verb, _ in sent)
+
+
 @pytest.mark.asyncio
 async def test_single_member_native_cluster_completes_preflight_with_its_nonce(monkeypatch):
     """A verified configured one-member cluster (pve_cluster.nodes == 1, native reply nodes == [local])
@@ -1326,8 +1486,10 @@ async def test_single_member_native_cluster_completes_preflight_with_its_nonce(m
     delattr(hub, "_osu_preflight_cluster")
     feats = ("reboot", "maintenance", "maintenance-preflight-v1", "maintenance-safety-v2")
     node = {**_node("agent", "pve1", features=feats), "spoke_id": "sp", "agent_id": "pve1",
+            "_approved_tenant": "tenant-a",
             "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 1}}
     hub.osu_snapshot = lambda: {"nodes": [node]}
+    hub._osu_targets = lambda: [{**node, "spoke_module_type": "hypervisor"}]
     sent = []
 
     async def _maint(n, action):
@@ -1337,7 +1499,7 @@ async def test_single_member_native_cluster_completes_preflight_with_its_nonce(m
                 "nodes": ["pve1"], "maintenance_safety_v2": True}
     hub._osu_maintenance = _maint
     run = {"current": ""}
-    request_id = await hub._osu_preflight_cluster(node, run)
+    request_id, _check_scope = await hub._osu_preflight_cluster(node, run)
     assert len(request_id) == 32
     assert sent == [f"preflight-start:{request_id}"]
     assert not any(a.startswith(("enable", "disable", "reboot")) for a in sent)
