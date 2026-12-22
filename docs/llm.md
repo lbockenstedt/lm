@@ -238,8 +238,8 @@ completion (`200`) or error is stored. Callers can also send `X-LM-Queue-Wait: <
 an immediate `503` with `Retry-After` and queue depth when all workers are busy. On the
 Hub WebSocket path (`LLM_COMPLETE`), setting `notify_progress: true` opts into signed
 `HUB_PROGRESS` queue/running updates carrying `correlation_id`, `request_id`, `state`,
-`position`, `queued`, and `waited_s`, and `RequestJournal` `operation="status"` replies
-also include live `queue_state`, `position`, `queued`, and `waited_s` fields. A requested
+and `waited_s`. Queued updates include `queue_scope: "tenant"` and the tenant's pending count, but no eligible-worker rank. Running updates may include `worker_state: "executing"`, an actual selected `model`, and an operator-set safe `worker_name` only when the matching worker reports its active job; this does not prove model inference. Workers refresh this proof every 20 seconds; older workers leave it unknown.
+`RequestJournal` `operation="status"` replies expose the same live fields as `queue_state`, include `worker_age_s` or `queue_age_s` for cached observations, and expire observations after 90 seconds; terminal results do not carry live progress. A requested
 usage record is sent only when the worker reports token counts. Update both hub and worker
 before use; existing prompt-only calls remain compatible with older workers.
 A dropped `message.thinking` reasoning trace of up to 2 MiB is accepted on `/api/chat`

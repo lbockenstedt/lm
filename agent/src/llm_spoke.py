@@ -29,6 +29,7 @@ from agent.src.llm_options import SAMPLING_LIMITS, valid_sampling
 logger = logging.getLogger("LLMSpoke")
 
 MAX_PROMPT_BYTES = 192 * 1024  # keep equal to the hub limit in core/src/llm_pool.py
+WORKER_PROGRESS_INTERVAL_S = 20
 MAX_RESPONSE_BYTES = MAX_REPLY_BYTES
 # /api/chat replies may carry a dropped message.thinking trace up to MAX_THINKING_BYTES
 # alongside a MAX_REPLY_BYTES answer; openai_message still enforces both bounds separately.
@@ -509,7 +510,7 @@ class LlmSpoke(BaseSpoke):
                 return {"status": "ERROR", "code": "unsupported_chat"}
             job = self._job = asyncio.create_task(self._chat(messages, tools, model, digest, sampling))
             job.add_done_callback(self._release)
-            return await asyncio.shield(job)
+            return await self._await_reported_job(job, data.get("execution_id"))
         prompt, model, digest = (data.get(key) for key in ("prompt", "model", "digest"))
         output_format = data.get("format", "text")
         sampling = data.get("options", {})
@@ -523,7 +524,35 @@ class LlmSpoke(BaseSpoke):
         job = self._job = asyncio.create_task(
             self._complete(prompt, model, digest, output_format, sampling))
         job.add_done_callback(self._release)
-        return await asyncio.shield(job)
+        return await self._await_reported_job(job, data.get("execution_id"))
+
+    async def _await_reported_job(self, job, execution_id):
+        """Report this worker's active job without reporting prompts or claiming inference."""
+        # Older hubs do not send an execution identifier.
+        if not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{32}", execution_id):
+            return await asyncio.shield(job)
+
+        async def report():
+            """Refresh only while this exact local job occupies the worker."""
+            try:
+                while self._job is job and not job.done():
+                    if self.control_plane is not None:
+                        await self.control_plane.send_to_hub(
+                            "LLM_WORKER_PROGRESS", {"execution_id": execution_id})
+                    await asyncio.sleep(WORKER_PROGRESS_INTERVAL_S)
+            except Exception:
+                logger.exception("LLM worker execution reporting failed")
+
+        reporter = asyncio.create_task(report())
+        # The inference survives a lost command waiter, but its telemetry must expire.
+        try:
+            return await asyncio.shield(job)
+        finally:
+            reporter.cancel()
+            try:
+                await reporter
+            except asyncio.CancelledError:
+                pass
 
     def _release(self, job):
         """Release the slot only when the actual inference task has finished."""
