@@ -377,3 +377,83 @@ async def test_healthy_only_aggregate_is_not_partial(kind):
         out = await pxmx._aggregate_pxmx_vms(hub, ["a", "b"], {})
     assert len(out[kind]) == 2
     assert "partial" not in out
+
+
+# ── second-round state matrix: stale / failed / partial siblings ─────────────
+
+async def _aggregate(kind, hub, spokes, failed=None):
+    """Run the nodes or VMs aggregator for the given spokes."""
+    if kind == "nodes":
+        return await pxmx._aggregate_pxmx_nodes(hub, spokes)
+    return await pxmx._aggregate_pxmx_vms(hub, spokes, {}, failed=failed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("stale_rows", [False, True])
+async def test_stale_reply_with_live_sibling_marks_partial(kind, stale_rows):
+    """A stale sibling (empty or not) makes the merge partial without staling live rows."""
+    cached = {"node": "old", "unique_id": "c/old/1", "telemetry_ts": 1}
+    live = {"node": "new", "unique_id": "c/new/2", "telemetry_ts": 2}
+    hub = _Hub({"cached": {kind: [cached] if stale_rows else [], "stale": True},
+                "live": {kind: [live]}})
+    out = await _aggregate(kind, hub, ["cached", "live"])
+    assert out["partial"] is True
+    by_spoke = {row["spoke_id"] for row in out[kind]}
+    assert "live" in by_spoke
+    assert ("cached" in by_spoke) is stale_rows
+    assert not any(row.get("stale") for row in out[kind] if row["spoke_id"] == "live")
+
+
+@pytest.mark.asyncio
+async def test_stale_vm_reply_with_failed_collector_is_skipped_but_partial():
+    """With a failed collector a stale reply is not trusted inventory, and the merge is partial."""
+    hub = _Hub({"cached": {"vms": [{"unique_id": "c/old/1"}], "stale": True},
+                "live": {"vms": [{"unique_id": "c/new/2"}]}})
+    failed = []
+    out = await pxmx._aggregate_pxmx_vms(hub, ["cached", "live"], {}, failed=failed)
+    assert [vm["unique_id"] for vm in out["vms"]] == ["c/new/2"]
+    assert out["partial"] is True
+    assert failed == ["cached"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+@pytest.mark.parametrize("field,value", [
+    ("status", "FAILED"), ("status", "failure"), ("result", "failed"), ("status", "ERROR"),
+])
+async def test_failed_reply_with_live_sibling_is_partial_not_empty_success(kind, field, value):
+    """An explicit failure reply is skipped (and recorded), the live sibling is kept, partial set."""
+    live = {"node": "new", "unique_id": "c/new/2"}
+    hub = _Hub({"bad": {kind: [], field: value}, "live": {kind: [live]}})
+    failed = []
+    out = await _aggregate(kind, hub, ["bad", "live"], failed=failed)
+    assert [row["spoke_id"] for row in out[kind]] == ["live"]
+    assert out["partial"] is True
+    if kind == "vms":
+        assert failed == ["bad"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_all_failed_replies_raise_for_warm_fallback(kind):
+    """If every spoke explicitly reports failure the warm-cache fallback still triggers."""
+    hub = _Hub({"a": {kind: [], "status": "FAILED"}, "b": {kind: [], "result": "failure"}})
+    with pytest.raises(RuntimeError):
+        await _aggregate(kind, hub, ["a", "b"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["nodes", "vms"])
+async def test_partial_reply_with_live_sibling_keeps_rows_and_is_partial(kind):
+    """A partial sibling keeps its live rows, marks partial, and is recorded when asked."""
+    part = {"node": "p", "unique_id": "c/p/1"}
+    live = {"node": "l", "unique_id": "c/l/2"}
+    hub = _Hub({"part": {kind: [part], "partial": True}, "live": {kind: [live]}})
+    failed = []
+    out = await _aggregate(kind, hub, ["part", "live"], failed=failed)
+    assert {row["spoke_id"] for row in out[kind]} == {"part", "live"}
+    assert out["partial"] is True
+    assert out.get("stale") is not True
+    if kind == "vms":
+        assert "part" in failed
