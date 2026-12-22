@@ -62,6 +62,12 @@ class _Hub(TruenasDiscoverySyncMixin):
 
     def __init__(self, gc, appliances_by_spoke, pools_by_appliance,
                  netbox_spoke="netbox-1", storage_spokes=("truenas-1",)):
+        if "truenas_appliances" not in gc:
+            gc = {**gc, "truenas_appliances": [
+                {**app, "spoke_id": sid}
+                for sid, apps in appliances_by_spoke.items() for app in apps
+                if isinstance(app, dict) and app.get("id")
+            ]}
         self.state = _State(gc)
         self.simulations_store = _Store()
         self._appliances_by_spoke = appliances_by_spoke
@@ -102,6 +108,279 @@ async def _restore_loop():
         loop.close()
     except Exception:
         pass
+
+
+@pytest.mark.parametrize("single_tenant", [False, True])
+async def test_incomplete_appliance_pull_never_replaces_netbox_inventory(single_tenant):
+    hub = _Hub(gc={}, appliances_by_spoke={}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+
+    async def incomplete_pull():
+        return ([{"id": "nas1", "name": "nas-01", "tenant_id": "acme"}],
+                ["storage spoke offline"])
+
+    hub._truenas_pull_appliances = incomplete_pull
+    result = (await hub.sync_tenant_truenas_devices("acme") if single_tenant
+              else await hub.run_truenas_discovery_sync_all())
+    assert result["status"] == "error"
+    assert hub.pushed == []
+    if single_tenant:
+        assert hub.simulations_store.saved["acme"]["status"] == "error"
+    else:
+        assert result["pull_errors"] == ["storage spoke offline"]
+
+
+async def test_empty_tenant_pull_does_not_replace_netbox_inventory():
+    hub = _Hub(gc={}, appliances_by_spoke={}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    result = await hub.sync_tenant_truenas_devices("acme")
+    assert result["status"] == "skipped"
+    assert hub.pushed == []
+
+
+async def test_appliance_owner_and_address_come_from_hub_config():
+    hub = _Hub(
+        gc={"truenas_appliances": [{"id": "nas1", "spoke_id": "truenas-1",
+                                     "tenant_id": "acme", "name": "nas-01",
+                                     "host": "10.0.0.50"}]},
+        appliances_by_spoke={"truenas-1": [{"id": "nas1", "tenant_id": "globex",
+                                             "name": "wrong", "host": "10.0.0.99"}]},
+        pools_by_appliance={},
+    )
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"},
+                          "globex": {"name": "Globex", "netbox_tenant_slug": "globex"}}
+    await hub.run_truenas_discovery_sync_all()
+    assert len(hub.pushed) == 1
+    payload = hub.pushed[0][2]
+    assert payload["tenant_slug"] == "acme"
+    assert payload["devices"][0]["hostname"] == "nas-01"
+    assert payload["devices"][0]["ip"] == "10.0.0.50"
+
+
+@pytest.mark.parametrize("configured,reported", [
+    ([], [{"id": "nas1", "tenant_id": "acme"}]),
+    ([{"id": "nas1", "spoke_id": "another"}], [{"id": "nas1", "tenant_id": "acme"}]),
+    ([{"id": "nas1"}, {"id": "nas1"}], [{"id": "nas1", "tenant_id": "acme"}]),
+    ([{"id": "nas1"}], [{"id": "nas1"}, {"id": "nas1"}]),
+])
+async def test_untrusted_or_ambiguous_appliance_inventory_never_pushes(configured, reported):
+    hub = _Hub(gc={"truenas_appliances": configured},
+               appliances_by_spoke={"truenas-1": reported}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert hub.pushed == []
+
+
+async def test_unbound_appliance_reported_by_multiple_spokes_is_synced_once():
+    hub = _Hub(gc={"truenas_appliances": [{"id": "nas1", "tenant_id": "acme",
+                                            "name": "nas1", "host": "10.0.0.1"}]},
+               appliances_by_spoke={"storage-1": [{"id": "nas1"}],
+                                     "storage-2": [{"id": "nas1"}]},
+               pools_by_appliance={}, storage_spokes=("storage-1", "storage-2"))
+    hub.state._tenants = {"acme": {"netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["discovered_total"] == 1
+    assert len(hub.pushed) == 1
+    assert len(hub.pushed[0][2]["devices"]) == 1
+
+
+async def test_conflicting_unbound_appliance_reports_never_push():
+    hub = _Hub(gc={"truenas_appliances": [{"id": "nas1", "tenant_id": "acme",
+                                            "name": "nas1", "host": "10.0.0.1"}]},
+               appliances_by_spoke={
+                   "storage-1": [{"id": "nas1", "info": {"serial": "A"}}],
+                   "storage-2": [{"id": "nas1", "info": {"serial": "B"}}]},
+               pools_by_appliance={}, storage_spokes=("storage-1", "storage-2"))
+    hub.state._tenants = {"acme": {"netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert hub.pushed == []
+
+
+async def test_configured_appliance_without_host_never_pushes():
+    hub = _Hub(gc={"truenas_appliances": [{"id": "nas1", "tenant_id": "acme", "name": "nas1"}]},
+               appliances_by_spoke={"truenas-1": [{"id": "nas1", "host": "10.0.0.1"}]},
+               pools_by_appliance={})
+    hub.state._tenants = {"acme": {"netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert hub.pushed == []
+
+
+async def test_appliance_owner_change_during_pull_never_pushes():
+    hub = _Hub(gc={"truenas_appliances": [{"id": "nas1", "spoke_id": "truenas-1",
+                                            "tenant_id": "acme", "name": "nas1",
+                                            "host": "10.0.0.1"}]},
+               appliances_by_spoke={"truenas-1": [{"id": "nas1"}]}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"netbox_tenant_slug": "acme"}}
+    request = hub.request_response
+
+    async def change_owner(sid, cmd, body, timeout=30.0):
+        if cmd == "TRUENAS_GET_POOLS":
+            hub.state.system_state["global_config"]["truenas_appliances"][0]["tenant_id"] = "other"
+        return await request(sid, cmd, body, timeout=timeout)
+
+    hub.request_response = change_owner
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert hub.pushed == []
+
+
+@pytest.mark.parametrize("reply", [
+    None, {"status": "ERROR", "message": "offline"},
+    {"status": "SUCCESS"},
+    {"status": "SUCCESS", "pushed": 0, "errors": 0, "skipped": 0, "deleted": 0},
+    {"status": "SUCCESS", "pushed": 1, "errors": 1, "skipped": 0, "deleted": 0},
+    {"status": "SUCCESS", "pushed": 1, "errors": 0, "skipped": 1, "deleted": 0},
+    {"status": "SUCCESS", "pushed": True, "errors": 0, "skipped": 0, "deleted": 0},
+    {"status": "ERROR", "payload": {"data": {"status": "SUCCESS", "pushed": 1,
+                                                "errors": 0, "skipped": 0, "deleted": 0}}},
+])
+async def test_truenas_sync_never_reports_unconfirmed_netbox_success(reply):
+    hub = _Hub(gc={}, appliances_by_spoke={}, pools_by_appliance={})
+    hub.state._tenants = {"acme": {"netbox_tenant_slug": "acme"}}
+    async def request(*args, **kwargs):
+        return reply
+    hub.request_response = request
+    result = await hub._truenas_push_tenant("acme", [{"hostname": "nas1"}])
+    assert result["status"] == "error"
+    assert hub.simulations_store.saved["acme"]["status"] == "error"
+
+
+async def test_empty_bound_spoke_does_not_replace_partial_inventory():
+    hub = _Hub(
+        gc={"truenas_appliances": [
+            {"id": "nas1", "spoke_id": "storage-1"},
+            {"id": "nas2", "spoke_id": "storage-2"},
+        ]},
+        appliances_by_spoke={
+            "storage-1": [],
+            "storage-2": [{"id": "nas2", "name": "nas-02", "tenant_id": "acme"}],
+        },
+        pools_by_appliance={},
+        storage_spokes=("storage-1", "storage-2"),
+    )
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert result["pull_errors"]
+    assert hub.pushed == []
+
+
+async def test_empty_spoke_with_unbound_appliance_does_not_replace_inventory():
+    hub = _Hub(
+        gc={"truenas_appliances": [{"id": "nas1"}]},
+        appliances_by_spoke={
+            "storage-1": [],
+            "storage-2": [{"id": "nas1", "name": "nas-01", "tenant_id": "acme"}],
+        },
+        pools_by_appliance={},
+        storage_spokes=("storage-1", "storage-2"),
+    )
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert result["pull_errors"]
+    assert hub.pushed == []
+
+
+@pytest.mark.parametrize("reply", [None, {"status": "SUCCESS", "data": {}},
+                                  {"status": "ERROR", "message": "offline"},
+                                  {"status": "ERROR", "payload": {"data": {
+                                      "status": "SUCCESS", "data": []}}}])
+async def test_invalid_appliance_reply_does_not_replace_inventory(reply):
+    hub = _Hub(gc={}, appliances_by_spoke={}, pools_by_appliance={})
+
+    async def request(sid, cmd, body, timeout=30.0):
+        return reply
+
+    hub.request_response = request
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert result["pull_errors"]
+    assert hub.pushed == []
+
+
+async def test_pool_error_does_not_replace_inventory():
+    hub = _Hub(
+        gc={}, appliances_by_spoke={
+            "truenas-1": [{"id": "nas1", "name": "nas-01", "host": "10.0.0.50",
+                           "tenant_id": "acme"}]},
+        pools_by_appliance={},
+    )
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    original_request = hub.request_response
+
+    async def request(sid, cmd, body, timeout=30.0):
+        if cmd == "TRUENAS_GET_POOLS":
+            return {"status": "ERROR", "message": "pool request timed out"}
+        return await original_request(sid, cmd, body, timeout=timeout)
+
+    hub.request_response = request
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert any("pool request timed out" in error for error in result["pull_errors"])
+    assert hub.pushed == []
+
+
+async def test_offline_bound_spoke_does_not_replace_partial_inventory():
+    hub = _Hub(
+        gc={"truenas_appliances": [
+            {"id": "nas1", "spoke_id": "storage-1"},
+            {"id": "nas2", "spoke_id": "storage-2"},
+        ]},
+        appliances_by_spoke={
+            "storage-2": [{"id": "nas2", "name": "nas-02", "tenant_id": "acme"}]},
+        pools_by_appliance={},
+        storage_spokes=("storage-2",),
+    )
+    hub.state._tenants = {"acme": {"name": "Acme", "netbox_tenant_slug": "acme"}}
+    result = await hub.run_truenas_discovery_sync_all()
+    assert result["status"] == "error"
+    assert result["pull_errors"]
+    assert hub.pushed == []
+
+
+def test_sync_all_route_reports_pull_errors(monkeypatch):
+    import importlib.util
+    import logging
+    import sys
+    import types
+    import uuid
+    from pathlib import Path
+
+    import access
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.testclient import TestClient
+
+    api = types.ModuleType("api")
+    api.HTTPException, api.Request, api.access, api.uuid = HTTPException, Request, access, uuid
+    api.logger = logging.getLogger("test")
+    api._hub_msg = lambda *args, **kwargs: None
+    api._unwrap_spoke = access.unwrap_spoke
+    monkeypatch.setitem(sys.modules, "api", api)
+    spec = importlib.util.spec_from_file_location(
+        "test_truenas_routes_isolated", Path(__file__).parents[1] / "src/routes/truenas.py")
+    routes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(routes)
+
+    class Hub:
+        async def run_truenas_discovery_sync_all(self):
+            return {"per_tenant": {"acme": {"status": "error", "errors": 0}},
+                    "pull_errors": ["storage spoke offline"]}
+
+    hub = Hub()
+    app = FastAPI()
+    app.state.hub = hub
+    ctx = types.SimpleNamespace(_session_user=lambda request: {"username": "admin"},
+                                _is_admin=lambda session: True,
+                                _is_tenant_admin=lambda session: False)
+    routes.register(app, hub, ctx)
+    response = TestClient(app).post("/setup/truenas-discovery-sync/run", json={})
+    assert response.status_code == 200
+    assert response.json()["summary"]["errors"] == 2
+    assert response.json()["pull_errors"] == ["storage spoke offline"]
 
 
 async def test_pull_maps_appliances_to_device_records_and_groups_by_tenant():

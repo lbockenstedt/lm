@@ -70,6 +70,15 @@ def _fake_modules(monkeypatch, tmp_path):
         return hub._console_dpa_guard
     monkeypatch.setattr(console_routes.console_dpa_guard, "guard_for", guard_for)
 
+    def fence_for(hub):
+        if not hasattr(hub, "_console_probe_fence"):
+            hub._console_probe_fence = console_routes.console_probe_fence.ConsoleProbeFence(
+                tmp_path / str(id(hub)) / "outbox.json")
+            hub._console_probe_fence.confirm_drain({})
+        return hub._console_probe_fence
+
+    monkeypatch.setattr(console_routes.console_probe_fence, "fence_for", fence_for)
+
 
 class _State:
     def __init__(self):
@@ -152,6 +161,28 @@ def test_empty_tenant_clears_override():
     assert r.status_code == 200, r.text
     assert app.state.hub.sent[-1][2] == {"port_id": "ttyUSB0", "tenant_id": "",
                                          "expected_owner_revision": "rev-1"}
+
+
+def test_tenant_assignment_waits_for_unsettled_console_probe():
+    app, client = _client(role="admin")
+    fence = console_routes.console_probe_fence.fence_for(app.state.hub)
+    fence.begin("console-1", "ttyUSB0", "rev-1", "t1", "netbox")
+    response = client.post("/api/console/tenant", json={"port_id": "ttyUSB0", "tenant_id": "shared"})
+    assert response.status_code == 503
+    assert "drain" in response.json()["detail"]
+    assert app.state.hub.sent == []
+
+
+def test_console_sync_status_reports_pending_writes_to_admin_only():
+    app, client = _client(role="admin")
+    app.state.hub.console_netbox_sync_status = lambda: []
+    fence = console_routes.console_probe_fence.fence_for(app.state.hub)
+    fence.begin("console-1", "ttyUSB0", "rev-1", "t1", "netbox")
+    response = client.get("/setup/console-netbox-sync/status")
+    assert response.status_code == 200
+    assert response.json()["write_fence"] == {"drained": True, "pending": 1}
+    _, tenant_client = _client(role="tenant_admin")
+    assert tenant_client.get("/setup/console-netbox-sync/status").status_code == 403
 
 
 def test_missing_or_pending_tenant_is_not_assigned():

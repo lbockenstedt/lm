@@ -780,6 +780,7 @@ def register(app, hub, ctx):
             data = await request.json()
         except Exception:
             data = {}
+        pull_errors = []
         # Optional single tenant to sync.
         target = (data or {}).get("tenant_id") if isinstance(data, dict) else None
         # One tenant: sync just that one.
@@ -789,13 +790,15 @@ def register(app, hub, ctx):
         else:
             agg = await hub.run_truenas_discovery_sync_all()
             results = list((agg.get("per_tenant") or {}).values())
+            pull_errors = agg.get("pull_errors") or []
         # Totals across all synced tenants.
         pushed = sum(int(r.get("pushed", 0)) for r in results)
-        errors = sum(int(r.get("errors", 0)) for r in results)
+        errors = sum(max(int(r.get("errors", 0)), int(r.get("status") == "error"))
+                     for r in results) + len(pull_errors)
         skipped = sum(int(r.get("skipped", 0)) for r in results)
         deleted = sum(int(r.get("deleted", 0)) for r in results)
         # Return per-tenant results plus a summary.
-        return {"results": results,
+        return {"results": results, "pull_errors": pull_errors,
                 "summary": {"pushed": pushed, "errors": errors, "skipped": skipped,
                             "deleted": deleted, "tenants": len(results)}}
 

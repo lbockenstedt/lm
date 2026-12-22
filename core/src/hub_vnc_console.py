@@ -655,7 +655,33 @@ class HubVncConsoleMixin:
         # NetBox spoke queues background feeds behind live UI reads, so give it
         # the same long wait as the other discovery feeds.
         try:
-            await self.request_response(netbox, "NETBOX_SYNC_DEVICES", payload, timeout=600.0)
+            import console_probe_fence
+            operation = await console_probe_fence.begin_probe(
+                self, spoke_id, data.get("port_id"), data.get("owner_revision"),
+                data.get("tenant_id") or "", ip, tenant_id, netbox)
+            if self.is_draining(netbox):
+                await console_probe_fence.settle_probe(self, operation)
+                raise ValueError("NetBox spoke is updating; sync was not sent")
+            reply = await self.request_response(netbox, "NETBOX_SYNC_DEVICES", payload, timeout=600.0)
+            if not isinstance(reply, dict):
+                raise ValueError("Invalid NetBox sync reply")
+            for envelope in (reply, reply.get("payload")):
+                if isinstance(envelope, dict) and str(envelope.get("status") or "").upper() not in ("", "SUCCESS"):
+                    raise ValueError(str(envelope.get("message") or "NetBox sync failed"))
+            inner = reply.get("payload")
+            result = inner.get("data") if isinstance(inner, dict) else reply
+            if not isinstance(result, dict) or str(result.get("status") or "").upper() != "SUCCESS":
+                message = result.get("message") if isinstance(result, dict) else None
+                raise ValueError(str(message or "Invalid NetBox sync result"))
+            errors = result.get("errors")
+            if not isinstance(errors, int) or isinstance(errors, bool) or errors < 0:
+                raise ValueError("Invalid NetBox sync error count")
+            if errors:
+                raise ValueError(f"{errors} NetBox device sync error(s)")
+            pushed = result.get("pushed")
+            if not isinstance(pushed, int) or isinstance(pushed, bool) or pushed < 1:
+                raise ValueError("NetBox did not confirm a synced device")
+            await console_probe_fence.settle_probe(self, operation)
             recent[key] = now
             logger.info("console probe: synced %s to NetBox (tenant %s)",
                         hostname or serial or mac or ip, tenant_id)

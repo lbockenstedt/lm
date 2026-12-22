@@ -1826,11 +1826,15 @@ async function loadConsoleNetboxStatus() {
     }
     const esc = escapeHtml;
     const rows = data.tenants || [];
+    const fence = data.write_fence;
+    const fenceNotice = fence && (!fence.drained || Number(fence.pending) > 0)
+        ? `<p class="text-xs text-amber-700">Console owner changes are paused: earlier NetBox writes require verification (${Number(fence.pending) || 0} pending).</p>`
+        : '';
     if (!rows.length) {
-        wrap.innerHTML = '<p class="text-xs text-slate-500 italic">No console syncs yet. A device is pushed the moment a Console spoke identifies it.</p>';
+        wrap.innerHTML = fenceNotice + '<p class="text-xs text-slate-500 italic">No console syncs yet. A device is pushed the moment a Console spoke identifies it.</p>';
         return;
     }
-    wrap.innerHTML = rows.map(t => {
+    wrap.innerHTML = fenceNotice + rows.map(t => {
         const st = String(t.status || '');
         const pill = st === 'success' ? 'bg-green-100 text-green-700'
             : st === 'error' ? 'bg-red-100 text-red-700'

@@ -1,5 +1,6 @@
 """Durable uncertainty tracking for Console-origin NetBox writes."""
 
+import asyncio
 import copy
 import json
 import uuid
@@ -72,6 +73,9 @@ class ConsoleProbeFence:
         if any(not isinstance(value, str) or (key != "owner_revision" and not value)
                for key, value in item.items()):
             raise ConsoleProbeFenceError("Console probe identity is incomplete")
+        if any(existing["console"] == console and existing["port"] == port
+               for existing in self._data["inflight"].values()):
+            raise ConsoleProbeFenceError("A previous Console probe for this port is unresolved")
         operation = uuid.uuid4().hex
         data = copy.deepcopy(self._data)
         data["inflight"][operation] = item
@@ -119,3 +123,82 @@ def fence_for(hub):
         fence = ConsoleProbeFence(guard.path.with_name("console-probe-outbox.json"))
         hub._console_probe_fence = fence
     return fence
+
+
+async def _durable_call(fn, *args):
+    """Wait for an already-started disk write even when its caller is cancelled."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        task.result()
+        raise
+
+
+async def begin_probe(hub, spoke, port, revision, claimed, ip, tenant, destination):
+    """Validate current port ownership and journal a send before it can start."""
+    import access
+    import console_dpa_guard
+    from console_return import _reply
+
+    if not all(isinstance(value, str) for value in (spoke, port, revision, claimed, ip, tenant, destination)):
+        raise ConsoleProbeFenceError("Console probe identity is invalid")
+    if not spoke or not port or not tenant or not destination:
+        raise ConsoleProbeFenceError("Console probe identity is incomplete")
+    guard = console_dpa_guard.guard_for(hub)
+    primary = getattr(hub, "_primary_key", None)
+    canonical = primary(spoke) if callable(primary) else spoke
+    async with guard.lock:
+        if guard.has_pending_console(canonical) or guard.deleting(tenant):
+            raise ConsoleProbeFenceError("Console tenant return is pending")
+        parent = hub.state.get_spoke_tenant(spoke)
+        inventory = _reply(await hub.request_response(spoke, "CONSOLE_RETURN_INVENTORY", {}, timeout=60.0))
+        ports = inventory.get("ports")
+        matches = [row for row in ports if isinstance(row, dict) and row.get("port_id") == port] \
+            if isinstance(ports, list) else []
+        if (len(matches) != 1 or not isinstance(matches[0].get("tenant_id"), str)
+                or matches[0].get("owner_revision") != revision
+                or not access.same_tenant(matches[0].get("tenant_id"), claimed)
+                or matches[0].get("device_ip") != ip
+                or matches[0].get("present") is not True
+                or matches[0].get("transitioning") is not False
+                or not access.same_tenant(parent, hub.state.get_spoke_tenant(spoke))):
+            raise ConsoleProbeFenceError("Console probe ownership is stale or unavailable")
+        authorized = await hub._authorized_probe_tenant(spoke, claimed, ip)
+        if (not access.same_tenant(authorized, tenant)
+                or not access.same_tenant(parent, hub.state.get_spoke_tenant(spoke))
+                or guard.has_pending_console(canonical) or guard.deleting(tenant)):
+            raise ConsoleProbeFenceError("Console probe ownership changed")
+        fence = await _durable_call(fence_for, hub)
+        operation = await _durable_call(fence.begin, canonical, port, revision, tenant, destination)
+        if (not access.same_tenant(parent, hub.state.get_spoke_tenant(spoke))
+                or guard.has_pending_console(canonical) or guard.deleting(tenant)):
+            await _durable_call(fence.settled, operation)
+            raise ConsoleProbeFenceError("Console probe ownership changed")
+        return operation
+
+
+async def settle_probe(hub, operation):
+    """Settle a conclusively completed send under the ownership lock."""
+    import console_dpa_guard
+
+    guard = console_dpa_guard.guard_for(hub)
+    async with guard.lock:
+        fence = await _durable_call(fence_for, hub)
+        await _durable_call(fence.settled, operation)
+
+
+async def probe_status(hub):
+    """Report unresolved sends without exposing them to non-administrators."""
+    import console_dpa_guard
+
+    guard = console_dpa_guard.guard_for(hub)
+    async with guard.lock:
+        fence = await _durable_call(fence_for, hub)
+        status = fence.status()
+        return {"drained": status["drained"], "pending": len(status["inflight"])}

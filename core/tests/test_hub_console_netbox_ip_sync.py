@@ -2,12 +2,25 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from hub_vnc_console import HubVncConsoleMixin
 
+
+@pytest.fixture(autouse=True)
+def isolate_probe_fence(monkeypatch):
+    """Keep these payload tests focused on NetBox sync and reply handling."""
+    import console_probe_fence
+
+    monkeypatch.setattr(console_probe_fence, "begin_probe", AsyncMock(return_value="operation"))
+    monkeypatch.setattr(console_probe_fence, "settle_probe", AsyncMock())
+
+
 class DummyHub(HubVncConsoleMixin):
     def __init__(self, state):
         self.state = state
     
     def get_spoke_by_type(self, spoke_type):
         pass
+
+    def is_draining(self, spoke_id):
+        return False
 
 @pytest.mark.asyncio
 async def test_handle_console_probe_syncs_ip_to_netbox():
@@ -22,7 +35,8 @@ async def test_handle_console_probe_syncs_ip_to_netbox():
     netbox = MagicMock()
     vnc_console.get_spoke_by_type = MagicMock(return_value=netbox)
     vnc_console._authorized_probe_tenant = AsyncMock(return_value="tenant-a")
-    vnc_console.request_response = AsyncMock()
+    vnc_console.request_response = AsyncMock(
+        return_value={"status": "SUCCESS", "pushed": 1, "errors": 0})
     vnc_console._record_console_sync_status = MagicMock()
 
     probe_data = {
@@ -60,9 +74,36 @@ def _probe_hub():
     hub._console_netbox_sync_enabled = MagicMock(return_value=True)
     hub.get_spoke_by_type = MagicMock(return_value=MagicMock())
     hub._authorized_probe_tenant = AsyncMock(return_value="tenant-a")
-    hub.request_response = AsyncMock()
+    hub.request_response = AsyncMock(
+        return_value={"status": "SUCCESS", "pushed": 1, "errors": 0})
     hub._record_console_sync_status = MagicMock()
     return hub
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,expected_calls", [
+    ({"payload": {"data": {"status": "SUCCESS", "pushed": 1, "errors": 0}}}, 1),
+    ({"status": "ERROR", "message": "Timed out waiting for spoke response"}, 2),
+    ({"payload": {"data": {"status": "ERROR", "message": "sync failed"}}}, 2),
+    ({"payload": {"data": {"status": "SUCCESS", "errors": 2}}}, 2),
+    ({"status": "ERROR", "payload": {"data": {"status": "SUCCESS"}}}, 2),
+    ({"status": "SUCCESS", "errors": "invalid"}, 2),
+    ({"status": "SUCCESS"}, 2),
+    ({"status": "SUCCESS", "errors": -1}, 2),
+    ({"status": "SUCCESS", "pushed": 0, "skipped": 1, "errors": 0}, 2),
+    ({"status": "SUCCESS", "pushed": 0, "skipped": 0, "errors": 0}, 2),
+    (None, 2),
+])
+async def test_console_probe_only_deduplicates_confirmed_success(reply, expected_calls):
+    hub = _probe_hub()
+    hub.request_response.return_value = reply
+    probe = {"vendor": "cisco", "identity": {"ip": "10.0.0.5", "hostname": "sw-1",
+                                             "serial": "S1"}}
+    await hub._handle_console_probe("spoke-1", probe)
+    await hub._handle_console_probe("spoke-1", probe)
+    assert hub.request_response.call_count == expected_calls
+    assert hub._record_console_sync_status.call_args.args[2] == (
+        "success" if expected_calls == 1 else "error")
 
 
 @pytest.mark.asyncio

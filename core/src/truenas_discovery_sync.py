@@ -6,11 +6,11 @@ to tenants by prefix containment, TrueNAS has **no neighbor topology** — the
 appliances themselves are the inventory. So each cycle the hub pulls the
 appliance fleet + a light pool summary from every connected ``storage`` spoke,
 maps each appliance to a NetBox ``dcim.device`` record (tenant-tagged, the
-appliance's own ``tenant_id`` from its config record — no prefix attribution
+appliance's ``tenant_id`` from the hub config record — no prefix attribution
 needed), and pushes per-tenant to the netbox (IPAM) spoke via
 ``NETBOX_SYNC_DEVICES`` with ``source="TrueNAS"`` so the netbox sink tags the
 records truenas-owned (and replace-deletes only truenas-owned records, never
-touching nw/opnsense-discovered ones). The appliance is the source of truth:
+touching nw/opnsense-discovered ones). The hub configuration is authoritative:
 each sync is authoritative for the tenant (``replace=True`` → the sink
 overwrites that tenant's truenas-discovered-device set to match, deleting
 stale records).
@@ -50,15 +50,29 @@ from sync_loop import next_schedule_delay, run_sync_loop  # sibling leaf
 logger = logging.getLogger("Hub")
 
 
+def _truenas_reply(result):
+    """Unwrap only a successful appliance or pool response."""
+    if not isinstance(result, dict):
+        raise ValueError("invalid spoke reply")
+    for envelope in (result, result.get("payload")):
+        if isinstance(envelope, dict) and str(envelope.get("status") or "").upper() not in ("", "SUCCESS"):
+            raise ValueError(str(envelope.get("message") or "spoke command failed"))
+    data = unwrap_spoke(result)
+    if not isinstance(data, dict) or str(data.get("status") or "").upper() != "SUCCESS":
+        raise ValueError(str(data.get("message") or "invalid spoke result")
+                         if isinstance(data, dict) else "invalid spoke result")
+    return data
+
+
 class TruenasDiscoverySyncMixin:
     """Pulls the appliance fleet + a light pool summary from every connected
     ``storage`` spoke, maps each appliance to a NetBox ``dcim.device`` record
-    (tenant-tagged by the appliance's own ``tenant_id``), and pushes the
+    (tenant-tagged by the hub configuration), and pushes the
     per-tenant appliance set to the netbox (IPAM) spoke via
     ``NETBOX_SYNC_DEVICES`` so NetBox DCIM devices mirror the TrueNAS fleet —
     tenant-tagged, with product/version/health/pool-count custom fields. The
     truenas source is selectable via ``source`` (default "truenas"); the
-    appliances are the source of truth: each sync is authoritative for the
+    hub configuration is authoritative: each sync is authoritative for the
     tenant (``replace=True`` → the sink overwrites that tenant's
     truenas-discovered-device set to match, deleting stale records). The netbox
     write handler lives in the external netbox spoke repo. Best-effort: never
@@ -136,8 +150,20 @@ class TruenasDiscoverySyncMixin:
         spokes = self._truenas_spokes()
         records: List[Dict[str, Any]] = []
         errors: List[str] = []
+        configured = self.state.system_state.get("global_config", {}).get("truenas_appliances", [])
+        if not isinstance(configured, list) or any(
+                not isinstance(a, dict) or not a.get("id") for a in configured):
+            return records, ["Invalid configured appliance inventory"]
+        configured = [{k: a.get(k) for k in ("id", "spoke_id", "tenant_id", "name", "host")}
+                      for a in configured]
+        configured_by_id = {str(a["id"]): a for a in configured}
+        if len(configured_by_id) != len(configured):
+            return records, ["Duplicate configured appliance identity"]
+        configured_ids = set(configured_by_id)
         # No spokes: nothing to pull.
         if not spokes:
+            if configured_ids:
+                errors.append("No storage spokes connected for configured appliances")
             return records, errors
         # Commands for listing appliances and pools.
         list_cmd = se.get("appliances_command", "TRUENAS_LIST_APPLIANCES")
@@ -154,34 +180,57 @@ class TruenasDiscoverySyncMixin:
                 # List the appliances, within the concurrency limit.
                 async with fetch_sem:
                     r = await self.request_response(sid, list_cmd, {}, timeout=30.0)
-                # Spoke error: record it and stop.
-                d = unwrap_spoke(r) if isinstance(r, dict) else {}
-                if isinstance(d, dict) and d.get("status") == "ERROR":
-                    errors.append(f"{list_cmd}({sid}): {d.get('message', 'error')}")
+                # An incomplete listing must never drive a replacement sync.
+                d = _truenas_reply(r)
+                if (not isinstance(d, dict) or str(d.get("status") or "").upper() != "SUCCESS"
+                        or not isinstance(d.get("data"), list)):
+                    message = d.get("message") if isinstance(d, dict) else None
+                    errors.append(f"{list_cmd}({sid}): {message or 'invalid appliance list'}")
                     return
                 # Process each appliance dict.
-                apps = (d.get("data") if isinstance(d, dict) else None) or []
+                apps = d["data"]
+                primary_key = getattr(self, "_primary_key", str)
+                expected = {str(a["id"]) for a in configured
+                            if isinstance(a, dict) and a.get("id") and a.get("spoke_id")
+                            and primary_key(a["spoke_id"]) == primary_key(sid)}
+                if not expected:
+                    expected = {str(a["id"]) for a in configured
+                                if isinstance(a, dict) and a.get("id")
+                                and not a.get("spoke_id")}
+                found = {str(a["id"]) for a in apps if isinstance(a, dict) and a.get("id")}
+                if (any(not isinstance(a, dict) or not a.get("id") for a in apps)
+                        or len(found) != len(apps) or expected != found):
+                    errors.append(f"{list_cmd}({sid}): incomplete appliance list")
+                    return
                 for app in apps or []:
-                    if not isinstance(app, dict):
-                        continue
-                    # Copy it and tag it with its spoke.
+                    # The spoke supplies observations, not the configured identity or owner.
                     app = dict(app)
+                    configured_app = configured_by_id[str(app["id"])]
+                    if any(not isinstance(configured_app[key], str) or not configured_app[key].strip()
+                           for key in ("name", "host")):
+                        errors.append(f"{list_cmd}({sid}): configured appliance lacks name or host")
+                        return
+                    app.update({key: configured_app[key] for key in ("tenant_id", "name", "host")})
                     app["_spoke_id"] = sid
                     # Light pool summary for the custom-field stamp + count.
                     pools: List[Dict[str, Any]] = []
-                    # Fetch its pools; a failure is recorded but the appliance is kept.
+                    # A failed pool pull makes the snapshot incomplete.
                     try:
                         async with fetch_sem:
                             pr = await self.request_response(
                                 sid, pools_cmd, {"appliance_id": app.get("id")},
                                 timeout=30.0)
-                        pd = unwrap_spoke(pr) if isinstance(pr, dict) else {}
-                        if isinstance(pd, dict) and pd.get("status") != "ERROR":
-                            pp = pd.get("data")
-                            if isinstance(pp, list):
-                                pools = pp
+                        pd = _truenas_reply(pr)
+                        if (not isinstance(pd, dict) or str(pd.get("status") or "").upper() != "SUCCESS"
+                                or not isinstance(pd.get("data"), list)):
+                            message = pd.get("message") if isinstance(pd, dict) else None
+                            errors.append(f"{pools_cmd}({app.get('name') or app.get('id')}@{sid}): "
+                                          f"{message or 'invalid pool list'}")
+                            continue
+                        pools = pd["data"]
                     except Exception as e:  # noqa: BLE001 — one appliance's pool fetch must not sink the fleet
                         errors.append(f"{pools_cmd}({app.get('name') or app.get('id')}@{sid}): {e}")
+                        continue
                     # Pool list and count, then add the record.
                     app["_pools"] = pools
                     app["_n_pools"] = len(pools) if isinstance(pools, list) else 0
@@ -191,7 +240,35 @@ class TruenasDiscoverySyncMixin:
                 errors.append(f"{list_cmd}({sid}): {e}")
 
         # Fetch from all spokes in parallel.
-        await asyncio.gather(*(_fetch(sid) for sid in spokes), return_exceptions=True)
+        await asyncio.gather(*(_fetch(sid) for sid in spokes))
+        # Unbound appliances may be observed by multiple spokes; reject conflicting
+        # hardware identities and otherwise choose a deterministic observation.
+        unique = {}
+        for app in sorted(records, key=lambda a: str(a["_spoke_id"])):
+            aid = str(app["id"])
+            info = app.get("info") if isinstance(app.get("info"), dict) else {}
+            identity = tuple(str(next((info.get(k) for k in keys if info.get(k)), "")).strip().casefold()
+                             for keys in (("system_serial", "serial", "system_serial_number"),
+                                          ("system_product", "model")))
+            if aid in unique:
+                previous, prior_identity = unique[aid]
+                if any(a and b and a != b for a, b in zip(identity, prior_identity)):
+                    errors.append("Conflicting hardware identity for configured appliance")
+                    continue
+                selected = (app if sum(bool(part) for part in identity)
+                            > sum(bool(part) for part in prior_identity) else previous)
+                unique[aid] = (selected, tuple(a or b for a, b in zip(prior_identity, identity)))
+            else:
+                unique[aid] = (app, identity)
+        records = [item[0] for item in unique.values()]
+        missing = configured_ids - set(unique)
+        if missing:
+            errors.append(f"Configured appliances not returned: {', '.join(sorted(missing))}")
+        current = self.state.system_state.get("global_config", {}).get("truenas_appliances", [])
+        if (not isinstance(current, list) or any(not isinstance(a, dict) for a in current)
+                or [{k: a.get(k) for k in ("id", "spoke_id", "tenant_id", "name", "host")}
+                    for a in current] != configured):
+            errors.append("Configured appliance inventory changed during pull")
         return records, errors
 
     def _truenas_device_record(self, app: Dict[str, Any]) -> Dict[str, Any]:
@@ -278,16 +355,23 @@ class TruenasDiscoverySyncMixin:
             rr = await self.request_response(netbox, self._TRUENAS_DISCOVERY_PUSH_COMMAND,
                                              payload, timeout=600.0)
             # Unwrap the reply and read its counters.
-            rd = unwrap_spoke(rr) if isinstance(rr, dict) else {}
-            rstatus = str((rd or {}).get("status") or "").upper()
-            pushed = int((rd or {}).get("pushed", len(devices)) or 0)
-            errors = int((rd or {}).get("errors", 0) or 0)
-            skipped = int((rd or {}).get("skipped", 0) or 0)
-            deleted = int((rd or {}).get("deleted", 0) or 0)
-            message = (rd or {}).get("message", "")
-            rstate = "success" if rstatus != "ERROR" else "error"
+            if not isinstance(rr, dict):
+                raise ValueError("Invalid NetBox sync reply")
+            for envelope in (rr, rr.get("payload")):
+                if isinstance(envelope, dict) and str(envelope.get("status") or "").upper() not in ("", "SUCCESS"):
+                    raise ValueError(str(envelope.get("message") or "NetBox sync failed"))
+            rd = unwrap_spoke(rr)
+            if not isinstance(rd, dict) or str(rd.get("status") or "").upper() != "SUCCESS":
+                raise ValueError(str(rd.get("message") or "Invalid NetBox sync result")
+                                 if isinstance(rd, dict) else "Invalid NetBox sync result")
+            if any(type(rd.get(key)) is not int or rd[key] < 0
+                   for key in ("pushed", "errors", "skipped", "deleted")):
+                raise ValueError("Invalid NetBox sync counters")
+            pushed, errors, skipped, deleted = (rd[k] for k in ("pushed", "errors", "skipped", "deleted"))
+            message = str(rd.get("message") or "")
+            rstate = "success" if not errors and not skipped and pushed >= len(devices) else "error"
             # Errors go to the error-log feed; a clean run logs at info.
-            if errors > 0 or rstatus == "ERROR":
+            if rstate == "error":
                 logger.warning("[sync-error] truenas-discovery tenant=%s(%s) status=%s "
                                "sent=%d pushed=%d skipped=%d deleted=%d errors=%d — %s",
                                tenant_id, tenant_name, rstate, len(devices),
@@ -302,7 +386,7 @@ class TruenasDiscoverySyncMixin:
                       "pushed": pushed, "errors": errors, "skipped": skipped,
                       "deleted": deleted,
                       "message": message or (f"{len(devices)} device(s) sent"
-                                              if rstatus != "ERROR" else "NetBox error")}
+                                              if rstate == "success" else "NetBox sync incomplete")}
         # Exception: log it and record an error.
         except Exception as e:
             logger.warning("[sync-error] truenas-discovery tenant=%s push failed: %s",
@@ -331,9 +415,29 @@ class TruenasDiscoverySyncMixin:
                     "discovered_total": 0, "message": "tenant id names no single tenant"}
         # Pull everything, keep this tenant's devices (grouped as the full
         # cycle groups them, so both push the same set), and push them.
-        records, _errors = await self._truenas_pull_appliances()
+        records, pull_errors = await self._truenas_pull_appliances()
+        if pull_errors:
+            now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tenant_name = (self.state.get_tenant(key) or {}).get("name") or key
+            status = {"tenant_id": key, "tenant_name": tenant_name, "last_sync_ts": now,
+                      "status": "error", "pushed": 0,
+                      "errors": len(pull_errors), "skipped": 0, "deleted": 0,
+                      "discovered_total": len(records),
+                      "message": f"appliance pull failed; sync skipped: {'; '.join(pull_errors)}"}
+            logger.warning("[sync-error] truenas-discovery tenant=%s: %s", key, status["message"])
+            await self.simulations_store.set_truenas_discovery_sync_status(key, status)
+            return status
         devices = [self._truenas_device_record(a) for a in records
                    if push_tenant_key(self, a.get("tenant_id")) == key]
+        if not devices:
+            now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tenant_name = (self.state.get_tenant(key) or {}).get("name") or key
+            status = {"tenant_id": key, "tenant_name": tenant_name, "last_sync_ts": now,
+                      "status": "skipped", "pushed": 0, "errors": 0, "skipped": 0,
+                      "deleted": 0, "discovered_total": 0,
+                      "message": "no appliances observed; inventory left unchanged"}
+            await self.simulations_store.set_truenas_discovery_sync_status(key, status)
+            return status
         return await self._truenas_push_tenant(key, devices)
 
     async def run_truenas_discovery_sync_all(self) -> Dict[str, Any]:
@@ -343,6 +447,11 @@ class TruenasDiscoverySyncMixin:
         tenant-authoritative). Best-effort: never raises."""
         # Pull all appliances.
         records, pull_errors = await self._truenas_pull_appliances()
+        if pull_errors:
+            logger.warning("[sync-error] truenas-discovery pull failed; sync skipped: %s",
+                           "; ".join(pull_errors))
+            return {"tenants": [], "discovered_total": len(records), "pushed_tenants": 0,
+                    "per_tenant": {}, "pull_errors": pull_errors, "status": "error"}
         # Group by the tenant each tag names (access.push_tenant_key); drop
         # unattributed appliances and tags that name several tenants.
         buckets: Dict[str, List[Dict[str, Any]]] = {}

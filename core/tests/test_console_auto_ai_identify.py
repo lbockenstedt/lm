@@ -27,6 +27,9 @@ class _Hub(HubVncConsoleMixin):
     def get_spoke_by_type(self, t):
         return "netbox-1" if t == "ipam" else None
 
+    def is_draining(self, spoke_id):
+        return False
+
     class _State:
         def get_spoke_tenant(self, sid):
             return "acme"
@@ -38,7 +41,7 @@ class _Hub(HubVncConsoleMixin):
 
     async def request_response(self, sid, cmd, payload, timeout=60.0):
         self.synced.append((cmd, payload))
-        return {}
+        return {"status": "SUCCESS", "pushed": 1, "errors": 0}
 
 
 def _run(coro):
@@ -52,8 +55,19 @@ def _run(coro):
 
 @pytest.fixture(autouse=True)
 def _stub_llm(monkeypatch):
+    import console_probe_fence
+
     monkeypatch.setattr(llm, "hub_llm_identify_enabled", lambda hub: True)
     monkeypatch.setattr(llm, "find_ab", lambda hub: "ab-1")
+
+    async def _begin(*args):
+        return "operation"
+
+    async def _settle(*args):
+        return None
+
+    monkeypatch.setattr(console_probe_fence, "begin_probe", _begin)
+    monkeypatch.setattr(console_probe_fence, "settle_probe", _settle)
 
     async def _fake_orchestrate(hub, agent, sid, port_id, **kwargs):
         hub.orchestrated.append((agent, sid, port_id))

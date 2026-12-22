@@ -7,6 +7,7 @@ import os
 # Wall-clock timestamps for sessions and caches.
 import time
 import console_dpa_guard
+import console_probe_fence
 
 # Shared Hub helpers: websocket types, tenant access rules and common stdlib modules.
 from api import (
@@ -1658,7 +1659,12 @@ def register(app, hub, ctx):
             "message": r.get("message", ""),
             "last_sync_ts": r.get("last_sync_ts"),
         } for r in rows]
-        return {"tenants": tenants}
+        try:
+            write_fence = await console_probe_fence.probe_status(hub)
+        except (console_dpa_guard.ConsoleDpaGuardError, console_probe_fence.ConsoleProbeFenceError) as exc:
+            logger.warning("Console probe write fence unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"tenants": tenants, "write_fence": write_fence}
 
     # Change a port's settings or alias.
     @app.post("/api/console/settings")
@@ -1943,6 +1949,9 @@ def register(app, hub, ctx):
                 guard = console_dpa_guard.guard_for(app.state.hub)
                 async with guard.lock:
                     return await operation(guard)
+            except console_probe_fence.ConsoleProbeFenceError as exc:
+                logger.warning("Console probe write fence blocked owner change: %s", exc)
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             except (console_dpa_guard.ConsoleDpaGuardError, OSError) as exc:
                 logger.error("Shared DPA ownership guard failed: %s", exc)
                 raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
@@ -2416,6 +2425,8 @@ def register(app, hub, ctx):
         if not _is_admin(sess):
             raise HTTPException(status_code=403, detail="admin only")
         hub = app.state.hub
+        fence = await asyncio.to_thread(console_probe_fence.fence_for, hub)
+        fence.require_drained()
         # Read the JSON body (defaulting to {}); spoke and port are required.
         try:
             body = await request.json()
