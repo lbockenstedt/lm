@@ -60,6 +60,30 @@ def _runner_response(rows):
     return {"ok": True, "rc": 0, "stdout": json.dumps(rows)}
 
 
+def _runner_failure(stderr="command failed"):
+    """Build a failed RUN_COMMAND process-result shape (ok=False, nonzero rc)."""
+    return {"ok": False, "rc": 1, "stderr": stderr}
+
+
+# ── _agent_response_error ─────────────────────────────────────────────────
+
+def test_agent_response_error_detects_direct_runner_failure():
+    """A direct RUN_COMMAND failure envelope (ok=False, rc, stderr) is an error."""
+    err = agg._agent_response_error(_runner_failure("boom"))
+    assert err == "boom"
+
+
+def test_agent_response_error_detects_nested_runner_failure():
+    """A runner failure under ``payload.data`` is an error, not an empty result."""
+    err = agg._agent_response_error({"payload": {"data": _runner_failure("boom")}})
+    assert err == "boom"
+
+
+def test_agent_response_error_ignores_plain_data_dict_without_runner_fields():
+    """An arbitrary data dict without runner fields is not a runner error."""
+    assert agg._agent_response_error({"data": {"nodes": []}}) is None
+
+
 # ── get_node_stats ────────────────────────────────────────────────────────
 
 def test_get_node_stats_telemetry_cache_hit_no_run_command():
@@ -253,6 +277,17 @@ def test_get_node_stats_payload_error_with_data_is_not_empty_success():
     assert "incomplete" in result["message"]
 
 
+def test_get_node_stats_reports_total_runner_failure():
+    """A total RUN_COMMAND failure (ok=False) is not a healthy empty node roster."""
+    cp = _ScriptedCP(
+        {"agent-1": [_runner_failure("pvesh error")]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
 def test_get_node_stats_uses_saved_rows_when_live_agent_fails():
     """A failed live query may serve its saved inventory, but only as stale."""
     cp = _ScriptedCP(
@@ -364,6 +399,17 @@ def test_list_vms_payload_error_with_data_is_not_empty_success():
     assert "incomplete" in result["message"]
 
 
+def test_list_vms_reports_total_runner_failure():
+    """A total RUN_COMMAND failure (ok=False) is not a healthy empty VM list."""
+    cp = _ScriptedCP(
+        {"agent-1": [_runner_failure("pvesh error")]},
+        {"agent-1": {"cluster_name": "clusterA"}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "ERROR"
+    assert "incomplete" in result["message"]
+
+
 def test_list_vms_uses_saved_rows_when_live_agent_fails():
     """A failed live query may serve its saved VMs, but only as stale."""
     cp = _ScriptedCP(
@@ -466,6 +512,46 @@ def test_get_node_stats_mixed_empty_success_and_failure_is_partial_not_error():
     assert "stale" not in result
 
 
+def test_get_node_stats_mixed_empty_success_and_runner_failure_is_partial():
+    """A healthy empty agent beside a RUN_COMMAND runner failure is partial,
+    not ERROR — the runner failure must be counted as a failed agent."""
+    cp = _ScriptedCP(
+        {
+            "failed": [_runner_failure("pvesh error")],
+            "empty": [_runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "nodes": [{"node": "old-empty-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["nodes"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_get_node_stats_mixed_empty_success_and_nested_runner_failure_is_partial():
+    """A runner failure under ``payload.data`` is also a failed agent: partial,
+    not ERROR and not a healthy empty inventory."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"payload": {"data": _runner_failure("pvesh error")}}],
+            "empty": [_runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "nodes": [{"node": "old-empty-node"}]}},
+    )
+    result = _run(agg.get_node_stats(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["nodes"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
 def test_list_vms_mixed_empty_success_and_failure_is_partial_not_error():
     """A healthy empty VM list plus a failed agent is a partial live answer.
 
@@ -473,6 +559,46 @@ def test_list_vms_mixed_empty_success_and_failure_is_partial_not_error():
     cp = _ScriptedCP(
         {
             "failed": [{"status": "ERROR", "message": "agent unavailable"}],
+            "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "vms": [{"vmid": 202, "node": "pve2"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["vms"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_list_vms_mixed_empty_success_and_runner_failure_is_partial():
+    """A healthy empty VM list beside a RUN_COMMAND runner failure is partial,
+    not ERROR — the runner failure must be counted as a failed agent."""
+    cp = _ScriptedCP(
+        {
+            "failed": [_runner_failure("pvesh error")],
+            "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
+        },
+        {"failed": {"cluster_name": "failed-cluster"},
+         "empty": {"cluster_name": "empty-cluster"}},
+        {"empty": {"cluster_name": "empty-cluster",
+                   "vms": [{"vmid": 202, "node": "pve2"}]}},
+    )
+    result = _run(agg.list_vms(cp, {}))
+    assert result["status"] == "SUCCESS"
+    assert result["vms"] == []
+    assert result["partial"] is True
+    assert "stale" not in result
+
+
+def test_list_vms_mixed_empty_success_and_nested_runner_failure_is_partial():
+    """A runner failure under ``payload.data`` is also a failed agent: partial,
+    not ERROR and not a healthy empty VM inventory."""
+    cp = _ScriptedCP(
+        {
+            "failed": [{"payload": {"data": _runner_failure("pvesh error")}}],
             "empty": [_runner_response([]), _runner_response([]), _runner_response([])],
         },
         {"failed": {"cluster_name": "failed-cluster"},

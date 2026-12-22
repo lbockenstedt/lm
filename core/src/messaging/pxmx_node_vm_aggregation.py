@@ -34,7 +34,12 @@ logger = logging.getLogger(__name__)
 
 
 def _agent_response_error(response: Any) -> Optional[str]:
-    """Return the error message from a failed agent command envelope."""
+    """Return the error message from a failed agent command envelope.
+
+    Detects status failure envelopes (``status: ERROR/FAILED/FAILURE``) and,
+    when the envelope recognizably carries runner fields (``ok``/``rc``), a
+    failed ``RUN_COMMAND`` process result — which must not be misclassified
+    as a healthy empty inventory."""
     # Check both the response and its common nested data envelopes.
     envelopes = [response]
     if isinstance(response, dict):
@@ -56,6 +61,14 @@ def _agent_response_error(response: Any) -> Optional[str]:
         status = str(envelope.get("status") or "").upper()
         if status in {"ERROR", "FAILED", "FAILURE"}:
             return str(envelope.get("message") or envelope.get("error") or status.lower())
+        # A normal RUN_COMMAND process-result shape (``{ok, rc, stdout, stderr}``)
+        # can be returned directly or under ``payload.data``. A failed run is
+        # NOT a healthy empty inventory, so treat it as an error. Only when the
+        # envelope recognizably carries runner fields (``ok`` or ``rc``) — an
+        # arbitrary status/data response dict without them is not a runner result.
+        if "ok" in envelope or "rc" in envelope:
+            if not pve_cmd_builder.runner_ok(envelope):
+                return pve_cmd_builder.runner_err(envelope)
     return None
 
 
