@@ -108,9 +108,10 @@ async def _node_stats_from_agent(cp, agent_id: str) -> Dict[str, Any]:
     /cluster/resources`` (type==node) → one first-node ``/status`` for the
     cluster-wide pveversion; fallback ``pvesh get /nodes`` → per-node
     ``/status``. The ``cluster`` field is stamped from ``connected_agents``
-    (the Agent used ``self.cluster_name``). On a total agent failure returns
-    ``{nodes:[], error}`` (the Agent's outer-try shape); a pvesh error alone
-    yields empty nodes (read-only, non-fatal), matching the Agent.
+    (the Agent used ``self.cluster_name``). Failed commands return
+    ``{status: ERROR, message}``; valid empty results return an empty node list.
+    Per-node status failures in the fallback retain their node rows and mark
+    the inventory partial.
     """
     # Cluster name for this agent (defaults to the agent id).
     info = (cp.connected_agents or {}).get(agent_id, {}) if cp else {}
@@ -184,8 +185,8 @@ async def get_node_stats(cp, data: Dict[str, Any]) -> Dict[str, Any]:
     if agent_id:
         # Multi-round-trip: build pvesh commands + send RUN_COMMAND to the
         # dumb Agent, orchestrating the parse/merge the Agent's
-        # get_node_stats used to do. Returns the Agent's shape ({nodes,
-        # cluster}) verbatim so the hub sees the same contract.
+        # get_node_stats used to do. Preserve successful Agent-shaped replies
+        # and surface command failures as an ERROR envelope.
         return await _node_stats_from_agent(cp, agent_id)
 
     # Aggregate from all agents via telemetry cache (avoid hammering PVE API).
