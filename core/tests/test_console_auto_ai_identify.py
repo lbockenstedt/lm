@@ -38,7 +38,7 @@ class _Hub(HubVncConsoleMixin):
 
     async def request_response(self, sid, cmd, payload, timeout=60.0):
         self.synced.append((cmd, payload))
-        return {}
+        return {"status": "SUCCESS", "pushed": 1, "errors": 0}
 
 
 def _run(coro):

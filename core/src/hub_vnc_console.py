@@ -22,7 +22,7 @@ from device_specs import get_spec as get_device_spec
 # Named logger shared by all console-related messages.
 logger = logging.getLogger("Console")
 
-# How long an identical console-probe NetBox push is skipped after a success.
+# How long an identical console-probe NetBox push is skipped after a reply.
 _CONSOLE_RESYNC_S = 3600.0
 
 # Words a console prompt parser can mistake for a hostname.
@@ -630,7 +630,7 @@ class HubVncConsoleMixin:
             "defaults": cfg.get("defaults", {}) or {},
         }
         # Console spokes re-probe the same ports all day. A device already
-        # synced with this exact record is skipped for an hour: each push is a
+        # sent with this exact record is skipped for an hour: each push is a
         # paced background feed on the NetBox spoke, and repeats only crowd it.
         key = json.dumps(payload, sort_keys=True, default=str)
         recent = self.__dict__.setdefault("_console_synced", {})
@@ -643,8 +643,21 @@ class HubVncConsoleMixin:
         # NetBox spoke queues background feeds behind live UI reads, so give it
         # the same long wait as the other discovery feeds.
         try:
-            await self.request_response(netbox, "NETBOX_SYNC_DEVICES", payload, timeout=600.0)
+            reply = await self.request_response(netbox, "NETBOX_SYNC_DEVICES", payload, timeout=600.0)
             recent[key] = now
+            from access import unwrap_spoke
+            envelope = reply.get("payload") if isinstance(reply, dict) else None
+            result = unwrap_spoke(reply)
+            if (not isinstance(reply, dict)
+                    or ("payload" in reply and
+                        (not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict)))
+                    or any(str(part.get("status") or "").upper() not in ("", "SUCCESS")
+                           for part in (reply, envelope) if isinstance(part, dict))
+                    or not isinstance(result, dict)
+                    or str(result.get("status") or "").upper() != "SUCCESS"
+                    or type(result.get("errors")) is not int or result["errors"] != 0
+                    or type(result.get("pushed")) is not int or result["pushed"] < 1):
+                raise ValueError("NetBox did not confirm the device sync")
             logger.info("console probe: synced %s to NetBox (tenant %s)",
                         hostname or serial or mac or ip, tenant_id)
             self._record_console_sync_status(

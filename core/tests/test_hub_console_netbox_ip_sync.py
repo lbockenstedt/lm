@@ -22,7 +22,8 @@ async def test_handle_console_probe_syncs_ip_to_netbox():
     netbox = MagicMock()
     vnc_console.get_spoke_by_type = MagicMock(return_value=netbox)
     vnc_console._authorized_probe_tenant = AsyncMock(return_value="tenant-a")
-    vnc_console.request_response = AsyncMock()
+    vnc_console.request_response = AsyncMock(
+        return_value={"status": "SUCCESS", "pushed": 1, "errors": 0})
     vnc_console._record_console_sync_status = MagicMock()
 
     probe_data = {
@@ -60,9 +61,45 @@ def _probe_hub():
     hub._console_netbox_sync_enabled = MagicMock(return_value=True)
     hub.get_spoke_by_type = MagicMock(return_value=MagicMock())
     hub._authorized_probe_tenant = AsyncMock(return_value="tenant-a")
-    hub.request_response = AsyncMock()
+    hub.request_response = AsyncMock(
+        return_value={"status": "SUCCESS", "pushed": 1, "errors": 0})
     hub._record_console_sync_status = MagicMock()
     return hub
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply,expected", [
+    ({"status": "SUCCESS", "pushed": 1, "errors": 0}, "success"),
+    ({"payload": {"data": {"status": "SUCCESS", "pushed": 1, "errors": 0}}}, "success"),
+    ({"status": "ERROR", "message": "failed"}, "error"),
+    ({"status": "ERROR", "payload": {"data": {"status": "SUCCESS", "pushed": 1, "errors": 0}}}, "error"),
+    ({"payload": {"status": "ERROR", "data": {"status": "SUCCESS", "pushed": 1, "errors": 0}}}, "error"),
+    ({"status": "SUCCESS", "pushed": 1, "errors": 0, "payload": None}, "error"),
+    ({"status": "SUCCESS", "pushed": 1, "errors": 0, "payload": {"data": None}}, "error"),
+    ({"payload": {"data": {"status": "SUCCESS", "pushed": 1, "errors": 1}}}, "error"),
+    ({"status": "SUCCESS", "pushed": 0, "errors": 0}, "error"),
+    ({"status": "SUCCESS", "pushed": 1, "errors": False}, "error"),
+    (None, "error"),
+])
+async def test_console_probe_reports_only_confirmed_sync_without_changing_retry(reply, expected):
+    hub = _probe_hub()
+    hub.request_response.return_value = reply
+    probe = {"vendor": "cisco", "identity": {"ip": "10.0.0.5", "hostname": "sw-1"}}
+    await hub._handle_console_probe("spoke-1", probe)
+    assert hub._record_console_sync_status.call_args.args[2] == expected
+    await hub._handle_console_probe("spoke-1", probe)
+    assert hub.request_response.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_console_probe_request_exception_retains_existing_retry_behavior():
+    hub = _probe_hub()
+    hub.request_response.side_effect = TimeoutError("timeout")
+    probe = {"vendor": "cisco", "identity": {"ip": "10.0.0.5", "hostname": "sw-1"}}
+    await hub._handle_console_probe("spoke-1", probe)
+    await hub._handle_console_probe("spoke-1", probe)
+    assert hub.request_response.call_count == 2
+    assert hub._record_console_sync_status.call_args.args[2] == "error"
 
 
 @pytest.mark.asyncio
