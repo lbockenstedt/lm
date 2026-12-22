@@ -200,6 +200,18 @@ def test_scoped_dpa_blocks_identity_migration_and_preserves_alias(tmp_path):
     assert hub.spoke_id_alias["console-name"] == "console-guid"
 
 
+def test_console_return_reservation_blocks_alias_migration(tmp_path):
+    """A reserved canonical console cannot be rekeyed through its alias."""
+    import console_dpa_guard
+    hub = _ReconcileHub(_fresh_state(tmp_path), _make_km())
+    hub.spoke_id_alias["console-name"] = "console-guid"
+    guard = console_dpa_guard.guard_for(hub)
+    guard.reserve_deletion("tenant-a", ["console-guid"])
+    with pytest.raises(ValueError, match="Revoke shared DPA"):
+        hub._migrate_spoke_identity("console-name", "new-guid")
+    guard.release_deletion("tenant-a")
+
+
 def test_scoped_dpa_console_reconnects_until_ownership_is_revoked(tmp_path):
     """The deferred guid arm must not strand the console needed for recovery."""
     import console_dpa_guard

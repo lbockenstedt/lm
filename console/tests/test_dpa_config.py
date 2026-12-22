@@ -182,6 +182,41 @@ def test_scoped_return_to_pool_is_durable_and_fences_other_mutations(tmp_path):
         store.prepare_return(generation, "shared", "operation-2", {})
 
 
+def test_scoped_return_accepts_a_pool_bound_subnet_port(tmp_path):
+    """A subnet-visible port can already use the parent pool's DPA credential."""
+    store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")
+    ref = {"bucket": "__admin__", "name": "pool"}
+    generation = store.quarantine(None)
+    generation = store.configure_pool(generation, "shared", ref, "pool-password")
+    generation = store.quarantine(generation)
+    generation = store.bind(generation, "p1", "hardware-a", "shared", ref, "pool-password")
+    plan = {"p1": {"hardware": "hardware-a", "before": "old", "after": "new",
+                   "owner": "shared", "device_ip": "192.0.2.1"}}
+    generation = store.prepare_return(generation, "tenant-a", "operation-1", plan)
+    store.finish_return(generation, "operation-1")
+    assert store.snapshot()["bindings"]["p1"]["tenant"] == "shared"
+
+
+def test_unscoped_return_journal_survives_restart_and_rejects_bad_receipts(tmp_path):
+    """Keep the pending fence and exact operation after a process restart."""
+    path = tmp_path / "returns.json"
+    plan = {"p1": {"hardware": "hardware-a", "before": "old", "after": "new",
+                   "owner": "tenant-a", "device_ip": ""}}
+    journal = dpa_scoped.PortReturnJournal(path)
+    journal.prepare("tenant-a", "shared", "operation-1", plan)
+    journal = dpa_scoped.PortReturnJournal(path)
+    assert journal.snapshot()["pending"]["ports"] == plan
+    with pytest.raises(dpa_scoped.ScopedDpaError):
+        journal.finish("wrong")
+    journal.finish("operation-1")
+    journal = dpa_scoped.PortReturnJournal(path)
+    journal.confirm("operation-1", "tenant-a", "shared", plan)
+    with pytest.raises(dpa_scoped.ScopedDpaError):
+        journal.confirm("operation-1", "tenant-a", "shared", {})
+    with pytest.raises(dpa_scoped.ScopedDpaError):
+        journal.prepare("tenant-a", "shared", "operation-1", plan)
+
+
 def test_scoped_pool_cannot_be_cleared_until_all_bindings_are_removed(tmp_path):
     """Pool removal never orphans an active tenant binding."""
     store = dpa_scoped.ScopedDpaStore(tmp_path / "scoped.json")

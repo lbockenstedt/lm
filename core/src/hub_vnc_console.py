@@ -224,11 +224,22 @@ class HubVncConsoleMixin:
     async def run_console_ports_refresh_loop(self):
         """Keep the console-ports warm cache fresh for every connected console
         spoke, so /api/console/ports serves from RAM instead of live-polling."""
+        import console_return
         logger.info("Console ports warm-cache refresh loop started.")
         # Refresh forever; errors are logged and the loop continues.
         while True:
             try:
-                await self.refresh_console_ports_cache()
+                await console_return.recover_prepared(self)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("console tenant return recovery failed: %s", exc)
+            try:
+                refreshed = await self.refresh_console_ports_cache()
+                for sid in refreshed:
+                    try:
+                        await console_return.reconcile_console(self, sid)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("console tenant return for %s remains pending: %s", sid, exc)
+                await console_return.finalize_ready(self)
             except Exception as exc:  # noqa: BLE001 - loop must never die
                 logger.error("console ports refresh loop error: %s", exc)
             # Wait before the next sweep.

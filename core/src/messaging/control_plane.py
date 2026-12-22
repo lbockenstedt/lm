@@ -148,7 +148,8 @@ _KEEPALIVE_CMDS = {
     # well past a short base timeout; without keepalives the hub killed it and
     # the WebUI showed "agent connected but no serial ports". The console spoke
     # extends BaseControlPlane, so listing them here is enough to emit progress.
-    "CONSOLE_LIST_PORTS", "CONSOLE_AUTOPROBE", "CONSOLE_DETECT_BAUD",
+    "CONSOLE_LIST_PORTS", "CONSOLE_RETURN_INVENTORY", "CONSOLE_RETURN_TENANT_TO_POOL",
+    "CONSOLE_AUTOPROBE", "CONSOLE_DETECT_BAUD",
     "CONSOLE_DIAGNOSTICS",
     # AppBuilder log analysis: genuinely long (LLM on a CPU model, queued behind
     # the single fix slot — 600s base) so it must keep the deadline alive.

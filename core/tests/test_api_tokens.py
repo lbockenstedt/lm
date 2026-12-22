@@ -32,6 +32,7 @@ def _reset_token_globals():
     api_tokens._normal_store = None
     api_tokens._durable_lock = None
     api_tokens._identity_lock = None
+    api_tokens._identity_loop = None
 
 
 class _State:
@@ -57,6 +58,7 @@ def _fresh(tmp_path):
     api_tokens._normal_store = None
     api_tokens._durable_lock = None
     api_tokens._identity_lock = None
+    api_tokens._identity_loop = None
     return _Hub(str(tmp_path))
 
 
@@ -787,6 +789,103 @@ async def test_identity_change_reauthorizes_before_revoking(tmp_path):
         async with api_tokens.principal_change(hub, ["alice"], authorize=deny):
             pytest.fail("unauthorized principal change ran")
     assert api_tokens.bearer_session(_req(access))
+
+
+@pytest.mark.asyncio
+async def test_legacy_identity_changes_serialize_and_reauthorize(tmp_path):
+    """A pending identity change cannot bypass authorization without durable tokens."""
+    hub = _fresh(tmp_path)
+    allowed = True
+
+    def authorize():
+        if not allowed:
+            raise PermissionError("administrator session expired")
+
+    async def pending_change():
+        async with api_tokens.principal_change(hub, authorize=authorize):
+            pytest.fail("unauthorized principal change ran")
+
+    async with api_tokens.principal_change(hub):
+        task = asyncio.create_task(pending_change())
+        await asyncio.sleep(0)
+        assert not task.done()
+        allowed = False
+    with pytest.raises(PermissionError, match="session expired"):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_durable_start_waits_for_legacy_identity_change(tmp_path):
+    """Starting token storage cannot replace a lock protecting an in-flight change."""
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    async with api_tokens.principal_change(hub):
+        lock = api_tokens._identity_lock
+        start = asyncio.create_task(api_tokens.start_durable(hub))
+        await asyncio.sleep(0)
+        assert api_tokens._identity_lock is lock
+        assert not start.done()
+    await start
+
+
+def test_legacy_identity_lock_rejects_concurrent_event_loops(tmp_path):
+    """Simultaneous first use cannot create independent identity locks."""
+    hub = _fresh(tmp_path)
+    barrier = threading.Barrier(2)
+    release = threading.Event()
+    rejected = threading.Event()
+    outcomes = []
+
+    def worker():
+        async def change():
+            barrier.wait(timeout=5)
+            try:
+                async with api_tokens.principal_change(hub):
+                    outcomes.append("acquired")
+                    assert release.wait(5)
+            except RuntimeError as exc:
+                outcomes.append(str(exc))
+                rejected.set()
+
+        asyncio.run(change())
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        assert rejected.wait(5)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(5)
+    assert sorted(outcomes) == ["Identity changes are active on another event loop", "acquired"]
+    assert all(not thread.is_alive() for thread in threads)
+
+
+@pytest.mark.asyncio
+async def test_durable_token_issuance_rejects_foreign_event_loop(tmp_path):
+    """Token operations must not bypass the identity lock's event-loop check."""
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    await api_tokens.start_durable(hub)
+    with pytest.raises(RuntimeError, match="another event loop"):
+        await asyncio.to_thread(lambda: asyncio.run(
+            api_tokens.issue_pair_durable(hub, _authorize("alice"))))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate,args", [
+    ("invalidate_user_durable", ("alice",)),
+    ("invalidate_users_durable", (["alice"],)),
+    ("invalidate_llm_tenant_durable", ("lab-a",)),
+])
+async def test_durable_invalidation_rejects_foreign_event_loop(tmp_path, invalidate, args):
+    """Direct revocation helpers use the same event-loop boundary as issuance."""
+    hub = _fresh(tmp_path)
+    hub.state.system_state = {"global_config": {}}
+    await api_tokens.start_durable(hub)
+    with pytest.raises(RuntimeError, match="another event loop"):
+        await asyncio.to_thread(lambda: asyncio.run(getattr(api_tokens, invalidate)(hub, *args)))
 
 
 @pytest.mark.asyncio

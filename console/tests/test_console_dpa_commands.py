@@ -319,6 +319,32 @@ def test_probe_event_carries_owner_revision(monkeypatch, tmp_path):
     assert sent[0][1]["owner_revision"] == "revision-1"
 
 
+def test_return_inventory_includes_missing_assigned_ports(monkeypatch, tmp_path):
+    """A missing assigned port must not disappear from the return plan."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    port = {"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "uart"}
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [port])
+    sp.store.update("p1", tenant_id="tenant-a", owner_revision="revision-1",
+                    probe={"identity": {"ip": "192.0.2.1"}})
+    sp.store.update("p2", tenant_id="tenant-a", owner_revision="revision-2")
+    result = asyncio.run(sp.handle_command("CONSOLE_RETURN_INVENTORY", {}))
+    assert result["status"] == "SUCCESS"
+    ports = {entry["port_id"]: entry for entry in result["ports"]}
+    assert ports["p1"]["hardware"] == dpa_scoped.confirmed_hardware([port], "p1")[0]
+    assert ports["p1"]["device_ip"] == "192.0.2.1"
+    assert ports["p2"]["tenant_id"] == "tenant-a"
+    assert not ports["p2"]["present"] and not ports["p2"]["hardware"]
+
+
+def test_return_inventory_rejects_duplicate_hardware_identifiers(monkeypatch, tmp_path):
+    """An ambiguous enumeration must never look like a complete snapshot."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    port = {"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "uart"}
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [port, port])
+    result = asyncio.run(sp.handle_command("CONSOLE_RETURN_INVENTORY", {}))
+    assert result["status"] == "ERROR"
+
+
 def test_tenant_return_retries_after_hardware_mismatch_and_closes_old_session(monkeypatch, tmp_path):
     """Keep a failed return quarantined, then archive and bind the pool on retry."""
     sp = _make_spoke(monkeypatch, tmp_path)
@@ -430,6 +456,46 @@ def test_inferred_return_rechecks_address_under_owner_lock(monkeypatch, tmp_path
     assert result["status"] == "ERROR"
     assert sp.store.get("p1").get("tenant_id", "") == ""
     assert store.snapshot()["phase"] == "quarantined"
+
+
+def test_unscoped_return_disables_legacy_dpa_and_recovers(monkeypatch, tmp_path):
+    """Returning a tenant must not leave the shared legacy password usable."""
+    sp = _make_spoke(monkeypatch, tmp_path)
+    port = {"port_id": "p1", "device": "/dev/ttyUSB0", "kind": "uart"}
+    hardware = dpa_scoped.confirmed_hardware([port], "p1")[0]
+    monkeypatch.setattr(cs, "enumerate_ports", lambda: [port])
+    ok, _ = sp._dpa_cfg.update({"enabled": True, "password": "legacy-password",
+                                "vault_credential": {"bucket": "admin", "name": "legacy"}})
+    assert ok
+    sp.store.update("p1", tenant_id="tenant-a", owner_revision="old")
+
+    async def apply():
+        return None
+
+    monkeypatch.setattr(sp, "_dpa_apply_locked", apply)
+    payload = {"tenant_id": "tenant-a", "pool_tenant": "shared", "operation": "delete-3",
+               "expected_generation": None, "ports": {
+                   "p1": {"hardware": hardware, "before": "old", "after": "new",
+                          "owner": "tenant-a", "device_ip": ""}}}
+
+    async def run():
+        port["device"] = "/dev/ttyUSB1"
+        failed = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        assert sp._return_journal.snapshot()["pending"]
+        assert not sp._dpa_cfg.effective()["enabled"]
+        sp._return_journal = dpa_scoped.PortReturnJournal(sp.store.path.parent / "port-return.json")
+        port["device"] = "/dev/ttyUSB0"
+        done = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        retried = await sp.handle_command("CONSOLE_RETURN_TENANT_TO_POOL", payload)
+        reenable = await sp.handle_command("CONSOLE_SET_DPA", {"enabled": True})
+        return failed, done, retried, reenable
+
+    failed, done, retried, reenable = asyncio.run(run())
+    assert failed["status"] == reenable["status"] == "ERROR"
+    assert done["status"] == retried["status"] == "SUCCESS"
+    assert done["return_complete"] is True and done["config"]["enabled"] is False
+    assert sp.store.get("p1")["tenant_id"] == "shared"
+    assert not sp._dpa_cfg.effective()["enabled"]
 
 
 def test_queued_exclusive_probe_does_not_run_after_owner_change(monkeypatch, tmp_path):

@@ -4662,7 +4662,10 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         if not same_owner:
             spoke_pk = self._primary_key(spoke_id)
             import console_dpa_guard
-            if console_dpa_guard.guard_for(self).tenants(spoke_pk):
+            guard = console_dpa_guard.guard_for(self)
+            if tenant_id and guard.deleting(tenant_id):
+                raise ValueError("A spoke cannot be assigned to a tenant being deleted")
+            if guard.tenants(spoke_pk) or guard.has_pending_console(spoke_pk):
                 raise ValueError("Revoke shared DPA bindings before changing the console tenant")
             configs = self.state.system_state.get("agent_config", {}) or {}
             for entry in configs.values():
@@ -11073,6 +11076,8 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         import access as _access
         import api_tokens
         import console_dpa_guard
+        import console_probe_fence
+        import console_return
         groups = data.get("groups", []) or []
         seen = {(_access.TENANT_GROUP_PREFIX + str(g.get("slug") or "").strip()).casefold()
                 for g in groups if str(g.get("slug") or "").strip()}
@@ -11080,10 +11085,7 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         def targets():
             """Find users and keys affected by groups pruned in this sync."""
             tenants = self.state.tenant_state.get("tenants", {}) or {}
-            pruned_ids = [str(tid) for tid, cfg in tenants.items()
-                          if cfg.get("is_tenant_group")
-                          and not guard.consoles(str(tid))
-                          and str(tid).strip().casefold() not in seen]
+            pruned_ids = sorted(prunable)
             remaining = set(map(str, tenants)) | {"default"}
             users = self.state.system_state.get("users", {}) or {}
             affected = [uid for uid, user in users.items()
@@ -11092,43 +11094,80 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
             return affected, pruned_ids
 
         guard = console_dpa_guard.guard_for(self)
-        async with guard.lock, api_tokens.principal_change(self, targets=targets):
-            with self.state.batch_tenant_writes():
-                for g in groups:
-                    gslug = str(g.get("slug") or "").strip()
-                    if not gslug:
-                        continue
-                    tid = _access.TENANT_GROUP_PREFIX + gslug
-                    cfg = self.state.get_tenant(tid) or {}
-                    try:
-                        self.state.update_tenant(tid, {
-                            "name": g.get("name") or gslug,
-                            "is_tenant_group": True,
-                            "netbox_tenant_group_slug": gslug,
-                            "netbox_tenant_slug": "",
-                            "member_tenant_slugs": g.get("tenant_slugs", []) or [],
-                            "parent_group_slug": g.get("parent_slug", "") or "",
-                            "netbox_id": g.get("id"),
-                            "description": g.get("description", ""),
-                            **{k: v for k, v in cfg.items() if k not in (
-                                "name", "is_tenant_group", "netbox_tenant_group_slug",
-                                "netbox_tenant_slug", "member_tenant_slugs",
-                                "parent_group_slug", "netbox_id", "description")},
-                        })
-                    except ValueError as e:
-                        logger.warning("Tenant sync: skipped tenant group %s: %s", tid, e)
-
+        async with guard.lock:
+            prepared = set()
             pruned = False
             for tid, cfg in list(self.state.tenant_state.get("tenants", {}).items()):
                 if cfg.get("is_tenant_group") and str(tid).strip().casefold() not in seen:
-                    if guard.consoles(str(tid)):
-                        logger.warning("Tenant sync: keeping %s while shared DPA bindings remain", tid)
+                    if guard.deleting(str(tid)):
+                        if str(tid) in guard.ready_deletions():
+                            prepared.add(str(tid))
                         continue
+                    try:
+                        if await console_return.prepare_deletion(self, str(tid), guard):
+                            prepared.add(str(tid))
+                    except console_dpa_guard.ConsoleDpaGuardError as exc:
+                        logger.warning("Tenant sync: keeping %s while console return is unavailable: %s", tid, exc)
+                        continue
+            guard._check()
+            prunable = set()
+            fence = None
+            for tid in prepared:
+                if tid not in guard.ready_deletions():
+                    continue
+                try:
+                    console_return.assert_console_set_unchanged(self, guard, tid)
+                    fence = await asyncio.to_thread(console_probe_fence.fence_for, self)
+                    fence.require_drained()
+                except (console_dpa_guard.ConsoleDpaGuardError, console_probe_fence.ConsoleProbeFenceError) as exc:
+                    logger.warning("Tenant sync: keeping %s while console inventory changed: %s", tid, exc)
+                    continue
+                prunable.add(tid)
+
+            def recheck_prunable():
+                """Recheck the exact revocation set under the identity lock."""
+                for tid in prunable:
+                    console_return.assert_console_set_unchanged(self, guard, tid)
+                    fence.require_drained()
+
+            recheck_prunable()
+            async with api_tokens.principal_change(self, authorize=recheck_prunable, targets=targets):
+                with self.state.batch_tenant_writes():
+                    for g in groups:
+                        gslug = str(g.get("slug") or "").strip()
+                        if not gslug:
+                            continue
+                        tid = _access.TENANT_GROUP_PREFIX + gslug
+                        if guard.deleting(tid):
+                            logger.warning("Tenant sync: group %s reappeared during console return", tid)
+                            continue
+                        cfg = self.state.get_tenant(tid) or {}
+                        try:
+                            self.state.update_tenant(tid, {
+                                "name": g.get("name") or gslug,
+                                "is_tenant_group": True,
+                                "netbox_tenant_group_slug": gslug,
+                                "netbox_tenant_slug": "",
+                                "member_tenant_slugs": g.get("tenant_slugs", []) or [],
+                                "parent_group_slug": g.get("parent_slug", "") or "",
+                                "netbox_id": g.get("id"),
+                                "description": g.get("description", ""),
+                                **{k: v for k, v in cfg.items() if k not in (
+                                    "name", "is_tenant_group", "netbox_tenant_group_slug",
+                                    "netbox_tenant_slug", "member_tenant_slugs",
+                                    "parent_group_slug", "netbox_id", "description")},
+                            })
+                        except ValueError as e:
+                            logger.warning("Tenant sync: skipped tenant group %s: %s", tid, e)
+
+                for tid in sorted(prunable):
                     for user_id in self.state.delete_tenant(tid) or []:
                         if api_tokens._durable_enabled:
                             _invalidate_user_sessions(self, user_id, _skip_api_tokens=True)
                         else:
                             _invalidate_user_sessions(self, user_id)
+                    await self.state.save_state_now()
+                    await asyncio.to_thread(guard.commit_deletion, tid)
                     pruned = True
                     logger.info("Tenant sync: pruned tenant group %s (gone from NetBox)", tid)
 

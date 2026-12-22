@@ -772,7 +772,9 @@ class HubIdentityMixin:
         # A re-key must not orphan a conservative DPA ownership record.
         import console_dpa_guard
         guard = console_dpa_guard.guard_for(self)
-        if guard.tenants(old_id) or guard.tenants(new_id):
+        if (guard.tenants(old_id) or guard.tenants(new_id)
+                or any(guard.has_pending_console(sid) for sid in
+                       (old_id, new_id, self._primary_key(old_id), self._primary_key(new_id)))):
             raise ValueError("Revoke shared DPA bindings before changing the console identity")
         # Persisted module-keyed state (approved_modules / known_modules /
         # module_names / module_metadata / agent_display_names). The in-memory
@@ -865,7 +867,9 @@ class HubIdentityMixin:
         # Keep the existing identity reachable so an administrator can revoke DPA.
         import console_dpa_guard
         guard = console_dpa_guard.guard_for(self)
-        if guard.tenants(spoke_id) or guard.tenants(install_uuid):
+        if (guard.tenants(spoke_id) or guard.tenants(install_uuid)
+                or any(guard.has_pending_console(sid) for sid in
+                       (spoke_id, install_uuid, self._primary_key(spoke_id), self._primary_key(install_uuid)))):
             logger.info("[identity] deferring guid migration while shared DPA bindings remain")
             return
         # Bulk re-key name→guid (state + in-memory + keys). The active-connection

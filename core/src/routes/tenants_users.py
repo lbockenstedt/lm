@@ -1,8 +1,11 @@
 """Setup: updates, modules, tenants, users routes."""
+import asyncio
 import copy
 
 import api_tokens
 import console_dpa_guard
+import console_probe_fence
+import console_return
 # secrets makes the random tickets that fence a Global Admin's tenant switch.
 import secrets
 # node_name gives the human-readable name of a spoke/node.
@@ -530,8 +533,8 @@ def register(app, hub, ctx):
             guard = console_dpa_guard.guard_for(app.state.hub)
             async with guard.lock:
                 return await _delete_tenant(tenant_id, request, guard)
-        except console_dpa_guard.ConsoleDpaGuardError as exc:
-            raise HTTPException(status_code=503, detail="Shared DPA ownership registry unavailable") from exc
+        except (console_dpa_guard.ConsoleDpaGuardError, console_probe_fence.ConsoleProbeFenceError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     async def _delete_tenant(tenant_id: str, request: Request, guard):
         """Remove a tenant's registry record + detach it from every user.
@@ -563,9 +566,6 @@ def register(app, hub, ctx):
         # The tenant must exist.
         if clean is None or hub.state.get_tenant(clean) is None:
             raise HTTPException(status_code=404, detail=f"Tenant {(tenant_id or '').strip()} not found")
-        if guard.consoles(clean):
-            raise HTTPException(status_code=409, detail="Revoke this tenant's shared DPA bindings before deletion")
-
         # Refuse while any spoke is still bound to this tenant — deleting would
         # orphan the binding. A tag in another case is bound to it too (the
         # access checks match tags in any case), except the exact id of a
@@ -597,8 +597,6 @@ def register(app, hub, ctx):
             current = set(map(str, hub.state.tenant_state.get("tenants", {}) or {}))
             if clean not in current or hub.state.get_tenant(clean) is None:
                 raise HTTPException(status_code=409, detail="Tenant changed; retry")
-            if guard.consoles(clean):
-                raise HTTPException(status_code=409, detail="Tenant still has shared DPA bindings")
             remaining_now = (current - {clean}) | {"default"}
             current_meta = hub.state.system_state.get("module_metadata", {}) or {}
             if any(isinstance(m, dict) and str(m.get("tenant_id") or "").strip()
@@ -616,7 +614,35 @@ def register(app, hub, ctx):
                                for t in (user.get("tenants") or []))]
             return detached, [clean]
 
-        async with api_tokens.principal_change(hub, authorize=reauthorize, targets=targets):
+        async with api_tokens.principal_change(
+                hub, authorize=reauthorize, targets=lambda: ([], [])):
+            prepared = await console_return.prepare_deletion(hub, clean, guard)
+            if prepared and clean not in guard.ready_deletions():
+                return {"status": "pending", "message":
+                        "Tenant remains active until consoles reconnect and access is revoked."}
+            if prepared:
+                try:
+                    fence = await asyncio.to_thread(console_probe_fence.fence_for, hub)
+                    fence.require_drained()
+                except console_probe_fence.ConsoleProbeFenceError as exc:
+                    logger.warning("Tenant deletion %s remains pending: %s", clean, exc)
+                    return {"status": "pending", "message":
+                            "Tenant remains active while console sync work is unconfirmed."}
+        def recheck_ready():
+            """Recheck the accepted intent before revoking any credentials."""
+            if prepared:
+                fence.require_drained()
+                console_return.assert_console_set_unchanged(hub, guard, clean)
+                current = set(map(str, hub.state.tenant_state.get("tenants", {}) or {}))
+                remaining_now = (current - {clean}) | {"default"}
+                metadata = hub.state.system_state.get("module_metadata", {}) or {}
+                if any(isinstance(item, dict) and goes_with_deleted_tenant(
+                        item.get("tenant_id"), clean, remaining_now) for item in metadata.values()):
+                    raise console_dpa_guard.ConsoleDpaGuardError("A spoke is bound to the tenant")
+
+        recheck_ready()
+        async with api_tokens.principal_change(hub, authorize=recheck_ready, targets=targets):
+            recheck_ready()
             before = _sharing(hub)
             detached = hub.state.delete_tenant(clean)
             if detached is None:
@@ -626,6 +652,8 @@ def register(app, hub, ctx):
             if hasattr(hub, "warm_drop"):
                 hub.warm_drop("nw_topology", (clean,), exact=False)
             await hub.state.save_state_now()
+            if prepared:
+                await asyncio.to_thread(guard.commit_deletion, clean)
             # Invoke the budget module's purge hook (wired via register())
             on_tenant_delete = getattr(hub, "on_tenant_delete", None)
             if callable(on_tenant_delete):

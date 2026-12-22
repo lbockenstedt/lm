@@ -316,5 +316,12 @@ class DpaConfigStore:
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(self._saved, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         # ...then swap it into place so a crash never leaves a half-written file.
         os.replace(tmp, self.path)
+        directory = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)

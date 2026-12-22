@@ -546,6 +546,9 @@ def register(app, hub, ctx):
         sess = _session_user(request)
         if not sess:
             raise HTTPException(status_code=401, detail="Authentication required")
+        guard = console_dpa_guard.guard_for(hub)
+        if guard.has_pending_console(_dpa_guard_spoke(hub, sid)):
+            raise HTTPException(status_code=409, detail="Console tenant return is pending")
         owner = hub.state.get_spoke_tenant(sid)
         # A failed or ambiguous lookup cannot prove that the port has no override.
         pid = str(port_id or "").strip()
@@ -575,6 +578,8 @@ def register(app, hub, ctx):
         if len(matches) != 1:
             raise HTTPException(status_code=502, detail="Ambiguous console port response")
         match = matches[0]
+        if guard.has_pending_console(_dpa_guard_spoke(hub, sid)):
+            raise HTTPException(status_code=409, detail="Console tenant return is pending")
         revision = match.get("owner_revision") if data.get("owner_revision_supported") is True else None
         if data.get("owner_revision_supported") is True and not isinstance(revision, str):
             raise HTTPException(status_code=502, detail="Invalid console port ownership revision")
@@ -594,6 +599,8 @@ def register(app, hub, ctx):
         if not await _console_tenant_ok(sess, sid, eff, device_ip):
             raise HTTPException(status_code=403,
                                 detail="not authorized for this console port's tenant")
+        if guard.has_pending_console(_dpa_guard_spoke(hub, sid)):
+            raise HTTPException(status_code=409, detail="Console tenant return is pending")
         _assert_dpa_owner(hub, sid, owner)
         return revision
 
@@ -1425,6 +1432,9 @@ def register(app, hub, ctx):
             served from the last-known snapshot. Each port dict is COPIED before
             enrichment so the persisted warm-cache list is never mutated in place
             (it's reused across requests)."""
+            guard = console_dpa_guard.guard_for(hub)
+            if guard.has_pending_console(_dpa_guard_spoke(hub, sid)):
+                return
             # The agent's tenant and friendly name.
             stenant = hub.state.get_spoke_tenant(sid) or ""
             agent_name = hub.state.get_module_name(sid)  # friendly name, not the UUID

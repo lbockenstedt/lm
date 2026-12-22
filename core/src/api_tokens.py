@@ -34,6 +34,7 @@ import re
 import secrets
 # time.time() supplies creation/expiry timestamps.
 import time
+import threading
 # Type hints only.
 from typing import Optional, Tuple
 
@@ -63,6 +64,8 @@ _normal_store = None
 _durable_lock = None
 _durable_enabled = False
 _identity_lock = None
+_identity_loop = None
+_identity_registry_lock = threading.Lock()
 
 # Field names that look like secrets and must never be copied into a token record.
 _SECRET_KEYS = ("password", "password_hash", "hash", "pw", "secret")
@@ -403,6 +406,20 @@ def load(hub) -> None:
         logger.warning("api-token load failed: %s", exc)
 
 
+def _identity_lock_for_loop():
+    """Keep one identity lock per active event loop, including before startup."""
+    global _identity_lock, _identity_loop
+    loop = asyncio.get_running_loop()
+    with _identity_registry_lock:
+        if _identity_lock is None or (_identity_loop is not None and _identity_loop is not loop):
+            if (_identity_lock is not None and
+                    (_identity_lock.locked() or (_identity_loop is not None and not _identity_loop.is_closed()))):
+                raise RuntimeError("Identity changes are active on another event loop")
+            _identity_lock = asyncio.Lock()
+        _identity_loop = loop
+        return _identity_lock
+
+
 async def start_durable(hub):
     """Load encrypted token state before accepting any bearer authentication."""
     global _durable_enabled, _durable_store, _normal_store, _durable_lock, _identity_lock
@@ -410,9 +427,9 @@ async def start_durable(hub):
 
     if not _durable_enabled or _durable_lock is None:
         _durable_lock = asyncio.Lock()
-        _identity_lock = asyncio.Lock()
+    identity_lock = _identity_lock_for_loop()
     _durable_enabled = True
-    async with _identity_lock:
+    async with identity_lock:
         async with _durable_lock:
             # Normal tokens remain independently available if the LLM vault fails.
             _durable_store = None
@@ -525,7 +542,7 @@ async def issue_pair_durable(hub, authorize, name=""):
     """Reauthorize under the identity lock, then durably issue a token pair."""
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         user_id, user = authorize()
         return await _durable_mutate(
             hub, lambda: issue_pair(hub, user_id, user, name, _persist=False),
@@ -554,7 +571,7 @@ async def issue_llm_key_durable(hub, authorize, tenant, name=""):
 
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         # Resolve and authorize under the lock so tenant changes cannot race issuance.
         try:
             resolved = hub.state.tenant_key(tenant)
@@ -573,7 +590,7 @@ async def refresh_durable(hub, refresh_token):
     """Rotate a refresh family durably, including replay-triggered revocation."""
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         return await _durable_mutate(
             hub, lambda: refresh(hub, refresh_token, _persist=False),
             require_store=False)
@@ -583,7 +600,7 @@ async def revoke_durable(hub, user_id, family_id, authorize=None):
     """Durably revoke the caller's family before confirming success."""
     if _identity_lock is None:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         if authorize:
             authorize()
 
@@ -607,7 +624,7 @@ async def reset_llm_keys(hub, authorize):
 
     if not _durable_enabled or _identity_lock is None or _durable_lock is None:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         authorize()
         async with _durable_lock:
             store = DurableTokenStore(hub, llm_only=True)
@@ -622,8 +639,11 @@ async def reset_llm_keys(hub, authorize):
 
 async def invalidate_user_durable(hub, user_id):
     """Durably revoke every family owned by a changed user."""
-    return await _durable_mutate(
-        hub, lambda: invalidate_user(hub, user_id, _persist=False))
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock_for_loop():
+        return await _durable_mutate(
+            hub, lambda: invalidate_user(hub, user_id, _persist=False))
 
 
 async def invalidate_users_durable(hub, user_ids):
@@ -638,7 +658,10 @@ async def invalidate_users_durable(hub, user_ids):
         _revoke_families(families)
         return len(families)
 
-    return await _durable_mutate(hub, invalidate)
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock_for_loop():
+        return await _durable_mutate(hub, invalidate)
 
 
 async def invalidate_llm_tenant_durable(hub, tenant):
@@ -650,21 +673,24 @@ async def invalidate_llm_tenant_durable(hub, tenant):
         _revoke_families(families)
         return len(families)
 
-    return await _durable_mutate(hub, invalidate)
+    if _identity_lock is None:
+        raise RuntimeError("API token storage has not started")
+    async with _identity_lock_for_loop():
+        return await _durable_mutate(hub, invalidate)
 
 
 @asynccontextmanager
 async def principal_change(hub, user_ids=(), tenant_ids=(), *, authorize=None, targets=None):
     """Revoke affected families before an identity change, blocking new issuance."""
-    if not _durable_enabled:
-        yield
-        return
-    if _identity_lock is None:
+    if _identity_lock is None and _durable_enabled:
         raise RuntimeError("API token storage has not started")
-    async with _identity_lock:
+    async with _identity_lock_for_loop():
         # Recheck the actor and affected identities after acquiring the lock.
         if authorize:
             authorize()
+        if not _durable_enabled:
+            yield
+            return
         ids, tenants = targets() if targets else (user_ids, tenant_ids)
         ids, tenants = set(ids), set(tenants)
 

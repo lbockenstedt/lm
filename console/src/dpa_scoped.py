@@ -76,11 +76,36 @@ def confirmed_open_hardware(fd, device, identity, sys_root=Path("/sys")):
     return False
 
 
-class ScopedDpaStore:
+class _DurableStore:
+    """Atomically persist validated JSON and publish replaced state."""
+
+    def _write(self, state):
+        """Sync the replacement and its directory before reporting success."""
+        self._validate(state)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".dpa-scoped-", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(state, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.path)
+            self._state = state
+            directory = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+class ScopedDpaStore(_DurableStore):
     """Persist tenant credentials and explicitly confirmed port bindings."""
 
     @staticmethod
-    def _valid_return_ports(tenant, ports):
+    def _valid_return_ports(tenant, pool, ports):
         """Validate all recorded owner transitions without trusting persisted input."""
         return (isinstance(ports, dict)
                 and all(isinstance(port, str) and port
@@ -90,9 +115,9 @@ class ScopedDpaStore:
                         and isinstance(item["before"], str)
                         and isinstance(item["after"], str) and item["after"]
                         and isinstance(item["owner"], str)
-                        and item["owner"] in ("", tenant)
+                        and item["owner"] in ("", tenant, pool)
                         and isinstance(item["device_ip"], str)
-                        and (item["owner"] or item["device_ip"])
+                        and (item["owner"] == tenant or item["device_ip"])
                         and item["after"] != item["before"]
                         for port, item in ports.items())
                 and len({item["hardware"] for item in ports.values()}) == len(ports))
@@ -151,7 +176,8 @@ class ScopedDpaStore:
                        or not isinstance(receipt["tenant"], str) or not receipt["tenant"].strip()
                        or not isinstance(receipt["pool_tenant"], str) or not receipt["pool_tenant"].strip()
                        or receipt["tenant"] == receipt["pool_tenant"]
-                       or not ScopedDpaStore._valid_return_ports(receipt["tenant"], receipt["ports"])
+                       or not ScopedDpaStore._valid_return_ports(
+                           receipt["tenant"], receipt["pool_tenant"], receipt["ports"])
                        for operation, receipt in state["completed_returns"].items())):
             raise ValueError("invalid completed tenant return")
         if state["version"] >= 3 and state["pending_return"] is not None:
@@ -161,7 +187,8 @@ class ScopedDpaStore:
                     or not state["pool_tenant"]
                     or pending["tenant"] == state["pool_tenant"]
                     or not isinstance(pending["operation"], str) or not pending["operation"]
-                    or not ScopedDpaStore._valid_return_ports(pending["tenant"], pending["ports"])
+                    or not ScopedDpaStore._valid_return_ports(
+                        pending["tenant"], state["pool_tenant"], pending["ports"])
                     or state["phase"] != "quarantined"
                     ):
                 raise ValueError("invalid pending pool return")
@@ -169,8 +196,9 @@ class ScopedDpaStore:
                            (port not in pending["ports"] or
                             pending["ports"][port]["hardware"] != binding["hardware"])
                            for port, binding in state["bindings"].items())
-                    or any(port in state["bindings"] and state["bindings"][port]["tenant"] != pending["tenant"]
-                           for port in pending["ports"])):
+                    or any(port in state["bindings"]
+                           and state["bindings"][port]["tenant"] != item["owner"]
+                           for port, item in pending["ports"].items())):
                 raise ValueError("inconsistent pending pool return")
 
     @staticmethod
@@ -182,27 +210,6 @@ class ScopedDpaStore:
     def snapshot(self):
         """Return a detached state snapshot, or None before scoped mode is enabled."""
         return copy.deepcopy(self._state)
-
-    def _write(self, state):
-        """Durably replace the document before publishing it in memory."""
-        self._validate(state)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".dpa-scoped-", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump(state, stream, sort_keys=True)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, self.path)
-            self._state = state
-            directory = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
 
     def quarantine(self, expected_generation, legacy_hash=""):
         """Durably suspend scoped access before applying a versioned change."""
@@ -416,3 +423,79 @@ class ScopedDpaStore:
         state["phase"] = "active" if resume else "quarantined"
         self._write(state)
         return state["generation"]
+
+
+class PortReturnJournal(_DurableStore):
+    """Durably fence port returns when scoped DPA has not been configured."""
+
+    def __init__(self, path):
+        """Load a return journal without treating corrupt state as empty."""
+        self.path = path
+        self._state = None
+        try:
+            raw = path.read_text()
+        except FileNotFoundError:
+            return
+        try:
+            state = json.loads(raw)
+            self._validate(state)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ScopedDpaError("Console return journal is invalid") from exc
+        self._state = state
+
+    @staticmethod
+    def _validate(state):
+        """Reject incomplete return plans and receipts."""
+        if (not isinstance(state, dict) or set(state) != {"version", "pending", "completed"}
+                or state["version"] != 1 or not isinstance(state["completed"], dict)):
+            raise ValueError("invalid console return journal")
+        records = list(state["completed"].items())
+        pending = state["pending"]
+        if pending is not None:
+            if not isinstance(pending, dict) or set(pending) != {"operation", "tenant", "pool_tenant", "ports"}:
+                raise ValueError("invalid pending return")
+            records.append((pending["operation"], {key: pending[key] for key in ("tenant", "pool_tenant", "ports")}))
+        for operation, record in records:
+            if (not isinstance(operation, str) or not operation or not isinstance(record, dict)
+                    or set(record) != {"tenant", "pool_tenant", "ports"}
+                    or not isinstance(record["tenant"], str) or not record["tenant"].strip()
+                    or not isinstance(record["pool_tenant"], str) or not record["pool_tenant"].strip()
+                    or record["tenant"] == record["pool_tenant"]
+                    or not ScopedDpaStore._valid_return_ports(
+                        record["tenant"], record["pool_tenant"], record["ports"])):
+                raise ValueError("invalid console return")
+        if pending is not None and pending["operation"] in state["completed"]:
+            raise ValueError("return operation is already completed")
+
+    def snapshot(self):
+        """Return a detached snapshot, or None before the first return."""
+        return copy.deepcopy(self._state)
+
+    def prepare(self, tenant, pool, operation, ports):
+        """Persist the complete fence before changing any port."""
+        state = copy.deepcopy(self._state) if self._state else {"version": 1, "pending": None, "completed": {}}
+        if state["pending"] or not isinstance(operation, str) or not operation or operation in state["completed"]:
+            raise ScopedDpaError("Another console return is pending or completed")
+        state["pending"] = {"operation": operation, "tenant": tenant,
+                            "pool_tenant": pool, "ports": copy.deepcopy(ports)}
+        try:
+            self._write(state)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ScopedDpaError("Invalid console return plan") from exc
+
+    def finish(self, operation):
+        """Commit a finished return and retain an idempotency receipt."""
+        state = copy.deepcopy(self._state)
+        pending = state.get("pending") if state else None
+        if not pending or pending["operation"] != operation:
+            raise ScopedDpaError("Console return changed; retry")
+        state["completed"][operation] = {key: pending[key] for key in ("tenant", "pool_tenant", "ports")}
+        state["pending"] = None
+        self._write(state)
+
+    def confirm(self, operation, tenant, pool, ports):
+        """Confirm an exact receipt durably when a reply was lost."""
+        receipt = (self._state.get("completed") or {}).get(operation) if self._state else None
+        if receipt != {"tenant": tenant, "pool_tenant": pool, "ports": ports}:
+            raise ScopedDpaError("Console return receipt does not match")
+        self._write(copy.deepcopy(self._state))

@@ -24,6 +24,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import access
 from routes import console
 
 
@@ -89,6 +90,7 @@ class _FakeAccess:
 
     ADMIN_TENANT_ID = "default"
     _GROUP_MEMBERS = {}
+    same_tenant = staticmethod(access.same_tenant)
 
     @staticmethod
     def _norm_tenant_id(t):
@@ -134,8 +136,14 @@ def _ctx():
 
 
 @pytest.fixture(autouse=True)
-def _stub_access(monkeypatch):
+def _stub_access(monkeypatch, tmp_path):
     monkeypatch.setattr(console, "access", _FakeAccess)
+    def guard_for(hub):
+        if not hasattr(hub, "_console_dpa_guard"):
+            hub._console_dpa_guard = console.console_dpa_guard.ConsoleDpaGuard(
+                tmp_path / str(id(hub)) / "owners.json")
+        return hub._console_dpa_guard
+    monkeypatch.setattr(console.console_dpa_guard, "guard_for", guard_for)
 
 
 def _build(hub):

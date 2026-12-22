@@ -32,6 +32,8 @@ from state.manager import StateManager
 @pytest.fixture(autouse=True)
 def _dpa_guard(monkeypatch, tmp_path):
     """Keep the shared DPA registry in this test's isolated state directory."""
+    import console_probe_fence
+
     def guard_for_state(state):
         if not hasattr(state, "_console_dpa_guard"):
             state._console_dpa_guard = tenants_users.console_dpa_guard.ConsoleDpaGuard(
@@ -41,8 +43,16 @@ def _dpa_guard(monkeypatch, tmp_path):
     def guard_for(hub):
         return guard_for_state(hub.state)
 
+    def fence_for(hub):
+        if not hasattr(hub, "_console_probe_fence"):
+            hub._console_probe_fence = console_probe_fence.ConsoleProbeFence(
+                tmp_path / str(id(hub.state)) / "outbox.json")
+            hub._console_probe_fence.confirm_drain({})
+        return hub._console_probe_fence
+
     monkeypatch.setattr(tenants_users.console_dpa_guard, "guard_for", guard_for)
     monkeypatch.setattr(tenants_users.console_dpa_guard, "guard_for_state", guard_for_state)
+    monkeypatch.setattr(console_probe_fence, "fence_for", fence_for)
 
 
 # ── session builders ───────────────────────────────────────────────────────
@@ -91,6 +101,7 @@ class _State:
     tenant_key = StateManager.tenant_key
     update_tenant = StateManager.update_tenant
     delete_tenant = StateManager.delete_tenant
+    get_spoke_tenant = StateManager.get_spoke_tenant
     # The real batch too: the NetBox sync loops write through it.
     batch_tenant_writes = StateManager.batch_tenant_writes
     _tenant_batch_depth = 0
@@ -381,17 +392,154 @@ def test_edit_merge_preserves_existing_fields_as_tenant_admin():
     assert rec["description"] == "original"
 
 # ── DELETE /setup/tenants/{id} ──────────────────────────────────────────────
-def test_delete_tenant_requires_dpa_revocation_even_when_console_is_offline():
-    """A pending or active shared-console owner prevents tenant ID reuse."""
+def test_delete_tenant_journals_offline_console_and_reserves_name(monkeypatch):
+    """Deleting a tenant retains its offline return until the console reconnects."""
     client, hub, holder = _build(_acme_record())
     holder.current = _global_admin()
+    hub.state.system_state["module_metadata"]["offline-console"] = {
+        "module_type": "console", "tenant_id": "shared"}
+
+    async def networks(_hub, require_complete=False):
+        assert require_complete
+        return {"acme": [], "shared": []}
+
+    monkeypatch.setattr(access, "_tenant_networks", networks)
     guard = tenants_users.console_dpa_guard.guard_for(hub)
     guard.remember("offline-console", "acme")
     response = client.delete("/setup/tenants/acme")
-    assert response.status_code == 409
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending"
     assert hub.state.get_tenant("acme") is not None
-    guard.forget("offline-console", "acme")
-    assert client.delete("/setup/tenants/acme").status_code == 200
+    assert guard.pending_deletions("offline-console") == ["acme"]
+
+
+def test_pending_delete_does_not_revoke_active_tenant_tokens(monkeypatch):
+    """A pending tenant remains active, including its existing API credentials."""
+    from contextlib import asynccontextmanager
+    import api_tokens
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    hub.state.system_state["users"] = {"user": {"tenants": ["acme"]}}
+    hub.state.system_state["module_metadata"]["console"] = {
+        "module_type": "console", "tenant_id": "shared"}
+    revoked = []
+
+    @asynccontextmanager
+    async def principal_change(_hub, *, authorize=None, targets=None):
+        if authorize:
+            authorize()
+        revoked.append(targets())
+        yield
+
+    async def networks(_hub, require_complete=False):
+        return {"acme": [], "shared": []}
+
+    monkeypatch.setattr(api_tokens, "principal_change", principal_change)
+    monkeypatch.setattr(access, "_tenant_networks", networks)
+    response = client.delete("/setup/tenants/acme")
+    assert response.json()["status"] == "pending"
+    assert revoked == [([], [])]
+
+
+def test_pending_delete_finalizes_only_after_console_confirms(monkeypatch):
+    """Reconnect returns the port before detaching the tenant and its users."""
+    import asyncio
+    import api
+    import console_return
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    hub.state.system_state["users"] = {"user": {"tenants": ["acme"]}}
+    hub.state.system_state["module_metadata"]["console"] = {
+        "module_type": "console", "tenant_id": "shared"}
+    ended = []
+    monkeypatch.setattr(api, "_invalidate_user_sessions",
+                        lambda _hub, user, **kwargs: ended.append(user))
+
+    async def networks(_hub, require_complete=False):
+        return {"acme": [], "shared": []}
+
+    async def reply(_sid, command, _payload, timeout):
+        if command == "CONSOLE_RETURN_INVENTORY":
+            return {"status": "SUCCESS", "ports": []}
+        if command == "CONSOLE_GET_DPA":
+            return {"status": "SUCCESS", "scoped": None}
+        return {"status": "SUCCESS", "scoped": None, "return_complete": True,
+                "config": {"enabled": False}}
+
+    monkeypatch.setattr(access, "_tenant_networks", networks)
+    hub.request_response = reply
+    import console_probe_fence
+    fence = console_probe_fence.fence_for(hub)
+    fence.confirm_drain({})
+    assert client.delete("/setup/tenants/acme").json()["status"] == "pending"
+    asyncio.run(console_return.finalize_ready(hub))
+    assert hub.state.get_tenant("acme") is not None
+    old_guard = tenants_users.console_dpa_guard.guard_for(hub)
+    hub.state._console_dpa_guard = tenants_users.console_dpa_guard.ConsoleDpaGuard(old_guard.path)
+    asyncio.run(console_return.reconcile_console(hub, "console"))
+    asyncio.run(console_return.finalize_ready(hub))
+    assert hub.state.get_tenant("acme") is None
+    assert hub.state.system_state["users"]["user"]["tenants"] == []
+    assert ended == ["user"]
+    assert not tenants_users.console_dpa_guard.guard_for(hub).deleting("acme")
+
+
+def test_ready_delete_stays_pending_if_new_spoke_is_bound():
+    """A late spoke binding prevents automatic deletion from orphaning the spoke."""
+    import asyncio
+    import console_return
+
+    _, hub, _ = _build(_acme_record())
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.begin_deletion("acme", [])
+    hub.state.system_state["module_metadata"]["late"] = {"tenant_id": "acme"}
+    with pytest.raises(tenants_users.console_dpa_guard.ConsoleDpaGuardError, match="bound"):
+        asyncio.run(console_return.finalize_ready(hub))
+    assert hub.state.get_tenant("acme") is not None
+    assert guard.ready_deletions() == ["acme"]
+
+
+def test_ready_delete_stays_pending_if_console_inventory_changed():
+    """A newly registered console must not be omitted from the return."""
+    import asyncio
+    import console_return
+
+    _, hub, _ = _build(_acme_record())
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.begin_deletion("acme", [])
+    hub.state.system_state["module_metadata"]["late"] = {
+        "module_type": "console", "tenant_id": "shared"}
+    with pytest.raises(tenants_users.console_dpa_guard.ConsoleDpaGuardError, match="inventory"):
+        asyncio.run(console_return.finalize_ready(hub))
+    assert hub.state.get_tenant("acme") is not None
+    assert guard.ready_deletions() == ["acme"]
+
+
+def test_ready_delete_keeps_intent_after_state_save_failure(monkeypatch):
+    """A failed state save cannot erase the deletion journal."""
+    import asyncio
+    import console_return
+
+    _, hub, _ = _build(_acme_record())
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.begin_deletion("acme", [])
+
+    async def fail_save():
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(hub.state, "save_state_now", fail_save)
+    with pytest.raises(OSError, match="disk unavailable"):
+        asyncio.run(console_return.finalize_ready(hub))
+    assert guard.ready_deletions() == ["acme"]
+
+    async def save():
+        pass
+
+    monkeypatch.setattr(hub.state, "save_state_now", save)
+    asyncio.run(console_return.finalize_ready(hub))
+    assert not guard.deleting("acme")
 
 
 # The /setup prefix is Global-Admin-gated by the app middleware (not present in
@@ -641,6 +789,76 @@ def test_delete_tenant_drops_nac_caches(nac_drops):
     assert access.shared_tenant_id() is None
 
 
+def test_delete_without_consoles_waits_for_probe_drain(tmp_path):
+    """An empty console inventory cannot prove earlier probe writes have settled."""
+    import console_probe_fence
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    hub.state.system_state["users"] = {"user": {"tenants": ["acme"]}}
+    hub._console_probe_fence = console_probe_fence.ConsoleProbeFence(tmp_path / "undrained.json")
+
+    response = client.delete("/setup/tenants/acme")
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending"
+    assert hub.state.get_tenant("acme") is not None
+    assert hub.state.system_state["users"]["user"]["tenants"] == ["acme"]
+    assert tenants_users.console_dpa_guard.guard_for(hub).deleting("acme")
+
+
+@pytest.mark.asyncio
+async def test_delete_reauthorizes_without_durable_tokens(monkeypatch):
+    """A demoted administrator cannot create a durable deletion intent."""
+    import asyncio
+
+    import api_tokens
+    import httpx
+
+    client, hub, holder = _build(_acme_record())
+    holder.current = _global_admin()
+    monkeypatch.setattr(api_tokens, "_durable_enabled", False)
+    monkeypatch.setattr(api_tokens, "_identity_lock", None)
+    monkeypatch.setattr(api_tokens, "_identity_loop", None)
+    entered = asyncio.Event()
+    original = api_tokens.principal_change
+
+    async def delete():
+        entered.set()
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            return await http.delete("/setup/tenants/acme")
+
+    async with original(hub):
+        task = asyncio.create_task(delete())
+        await entered.wait()
+        await asyncio.sleep(0)
+        holder.current = _plain_cs_user()
+    response = await task
+    assert response.status_code == 403
+    assert hub.state.get_tenant("acme") is not None
+    assert not tenants_users.console_dpa_guard.guard_for(hub).deleting("acme")
+
+
+@pytest.mark.asyncio
+async def test_group_without_consoles_waits_for_probe_drain(tmp_path, monkeypatch):
+    """Group pruning leaves grants intact until pre-upgrade writes are drained."""
+    import console_probe_fence
+    import main
+
+    hub = _Hub({"group:pending": {"is_tenant_group": True}})
+    hub.state.system_state["users"] = {"user": {"tenants": ["group:pending"]}}
+    hub._console_probe_fence = console_probe_fence.ConsoleProbeFence(tmp_path / "undrained.json")
+
+    async def request_response(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    hub.request_response = request_response
+    await main.LabManagerHub._sync_tenant_groups(hub, "nb-1")
+    assert hub.state.get_tenant("group:pending") is not None
+    assert hub.state.system_state["users"]["user"]["tenants"] == ["group:pending"]
+    assert tenants_users.console_dpa_guard.guard_for(hub).deleting("group:pending")
+
+
 def test_tenant_group_prune_drops_nac_caches(monkeypatch, nac_drops):
     """The NetBox group sync deletes a group that left NetBox, which may be
     the shared tenant, so it drops the NAC caches; a sync that prunes nothing
@@ -748,6 +966,122 @@ def test_tenant_group_prune_ends_the_sessions_of_users_who_lose_it(monkeypatch, 
     assert ended == ["u1"]
 
 
+def test_tenant_group_prune_journals_offline_console(monkeypatch, keep_tenant_cache):
+    """A pruned group retains its offline console return instead of blocking forever."""
+    import asyncio
+    import console_probe_fence
+    import main
+    import routes.cppm as cppm
+
+    monkeypatch.setattr(cppm, "drop_nac_caches", lambda hub: None)
+    hub = _Hub({"group:emea": {"name": "EMEA", "is_tenant_group": True}})
+    hub.state.system_state["module_metadata"]["con"] = {"module_type": "console", "tenant_id": "shared"}
+    guard = tenants_users.console_dpa_guard.guard_for(hub)
+    guard.remember("con", "group:emea")
+    console_probe_fence.fence_for(hub).confirm_drain({})
+
+    async def networks(_hub, require_complete=False):
+        return {"shared": []}
+
+    async def request_response(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    monkeypatch.setattr(access, "_tenant_networks", networks)
+    hub.request_response = request_response
+    asyncio.run(main.LabManagerHub._sync_tenant_groups(hub, "nb-1"))
+    assert "group:emea" in hub.state.tenant_state["tenants"]
+    assert guard.pending_deletions("con") == ["group:emea"]
+    guard.acknowledge_deletion("con", "group:emea")
+    asyncio.run(main.LabManagerHub._sync_tenant_groups(hub, "nb-1"))
+    assert "group:emea" not in hub.state.tenant_state["tenants"]
+    assert not guard.deleting("group:emea")
+
+
+@pytest.mark.asyncio
+async def test_tenant_group_prune_revokes_only_validated_groups(monkeypatch, keep_tenant_cache):
+    """A blocked group keeps its users' API grants when another group is pruned."""
+    from contextlib import asynccontextmanager
+
+    import api_tokens
+    import console_dpa_guard
+    import console_return
+    import main
+    from routes import cppm
+
+    hub = _Hub({"group:blocked": {"is_tenant_group": True},
+                "group:ready": {"is_tenant_group": True}})
+    hub.state.system_state["users"] = {
+        "blocked-user": {"tenants": ["group:blocked"]},
+        "ready-user": {"tenants": ["group:ready"]},
+    }
+    revoked = []
+    original_check = console_return.assert_console_set_unchanged
+
+    def check(hub, guard, tenant):
+        if tenant == "group:blocked":
+            raise console_dpa_guard.ConsoleDpaGuardError("inventory changed")
+        original_check(hub, guard, tenant)
+
+    @asynccontextmanager
+    async def principal_change(_hub, *, authorize, targets):
+        authorize()
+        revoked.append(targets())
+        yield
+
+    async def request_response(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    monkeypatch.setattr(cppm, "drop_nac_caches", lambda hub: None)
+    monkeypatch.setattr(console_return, "assert_console_set_unchanged", check)
+    monkeypatch.setattr(api_tokens, "principal_change", principal_change)
+    monkeypatch.setattr(main, "_invalidate_user_sessions", lambda *args, **kwargs: None)
+    hub.request_response = request_response
+    await main.LabManagerHub._sync_tenant_groups(hub, "nb-1")
+
+    assert revoked == [(["ready-user"], ["group:ready"])]
+    assert "group:blocked" in hub.state.tenant_state["tenants"]
+    assert "group:ready" not in hub.state.tenant_state["tenants"]
+    assert hub.state.system_state["users"]["blocked-user"]["tenants"] == ["group:blocked"]
+
+
+@pytest.mark.asyncio
+async def test_tenant_group_prune_rechecks_before_revoking(monkeypatch, keep_tenant_cache):
+    """Inventory changes while waiting for the identity lock prevent revocation."""
+    from contextlib import asynccontextmanager
+
+    import api_tokens
+    import console_dpa_guard
+    import console_return
+    import main
+
+    hub = _Hub({"group:ready": {"is_tenant_group": True}})
+    changed = False
+    revoked = []
+
+    def check(_hub, _guard, _tenant):
+        if changed:
+            raise console_dpa_guard.ConsoleDpaGuardError("inventory changed")
+
+    @asynccontextmanager
+    async def principal_change(_hub, *, authorize, targets):
+        nonlocal changed
+        changed = True
+        authorize()
+        revoked.append(targets())
+        yield
+
+    async def request_response(*args, **kwargs):
+        return {"payload": {"data": {"status": "SUCCESS", "groups": []}}}
+
+    monkeypatch.setattr(console_return, "assert_console_set_unchanged", check)
+    monkeypatch.setattr(api_tokens, "principal_change", principal_change)
+    hub.request_response = request_response
+    with pytest.raises(console_dpa_guard.ConsoleDpaGuardError, match="inventory changed"):
+        await main.LabManagerHub._sync_tenant_groups(hub, "nb-1")
+    assert not revoked
+    assert "group:ready" in hub.state.tenant_state["tenants"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_write", [False, True])
 async def test_tenant_group_prune_requires_durable_revocation(
@@ -827,7 +1161,6 @@ def test_pending_console_deletion_blocks_name_reuse_without_changing_shared_tena
     holder.current = _global_admin()
     guard = tenants_users.console_dpa_guard.guard_for(hub)
     guard.begin_deletion("acme", ["console-1"])
-    guard.commit_deletion("acme")
 
     assert c.post("/setup/tenants", json={"tenant_id": "ACME"}).status_code == 409
     response = c.post("/setup/tenant", json={
@@ -836,6 +1169,7 @@ def test_pending_console_deletion_blocks_name_reuse_without_changing_shared_tena
     assert response.status_code == 409
     assert hub.state.tenant_state["tenants"]["shared"]["shared"] is True
     guard.acknowledge_deletion("console-1", "acme")
+    guard.commit_deletion("acme")
     assert c.post("/setup/tenants", json={"tenant_id": "acme"}).status_code == 200
 
 

@@ -4,7 +4,36 @@ import json
 
 import pytest
 
-from console_dpa_guard import ConsoleDpaGuard, ConsoleDpaGuardError
+from console_dpa_guard import ConsoleDpaGuard, ConsoleDpaGuardError, plan_return_ports
+
+
+def _port(pid, owner="", ip="", hardware="hw", present=True):
+    """Build a console inventory entry for ownership planning."""
+    return {"port_id": pid, "tenant_id": owner, "owner_revision": "old-" + pid,
+            "device_ip": ip, "hardware": hardware, "present": present, "transitioning": False}
+
+
+def test_return_plan_covers_explicit_and_subnet_ports():
+    """Move the deleted tenant's explicit and unique subnet-visible ports only."""
+    ports = [_port("explicit", "a", hardware="hw1"),
+             _port("inferred", "shared", "192.0.2.10", "hw2"),
+             _port("other", "b", "192.0.2.11", "hw3"),
+             _port("unrelated", "", "198.51.100.10", "hw4")]
+    prefixes = {"a": ["192.0.2.0/24"], "b": ["203.0.113.0/24"]}
+    plan = plan_return_ports("a", "shared", ports, prefixes)
+    assert set(plan) == {"explicit", "inferred"}
+    assert plan["explicit"]["owner"] == "a"
+    assert plan["inferred"]["owner"] == "shared"
+    assert plan["inferred"]["device_ip"] == "192.0.2.10"
+
+
+def test_return_plan_rejects_overlap_and_missing_assigned_hardware():
+    """Do not guess a subnet owner or silently omit an offline assigned port."""
+    with pytest.raises(ConsoleDpaGuardError, match="overlapping"):
+        plan_return_ports("a", "shared", [_port("p", "", "192.0.2.1")],
+                          {"a": ["192.0.2.0/24"], "b": ["192.0.2.0/25"]})
+    with pytest.raises(ConsoleDpaGuardError, match="missing"):
+        plan_return_ports("a", "shared", [_port("p", "a", present=False)], {"a": []})
 
 
 def test_guard_keeps_possible_owners_until_fenced(tmp_path):
@@ -30,17 +59,50 @@ def test_deletion_journal_survives_restart_until_every_console_confirms(tmp_path
     guard.begin_deletion("tenant-a", ["console-2", "console-1", "console-1"])
     guard = ConsoleDpaGuard(path)
     assert guard.deleting(" TENANT-A ")
-    assert guard.pending_deletions("console-1") == []
+    assert guard.pending_deletions("console-1") == ["tenant-a"]
     with pytest.raises(ConsoleDpaGuardError):
-        guard.acknowledge_deletion("console-1", "tenant-a")
-    guard.commit_deletion("tenant-a")
+        guard.commit_deletion("tenant-a")
     guard.acknowledge_deletion("console-1", "tenant-a")
     guard = ConsoleDpaGuard(path)
     assert guard.consoles("tenant-a") == []
     assert guard.pending_deletions("console-2") == ["tenant-a"]
     assert guard.deleting("tenant-a")
     guard.acknowledge_deletion("console-2", "tenant-a")
+    guard = ConsoleDpaGuard(path)
+    assert guard.ready_deletions() == ["tenant-a"]
+    guard.commit_deletion("tenant-a")
     assert not ConsoleDpaGuard(path).deleting("tenant-a")
+
+
+def test_deletion_journal_preserves_return_evidence_and_plan(tmp_path):
+    """Keep subnet context and the exact operation across a lost reply and restart."""
+    path = tmp_path / "owners.json"
+    guard = ConsoleDpaGuard(path)
+    prefixes = {"tenant-a": ["192.0.2.0/24"], "tenant-b": ["198.51.100.0/24"]}
+    guard.begin_deletion("tenant-a", ["con"], prefixes, {"con": "shared"})
+    ports = plan_return_ports("tenant-a", "shared", [_port("p", "tenant-a")], prefixes)
+    guard.record_return_plan("con", "tenant-a", "operation-1", ports)
+    guard = ConsoleDpaGuard(path)
+    context = guard.deletion_context("con", "tenant-a")
+    assert context == {"prefixes": prefixes, "pool": "shared",
+                       "plan": {"operation": "operation-1", "ports": ports}}
+    guard.record_return_plan("con", "tenant-a", "operation-1", ports)
+    with pytest.raises(ConsoleDpaGuardError, match="already exists"):
+        guard.record_return_plan("con", "tenant-a", "operation-2", ports)
+    guard.acknowledge_deletion("con", "tenant-a")
+    guard = ConsoleDpaGuard(path)
+    assert guard.ready_deletions() == ["tenant-a"]
+    assert guard.has_pending_console("con")
+    guard.commit_deletion("tenant-a")
+
+
+def test_deletion_journal_rejects_bad_snapshot_before_writing(tmp_path):
+    """Do not persist invalid evidence that could misattribute a device."""
+    path = tmp_path / "owners.json"
+    guard = ConsoleDpaGuard(path)
+    with pytest.raises(ConsoleDpaGuardError):
+        guard.begin_deletion("tenant-a", ["con"], {"tenant-a": ["bad"]}, {"con": "shared"})
+    assert not path.exists()
 
 
 def test_guard_loads_previous_registry_format(tmp_path):
@@ -50,23 +112,7 @@ def test_guard_loads_previous_registry_format(tmp_path):
     path.with_name(path.name + ".initialized").write_text("old")
     guard = ConsoleDpaGuard(path)
     guard.begin_deletion("a", ["con"])
-    guard.commit_deletion("a")
     assert ConsoleDpaGuard(path).pending_deletions("con") == ["a"]
-
-
-def test_prepared_deletion_can_only_be_cancelled_before_commit(tmp_path):
-    """Restart recovery can distinguish an intent from a durable deletion."""
-    path = tmp_path / "owners.json"
-    guard = ConsoleDpaGuard(path)
-    guard.begin_deletion("tenant-a", ["con"])
-    guard = ConsoleDpaGuard(path)
-    assert guard.prepared_deletions() == ["tenant-a"]
-    guard.cancel_deletion("tenant-a")
-    assert not guard.deleting("tenant-a")
-    guard.begin_deletion("tenant-a", ["con"])
-    guard.commit_deletion("tenant-a")
-    with pytest.raises(ConsoleDpaGuardError):
-        guard.cancel_deletion("tenant-a")
 
 
 def test_deletion_journal_failure_blocks_further_operations(monkeypatch, tmp_path):
