@@ -13,6 +13,10 @@ A standalone autonomous bot that polls GitHub repos for issues labeled `automate
 
 ## What it does
 
+Repository-scoped code-submission keys let a caller send a Git diff or commit patch to AB without a GitHub account. With automatic publication enabled, AB opens a `dev` PR; its existing PR review and opt-in auto-merge settings determine whether it merges. AB's CI check blocks known failures but permits pending or unknown checks unless GitHub branch protection requires them. See AB's `docs/ab.md` for the request fields and configuration.
+
+Treat these keys as GitHub write access: submitted workflows or tests can run with repository permissions and access configured secrets. AB does not execute submitted code on its own host before publication.
+
 Advisory PR summaries can opt into [hub-owned LLM routing](llm.md) per repository
 without changing AppBuilder's model picker or final review policy.
 
