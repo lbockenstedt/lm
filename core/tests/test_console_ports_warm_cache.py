@@ -150,6 +150,76 @@ def _port(pid, alias="", hostname=""):
             "probe": {"identity": {"hostname": hostname}}}
 
 
+@pytest.mark.parametrize("route", ["/api/console/settings", "/api/console/open"])
+@pytest.mark.parametrize("inventory", [
+    None,
+    {"status": "ERROR", "ports": []},
+    {"status": "SUCCESS", "ports": None},
+    {"status": "SUCCESS", "ports": [{"port_id": "other", "tenant_id": ""}]},
+    {"status": "SUCCESS", "ports": [{"port_id": "p1"}]},
+    {"status": "SUCCESS", "ports": [{"port_id": "p1", "tenant_id": []}]},
+    {"status": "SUCCESS", "ports": [{"port_id": "p1", "tenant_id": "", "probe": {"identity": []}}]},
+    {"status": "SUCCESS", "ports": [{"port_id": "p1", "tenant_id": ""},
+                                     {"port_id": "p1", "tenant_id": "other"}]},
+])
+def test_port_actions_fail_closed_on_unconfirmed_ownership(monkeypatch, route, inventory):
+    """No session or port action is issued without a valid unique live owner."""
+    hub = _Hub(connected=["con"])
+    hub.state = _State(tenants={"con": "acme"})
+    calls = []
+
+    async def request_response(_sid, cmd, _payload, **_kwargs):
+        calls.append(cmd)
+        if inventory is None:
+            raise RuntimeError("offline")
+        return {"payload": {"data": inventory}}
+
+    hub.request_response = request_response
+    hub.register_console_session = lambda *_args: calls.append("registered")
+    ctx = _ctx()
+    ctx._is_admin = lambda _sess: False
+    ctx._session_user = lambda _request: {"user": {"tenants": ["acme"]}}
+    monkeypatch.setattr(_FakeAccess, "spoke_visible_to_session", lambda _sess, tenant: tenant == "acme")
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    response = TestClient(app).post(route, json={"spoke_id": "con", "port_id": "p1"})
+    assert response.status_code == 503
+    assert calls == ["CONSOLE_LIST_PORTS"]
+
+
+@pytest.mark.parametrize("route", ["/api/console/settings", "/api/console/open"])
+@pytest.mark.parametrize(("override", "expected"), [("", 200), ("other", 403)])
+def test_port_actions_use_live_override(monkeypatch, route, override, expected):
+    """An explicit foreign port owner must not inherit the console's owner."""
+    hub = _Hub(connected=["con"])
+    hub.state = _State(tenants={"con": "acme"})
+    calls = []
+
+    async def request_response(_sid, cmd, _payload, **_kwargs):
+        calls.append(cmd)
+        data = {"status": "SUCCESS"}
+        if cmd == "CONSOLE_LIST_PORTS":
+            data["ports"] = [{"port_id": "p1", "tenant_id": override, "probe": {}}]
+        return {"payload": {"data": data}}
+
+    hub.request_response = request_response
+    hub.register_console_session = lambda *_args: calls.append("registered")
+    ctx = _ctx()
+    ctx._is_admin = lambda _sess: False
+    ctx._session_user = lambda _request: {"user": {"tenants": ["acme"]}}
+    monkeypatch.setattr(_FakeAccess, "spoke_visible_to_session", lambda _sess, tenant: tenant == "acme")
+    app = FastAPI()
+    app.state.hub = hub
+    console.register(app, hub, ctx)
+    response = TestClient(app).post(route, json={"spoke_id": "con", "port_id": "p1"})
+    assert response.status_code == expected
+    if expected == 403:
+        assert calls == ["CONSOLE_LIST_PORTS"]
+    else:
+        assert "CONSOLE_OPEN" in calls or "CONSOLE_SET_SETTINGS" in calls
+
+
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 def test_live_fetch_persists_to_warm_cache():

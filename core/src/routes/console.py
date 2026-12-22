@@ -538,27 +538,37 @@ def register(app, hub, ctx):
         identify, config get/push). A non-admin may only act on a port it can see
         in the listing (see :func:`_console_tenant_ok`): dedicated to one of its
         tenants, or a SHARED-tenant device whose IP is in its prefixes. Admin
-        bypasses. The port's effective tenant + device IP are resolved from
-        CONSOLE_LIST_PORTS (best-effort: a fetch failure falls back to the
-        agent's whole-agent tenant, fail-closed if that isn't accessible)."""
+        bypasses. The port's effective tenant + device IP must come from a
+        successful, unambiguous live CONSOLE_LIST_PORTS reply."""
         # Must be logged in; admins can act on any port.
         sess = _session_user(request)
         if not sess:
             raise HTTPException(status_code=401, detail="Authentication required")
         if _is_admin(sess):
             return
-        # Look up the port's tenant override and device IP from the agent (best effort).
         pid = str(port_id or "").strip()
-        override, device_ip = "", None
-        if pid:
-            try:
-                lr = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
-                match = next((x for x in (_console_unwrap(lr).get("ports") or [])
-                              if str(x.get("port_id", "")) == pid), None)
-                override = (match or {}).get("tenant_id") or ""
-                device_ip = ((match or {}).get("probe") or {}).get("identity", {}).get("ip")
-            except Exception:  # noqa: BLE001
-                pass
+        if not pid:
+            raise HTTPException(status_code=400, detail="port_id is required")
+        try:
+            lr = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
+            data = _console_unwrap(lr)
+        except Exception:
+            logger.warning("console port authorization inventory unavailable")
+            raise HTTPException(status_code=503, detail="Console port ownership unavailable") from None
+        if (not isinstance(data, dict) or data.get("status") not in ("SUCCESS", "OK")
+                or not isinstance(data.get("ports"), list)
+                or any(not isinstance(row, dict) or not isinstance(row.get("port_id"), str)
+                       for row in data["ports"])):
+            raise HTTPException(status_code=503, detail="Console port ownership unavailable")
+        matches = [row for row in data["ports"] if row["port_id"] == pid]
+        if len(matches) != 1 or not isinstance(matches[0].get("tenant_id"), str):
+            raise HTTPException(status_code=503, detail="Console port ownership unavailable")
+        match = matches[0]
+        probe = match.get("probe", {})
+        identity = probe.get("identity", {}) if isinstance(probe, dict) else None
+        if not isinstance(identity, dict):
+            raise HTTPException(status_code=503, detail="Console port ownership unavailable")
+        override, device_ip = match["tenant_id"], identity.get("ip")
         # The port's tenant (override, else the agent's) must pass the tenant check.
         eff = override or (hub.state.get_spoke_tenant(sid) or "")
         if not await _console_tenant_ok(sess, sid, eff, device_ip):
@@ -2689,7 +2699,6 @@ def register(app, hub, ctx):
         Console spoke (request/response). The reader then pushes CONSOLE_DATA_UP,
         which the browser drains via /ws/console-serial/{session_id}."""
         sess = _session_user(request)
-        admin = _is_admin(sess)
         hub = app.state.hub
         # Read the JSON body (defaulting to {}); get the spoke, port and mode (default "rw").
         try:
@@ -2703,23 +2712,7 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=503, detail="No spoke connected")
         if not port_id:
             raise HTTPException(status_code=400, detail="port_id is required")
-        # Enforce the port's effective tenant for non-admins — same rule as the
-        # /api/console/ports listing (dedicated own-tenant, or a SHARED device
-        # routed by its IP to the caller's prefixes).
-        if not admin:
-            override, device_ip = "", None
-            try:
-                lr = await hub.request_response(sid, "CONSOLE_LIST_PORTS", {}, timeout=60.0)
-                match = next((x for x in (_console_unwrap(lr).get("ports") or [])
-                              if x.get("port_id") == port_id), None)
-                override = (match or {}).get("tenant_id") or ""
-                device_ip = ((match or {}).get("probe") or {}).get("identity", {}).get("ip")
-            except Exception:
-                pass
-            eff = override or (hub.state.get_spoke_tenant(sid) or "")
-            if not await _console_tenant_ok(sess, sid, eff, device_ip):
-                raise HTTPException(status_code=403,
-                                    detail="not authorized for this console port's tenant")
+        await _assert_port_tenant(request, sid, port_id)
         # Create the session id and tokens, and register the session on the hub.
         session_id = str(uuid.uuid4())
         ws_token = secrets.token_urlsafe(32)

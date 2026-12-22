@@ -447,7 +447,8 @@ front door, so many console servers are reachable through one address.
   (`CONSOLE_SET_TENANT`) so one console host can serve ports to different tenants. The
   effective tenant for a port is the per-port override if set, else the agent's tenant;
   `/api/console/ports` reports all three (effective/override/agent) and hides ports a
-  non-admin can't access.
+  non-admin can't access. Non-admin port actions require an unambiguous live port
+  inventory; if ownership cannot be confirmed, they return 503 rather than using cached data.
 - **Permissions.** Everything under `/api/console/*` (list/open/settings/detect-baud/
   identify) is gated by the `console` right; the separate config read/push endpoints
   additionally require `console_write` — a higher tier, since those can change a live
