@@ -274,6 +274,10 @@ def test_ab_worker_progress_is_correlated_scoped_and_expires(monkeypatch, tmp_pa
         current = await pool.ab_complete(status_request, ["ab"])
         assert current["worker_state"] == "executing"
         assert current["worker_name"] == "Worker Alpha" and current["model"] == JOB["model"]
+        journal_key = next(iter(pool.ab_requests.live_status_seen))
+        pool.ab_requests.live_status_seen[journal_key] -= 25
+        cached = await pool.ab_complete(status_request, ["ab"])
+        assert 25 <= cached["worker_age_s"] < 26
         other = await pool.ab_complete(status_request, ["other"])
         assert other["request_state"] == "unknown" and "worker_name" not in other
         foreign = await pool.ab_requests.request(status_request, "tenant-b", ["ab"], lambda: None)

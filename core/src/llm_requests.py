@@ -45,9 +45,10 @@ class RequestJournal:
     def _status_payload(self, key):
         """Extract bounded additive queue-progress fields for a live request."""
         live = self.live_status.get(key)
+        age = max(0.0, time.monotonic() - self.live_status_seen.get(key, 0))
         if (not isinstance(live, dict)
                 or (self.live_status_ttl is not None
-                    and time.monotonic() - self.live_status_seen.get(key, 0) >= self.live_status_ttl)
+                    and age >= self.live_status_ttl)
                 or (callable(self.live_status_valid.get(key)) and not self.live_status_valid[key]())):
             return {}
         out = {}
@@ -56,6 +57,8 @@ class RequestJournal:
         for field in ("position", "queued", "waited_s", "queue_scope", "worker_state", "worker_name", "model"):
             if live.get(field) is not None:
                 out[field] = live[field]
+        if live.get("worker_state") == "executing":
+            out["worker_age_s"] = round(age, 3)
         return out
 
     def _file(self, key):
