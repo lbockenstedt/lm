@@ -54,6 +54,8 @@ async def env(tmp_path, monkeypatch):
         """Return full caller-visible lists and controlled deletion/rejection/uncertainty."""
         state.calls.append(request)
         if request.method == "GET":
+            if state.mode == "inventory_forbidden":
+                return httpx.Response(403, text="vendor-poison-secret")
             if state.mode == "verify_forbidden" and state.after_delete:
                 return httpx.Response(403)
             body = {"items": list(state.keys.values()), "count": len(state.keys)}
@@ -98,6 +100,25 @@ async def inventory(env):
     """Collect the initial complete evidence with no external write."""
     await env.service.audit("t1", env.instance_id)
     return env.service.report("t1")["instances"][0]
+
+
+@pytest.mark.asyncio
+async def test_inventory_surfaces_greenlake_denial_without_exposing_vendor_response(env):
+    """A tenant admin gets actionable provider-denial guidance, not a generic 5xx."""
+    app = FastAPI()
+    session = {"user": {"permissions": {"role": "tenant_admin"}, "tenants": ["t1"]}}
+    register(app, env.hub, SimpleNamespace(_session_user=lambda request: session))
+    env.mode = "inventory_forbidden"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test.invalid") as client:
+        response = await client.post("/tenant/compliance/credentials/audit", json={
+            "tenant": "t1", "instance_id": env.instance_id})
+    assert response.status_code == 403
+    assert "GreenLake" in response.json()["detail"]
+    assert "Workspace" in response.json()["detail"] and "View" in response.json()["detail"]
+    assert "vendor-poison-secret" not in response.text
+    report = env.service.report("t1")["instances"][0]
+    assert report["deletion_blocked"] and "GreenLake" in report["error"]
+    assert not any(request.method == "DELETE" for request in env.calls)
 
 
 @pytest.mark.asyncio
@@ -680,7 +701,7 @@ async def test_failed_intent_save_prevents_delete_and_foreign_ids_do_not_allocat
 async def test_api_write_guards_reject_global_read_only_and_foreign_admins(env, permissions, tenants):
     """Credential routes retain the owning, non-read-only tenant-admin boundary."""
     app = FastAPI()
-    session = {"permissions": permissions, "user": {"tenants": tenants}}
+    session = {"user": {"permissions": permissions, "tenants": tenants}}
     register(app, env.hub, SimpleNamespace(_session_user=lambda request: session))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test.invalid") as client:
         response = await client.post("/tenant/compliance/credentials/audit", json={

@@ -79,3 +79,40 @@ def test_protected_credentials_named_confirmation_and_flag_icon(hub_url_and_sess
             assert not errors
         finally:
             browser.close()
+
+
+def test_inventory_provider_denial_is_visible_to_tenant_admin(hub_url_and_session):
+    """A denied inventory displays the provider-specific guidance, not a generic server error."""
+    base, token = hub_url_and_session
+    data = {"instances": [{"id": "workspace", "name": "Workspace", "vault_name": "identity",
+        "protected": [], "history": [], "fetched_at": None, "cached": False,
+        "error": "", "deletion_blocked": True, "credentials": []}]}
+    message = ("GreenLake denied credential inventory (HTTP 403). Check the API client's "
+               "GreenLake Cloud Platform Workspace / View permission and workspace scope.")
+
+    def respond(route):
+        """Return synthetic cache and a sanitized provider denial."""
+        if route.request.method == "POST":
+            route.fulfill(status=403, json={"detail": message})
+        else:
+            route.fulfill(json=data)
+
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/tenant/compliance/credentials**", respond)
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("""() => {
+                currentTenant = 't1'; currentUser = {permissions: {role: 'tenant_admin'}};
+                _rebuildMainNav([], []);
+                setView('compliance'); setSubView('API Credentials');
+            }""")
+            root = page.locator("#compliance-content")
+            root.get_by_role("button", name="Inventory now").click()
+            root.get_by_text(message, exact=True).wait_for()
+        finally:
+            browser.close()
