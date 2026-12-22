@@ -356,20 +356,42 @@ async function osuLoad() {
     catch (e) { const b = document.getElementById('osu-body'); if (b) b.innerHTML = safeHtml`<p class="text-xs text-red-500">${e.message || e}</p>`; }
 }
 
+// The one toast after a check, for every node in the reply. Each node is judged
+// the way its row is (_osuClassify): unreachable first, then a failed check, and
+// only then a scan still running. So a failure is reported even while other
+// nodes are still going, and a cached unreachable row never reads as "scanning".
+// 'scanning' is the startup package scan; 'checking' is the read-only verification
+// that follows a finished scan, and is named as such. Returns {text, kind} for showToast.
+function _osuCheckToast(nodes) {
+    // Failures first: unreachable, then a check that failed (not counted twice).
+    const unreachable = nodes.filter(n => n.unreachable).length;
+    const failed = nodes.filter(n => !n.unreachable && n.check_failed).length;
+    // Still running: only nodes that are neither unreachable nor failed.
+    const open = nodes.filter(n => !n.unreachable && !n.check_failed);
+    const scanning = open.filter(n => n.scan_status === 'scanning').length;
+    const checking = open.filter(n => n.scan_status === 'checking').length;
+    const running = [];
+    if (scanning) running.push(`${scanning} still scanning for packages`);
+    if (checking) running.push(`${checking} verifying a finished scan`);
+    if (unreachable || failed) {
+        const parts = [];
+        if (unreachable) parts.push(`${unreachable} unreachable`);
+        if (failed) parts.push(`${failed} failed`);
+        const text = `Update check failed on ${unreachable + failed} node(s): ${parts.join(', ')}.`;
+        return { text: running.length ? `${text} ${running.join(', ')}.` : text, kind: 'error' };
+    }
+    if (running.length) return { text: `Update check running: ${running.join(', ')}.`, kind: 'info' };
+    return { text: 'Update check complete.', kind: 'success' };
+}
+
 async function osuCheck() {
     const st = document.getElementById('osu-status');
     if (st) st.textContent = 'checking every node…';
     try {
         const data = await apiJson('/api/os-updates/check', { method: 'POST', body: JSON.stringify({ refresh: true }) });
         _osuRender(data);
-        const nodes = data.nodes || [];
-        if (nodes.some(n => n.scan_status === 'scanning' || n.scan_status === 'checking')) {
-            showToast('Some package scans are still running.', 'info');
-        } else if (nodes.some(n => n.check_failed || n.unreachable)) {
-            showToast('Some update checks failed.', 'error');
-        } else {
-            showToast('Update check complete.', 'success');
-        }
+        const toast = _osuCheckToast(data.nodes || []);
+        showToast(toast.text, toast.kind);
     }
     catch (e) { showToast('Check failed: ' + (e.message || e), 'error'); }
     finally { if (st) st.textContent = ''; }
@@ -915,10 +937,10 @@ function _osuClassify(n, run, busy) {
         badge = n.count ? _osuBadge(`updated, ${n.count} left`, 'amber') : _osuBadge('updated', 'emerald');
     }
     else if (n.unreachable) { group = 'attention'; badge = _osuBadge('unreachable', 'red'); }
+    else if (n.check_failed) { group = 'attention'; badge = _osuBadge('check failed', 'red'); }
     else if (n.scan_status === 'scanning' || n.scan_status === 'checking') {
         group = 'unchecked'; badge = _osuBadge(n.scan_status === 'scanning' ? 'scanning…' : 'checking…', 'slate');
     }
-    else if (n.check_failed) { group = 'attention'; badge = _osuBadge('check failed', 'red'); }
     else if (n.checked === false) { group = 'unchecked'; badge = _osuBadge('not checked yet', 'slate'); }
     else if (n.apply_blocker && !n.count) { group = 'attention'; badge = _osuBadge('blocked', 'amber'); }
     else if (!n.count) { group = _osuNeedsReboot(n) ? 'attention' : 'current'; badge = _osuBadge('up to date', 'emerald'); }

@@ -218,7 +218,7 @@ def test_idle_page_observes_post_reboot_scan(hub_url_and_session):  # noqa: F811
 def test_failed_check_is_not_up_to_date(hub_url_and_session):  # noqa: F811
     base, token = hub_url_and_session
     data = {"totals": {}, "nodes": [
-        _node("pve1", "Acme", eligible=None, check_failed=True,
+        _node("pve1", "Acme", eligible=None, check_failed=True, scan_status="scanning",
               reason="package listing failed"),
     ]}
     with sync_api.sync_playwright() as p:
@@ -249,6 +249,84 @@ def test_failed_check_is_not_up_to_date(hub_url_and_session):  # noqa: F811
             row.get_by_text("2 pending", exact=True).wait_for(state="attached", timeout=10000)
         finally:
             browser.close()
+
+
+def _check_toast(base, token, nodes):
+    """Run "Check for updates" against ``nodes`` and return ``(text, colour)`` of the toast it
+    raises: the message, and the toast's background (red for an error, green otherwise)."""
+    data = {"totals": {}, "nodes": nodes}
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/api/os-updates", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/check", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            page.get_by_role("button", name="Check for updates").click()
+            # Other toasts (the button's "Loading…", a fixture hub's "busy" from an unmocked
+            # config route) can show too; the result is the one that says "Update check".
+            toast = page.locator(".lm-toast").filter(has_text="Update check").last
+            toast.wait_for(state="attached")
+            # The message is the first span; the dismiss button is a sibling, not part of the text.
+            return (toast.locator("span").first.text_content(),
+                    toast.evaluate("e => getComputedStyle(e).backgroundColor"))
+        finally:
+            browser.close()
+
+
+# showToast colours: error red, info and success green (WebUI/main.js).
+TOAST_ERROR, TOAST_GREEN = "rgb(204, 31, 26)", "rgb(6, 134, 103)"
+
+
+def test_os_updates_check_toast_reports_failures_while_others_run(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    text, colour = _check_toast(base, token, [
+        _node("fw-01", "Acme", eligible=None, unreachable=True),
+        _node("pve1", "Acme", eligible=None, check_failed=True),
+        _node("pve2", "Acme", eligible=None, scan_status="scanning"),
+        _node("pve3", "Acme", eligible=None, scan_status="checking"),
+    ])
+    # Failures win over running work, and the running work is named as the right kind.
+    assert text == ("Update check failed on 2 node(s): 1 unreachable, 1 failed. "
+                    "1 still scanning for packages, 1 verifying a finished scan.")
+    assert colour == TOAST_ERROR
+
+
+def test_os_updates_check_toast_keeps_unreachable_over_an_overlaid_scan(hub_url_and_session):  # noqa: F811
+    # The hub can overlay a live startup scan onto a row cached as unreachable. The row is still
+    # unreachable (_osuClassify checks that first), so the toast must report a failure, not a scan.
+    base, token = hub_url_and_session
+    text, colour = _check_toast(base, token, [
+        _node("pve1", "Acme", eligible=None, unreachable=True, scan_status="scanning"),
+    ])
+    assert text == "Update check failed on 1 node(s): 1 unreachable."
+    assert colour == TOAST_ERROR
+
+
+def test_os_updates_check_toast_names_a_scan_and_a_verification(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    text, colour = _check_toast(base, token, [
+        _node("pve1", "Acme", eligible=None, scan_status="scanning"),
+        _node("pve2", "Acme", eligible=None, scan_status="checking"),
+        _node("pve3", "Acme", 2),
+    ])
+    assert text == "Update check running: 1 still scanning for packages, 1 verifying a finished scan."
+    assert colour == TOAST_GREEN
+
+
+def test_os_updates_check_toast_says_complete_only_when_every_node_is(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    text, colour = _check_toast(base, token, [_node("pve1", "Acme", 2), _node("pve2", "Acme")])
+    assert text == "Update check complete."
+    assert colour == TOAST_GREEN
 
 
 # Two different tenants are both named "Zulu": they must stay separate groups.
