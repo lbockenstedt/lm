@@ -871,8 +871,8 @@ class HubOsUpdatesMixin:
                 if (scan_token and covered and isinstance(scan_checked_mono, (int, float))
                         and entries is not None and entries.get(route) is scan_entry_at_start
                         and self._osu_scan_target(route, n.get("_scan_owner", ""))):
-                    settled_token = scan_entry_at_start["token"] if scan_entry_at_start else scan_token
-                    entries[route] = {"token": settled_token, "owner": n.get("_scan_owner", ""),
+                    settled_token = scan_entry_at_start["scan_identity"] if scan_entry_at_start else scan_token
+                    entries[route] = {"scan_identity": settled_token, "owner": n.get("_scan_owner", ""),
                                       "display": "verified", "verified_boot": scan_token[2],
                                       "verified_mono": scan_checked_mono}
             inv = n.pop("_inventory", None)
@@ -952,7 +952,7 @@ class HubOsUpdatesMixin:
             entries.pop(stale, None)
         token = _osu_scan_token(scan)
         old = entries.get(route)
-        if old is None or old["token"] != token or old["owner"] != owner:
+        if old is None or old["scan_identity"] != token or old["owner"] != owner:
             state = token[1] if token else "error"
             older_than_verified = (old and old.get("display") == "verified" and token
                                    and token[1] == "completed" and old.get("owner") == owner
@@ -960,9 +960,9 @@ class HubOsUpdatesMixin:
                                    and isinstance(old.get("verified_mono"), (int, float))
                                    and old["verified_mono"] > self._osu_monotonic() - scan["age_seconds"])
             if older_than_verified:
-                old["token"] = token
+                old["scan_identity"] = token
             else:
-                entries[route] = {"token": token, "owner": owner,
+                entries[route] = {"scan_identity": token, "owner": owner,
                                   "display": "checking" if state == "completed" else state}
         entry = entries[route]
         if not token or token[1] != "completed" or entry["display"] == "verified":
@@ -988,7 +988,7 @@ class HubOsUpdatesMixin:
             async with self._osu_check_lock():
                 entry = getattr(self, "_osu_scan_events", {}).get(route)
                 target = self._osu_scan_target(route, owner)
-                if not target or not entry or entry["token"] != token or entry["owner"] != owner:
+                if not target or not entry or entry["scan_identity"] != token or entry["owner"] != owner:
                     return
                 run = self._osu_state().get("run")
                 item = next((i for i in (run or {}).get("items", [])
@@ -1004,7 +1004,7 @@ class HubOsUpdatesMixin:
                 current_item = next((i for i in (current or {}).get("items", [])
                                      if i.get("key") == f"{route[0]}:{route[1]}"), None)
                 if (not self._osu_scan_target(route, owner) or not entry
-                        or entry["token"] != token or entry["owner"] != owner
+                        or entry["scan_identity"] != token or entry["owner"] != owner
                         or current is not run or (current_item or {}).get("status") != phase):
                     return
                 if row.get("_scan_token") != token or row.get("_strict_ok") is not True:
@@ -1017,7 +1017,7 @@ class HubOsUpdatesMixin:
         except Exception as exc:  # noqa: BLE001 - a diagnostic must not break heartbeat processing
             logger.warning("OS-UPDATE: startup scan verification failed (%s)", type(exc).__name__)
             entry = getattr(self, "_osu_scan_events", {}).get(route)
-            if entry and token == entry["token"] and owner == entry["owner"]:
+            if entry and token == entry["scan_identity"] and owner == entry["owner"]:
                 entry["display"] = "error"
 
     def _osu_catchup_due(self) -> List[Dict[str, str]]:
