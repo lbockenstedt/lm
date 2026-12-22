@@ -21,30 +21,39 @@ class RequestJournal:
     """Keep bounded private JSON receipts; no prompts or credentials are stored."""
 
     TTL = 172800
+    LIVE_STATUS_TTL = 90
 
-    def __init__(self, path):
+    def __init__(self, path, *, live_status_ttl=None):
         """Resolve the state path lazily and retain live tasks independently of sockets."""
         self.path = path
+        self.live_status_ttl = live_status_ttl
         self.running = {}
         self.live_status = {}
+        self.live_status_seen = {}
+        self.live_status_valid = {}
         self.lock = asyncio.Lock()
         self.pruned_at = 0
         self.receipts = 0
 
-    def set_live_status(self, key, info):
+    def set_live_status(self, key, info, *, valid=None):
         """Record volatile queue/running progress for an active request (never written to disk)."""
         if key in self.running and isinstance(info, dict):
             self.live_status[key] = dict(info)
+            self.live_status_seen[key] = time.monotonic()
+            self.live_status_valid[key] = valid
 
     def _status_payload(self, key):
         """Extract bounded additive queue-progress fields for a live request."""
         live = self.live_status.get(key)
-        if not isinstance(live, dict):
+        if (not isinstance(live, dict)
+                or (self.live_status_ttl is not None
+                    and time.monotonic() - self.live_status_seen.get(key, 0) >= self.live_status_ttl)
+                or (callable(self.live_status_valid.get(key)) and not self.live_status_valid[key]())):
             return {}
         out = {}
         if isinstance(live.get("state"), str):
             out["queue_state"] = live["state"]
-        for field in ("position", "queued", "waited_s"):
+        for field in ("position", "queued", "waited_s", "queue_scope", "worker_state", "worker_name", "model"):
             if live.get(field) is not None:
                 out[field] = live[field]
         return out
@@ -172,6 +181,7 @@ class RequestJournal:
             self.receipts += 1
             if isinstance(initial_status, dict):
                 self.live_status[key] = dict(initial_status)
+                self.live_status_seen[key] = time.monotonic()
             if callable(on_admit):
                 on_admit(key)
             task = asyncio.create_task(self._run(key, row, run))
@@ -227,3 +237,5 @@ class RequestJournal:
             async with self.lock:
                 self.running.pop(key, None)
                 self.live_status.pop(key, None)
+                self.live_status_seen.pop(key, None)
+                self.live_status_valid.pop(key, None)

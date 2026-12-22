@@ -221,8 +221,9 @@ def test_ab_complete_status_and_hub_progress_opt_in(monkeypatch, tmp_path):
         )
         assert status_reply["code"] == "request_running"
         assert status_reply.get("queue_state") == "queued"
-        assert status_reply.get("position") == 1
+        assert "position" not in status_reply
         assert status_reply.get("queued") == 1
+        assert status_reply.get("queue_scope") == "tenant"
 
         _set_worker(pool, "a", available=True)
         return await job_task
@@ -231,6 +232,219 @@ def test_ab_complete_status_and_hub_progress_opt_in(monkeypatch, tmp_path):
     assert done["status"] == "SUCCESS" and done["text"] == "DONE"
     assert any(e.get("state") == "queued" for e in progress_events)
     assert any(e.get("state") == "running" for e in progress_events)
+
+
+def test_ab_worker_progress_is_correlated_scoped_and_expires(monkeypatch, tmp_path):
+    """Only the live assigned worker can provide fresh telemetry for its owner's receipt."""
+    import llm_requests
+
+    pool = _configure_pool(tmp_path)
+    pool.hub.state.system_state["global_config"]["llm_ab_work"] = {
+        "tenant": "tenant-a", "tasks": ["coding"],
+    }
+    pool.hub.state.system_state["module_metadata"]["a"].update(
+        display_name="Worker Alpha", display_name_source="operator")
+    started, finish = asyncio.Event(), asyncio.Event()
+    events = []
+    sent = {}
+
+    async def dispatch(key, command, data, **kwargs):
+        sent.update(key=key, token=data["execution_id"])
+        started.set()
+        await finish.wait()
+        return {"status": "SUCCESS", "text": "DONE"}
+
+    pool.hub.request_response = AsyncMock(side_effect=dispatch)
+    req_id = f"{int(time.time()):010d}-{'c' * 32}"
+    request = {"task": "coding", "prompt": "hi", "request_id": req_id}
+
+    async def run():
+        job = asyncio.create_task(pool.ab_complete(request, ["ab"], on_status=events.append))
+        await started.wait()
+        key, token = sent["key"], sent["token"]
+        socket = pool.hub.active_connections[key]
+        status_request = {"task": "coding", "request_id": req_id, "operation": "status"}
+        pre = await pool.ab_complete(status_request, ["ab"])
+        assert pre["queue_state"] == "running"
+        assert "model" not in pre and "worker_state" not in pre
+        await pool.report_execution(key, object(), {"execution_id": token})
+        await pool.report_execution(key, socket, {"execution_id": "0" * 32})
+        assert len(events) == 1
+        await pool.report_execution(key, socket, {"execution_id": token})
+        current = await pool.ab_complete(status_request, ["ab"])
+        assert current["worker_state"] == "executing"
+        assert current["worker_name"] == "Worker Alpha" and current["model"] == JOB["model"]
+        other = await pool.ab_complete(status_request, ["other"])
+        assert other["request_state"] == "unknown" and "worker_name" not in other
+        foreign = await pool.ab_requests.request(status_request, "tenant-b", ["ab"], lambda: None)
+        assert foreign["code"] == "request_mismatch" and "worker_name" not in foreign
+        pool.hub.state.system_state["module_metadata"][key]["tenant_id"] = "tenant-b"
+        revoked = await pool.ab_complete(status_request, ["ab"])
+        assert "worker_name" not in revoked and "model" not in revoked
+        pool.hub.state.system_state["module_metadata"][key]["tenant_id"] = "tenant-a"
+        real_monotonic = llm_requests.time.monotonic
+        monkeypatch.setattr(llm_requests.time, "monotonic", lambda: real_monotonic() + 91)
+        stale = await pool.ab_complete(status_request, ["ab"])
+        assert "queue_state" not in stale and "worker_name" not in stale
+        monkeypatch.undo()
+        finish.set()
+        assert (await job)["status"] == "SUCCESS"
+        count = len(events)
+        await pool.report_execution(key, socket, {"execution_id": token})
+        assert len(events) == count
+        assert (await pool.ab_complete(status_request, ["ab"]))["request_state"] == "done"
+
+    asyncio.run(run())
+
+
+def test_ab_queued_count_does_not_disclose_other_tenants(monkeypatch, tmp_path):
+    """Pending count excludes other tenants and does not claim eligible-worker rank."""
+    monkeypatch.setattr(llm_pool, "QUEUE_POLL_S", 0.02)
+    pool = _configure_pool(tmp_path, busy=True)
+    pool.hub.state.system_state["global_config"]["llm_ab_work"] = {
+        "tenant": "tenant-a", "tasks": ["coding"],
+    }
+    pool.waiters.append({"waiting": True, "tenant": "tenant-b", "deadline": time.monotonic() + 60,
+                         "artifacts": [], "chat": False})
+    events = []
+
+    async def run():
+        job = asyncio.create_task(pool.ab_complete(
+            {"task": "coding", "prompt": "hi"}, ["ab"], on_status=events.append))
+        while not events:
+            await asyncio.sleep(0.01)
+        assert events[0]["queued"] == 1 and events[0]["queue_scope"] == "tenant"
+        assert "position" not in events[0]
+        job.cancel()
+        try:
+            await job
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+
+
+def test_ab_worker_change_discards_old_assignment(tmp_path):
+    """A refused first worker cannot continue to identify the second worker's job."""
+    pool = _configure_pool(tmp_path)
+    pool.hub.state.system_state["global_config"]["llm_ab_work"] = {
+        "tenant": "tenant-a", "tasks": ["coding"],
+    }
+    for key in ("a", "b"):
+        pool.hub.state.system_state["module_metadata"][key].update(
+            display_name=f"Worker {key.upper()}", display_name_source="operator")
+    events, attempts = [], []
+    second_started, finish = asyncio.Event(), asyncio.Event()
+
+    async def dispatch(key, command, data, **kwargs):
+        token = data["execution_id"]
+        attempts.append((key, token))
+        await pool.report_execution(key, pool.hub.active_connections[key], {"execution_id": token})
+        if len(attempts) == 1:
+            return {"status": "ERROR", "code": "busy"}
+        second_started.set()
+        await finish.wait()
+        return {"status": "SUCCESS", "text": "DONE"}
+
+    pool.hub.request_response = AsyncMock(side_effect=dispatch)
+
+    async def run():
+        job = asyncio.create_task(pool.ab_complete(
+            {"task": "coding", "prompt": "hi"}, ["ab"], on_status=events.append))
+        await second_started.wait()
+        proofs = [item["worker_name"] for item in events if item.get("worker_state") == "executing"]
+        assert proofs == ["Worker A", "Worker B"]
+        count = len(events)
+        key, token = attempts[0]
+        await pool.report_execution(key, pool.hub.active_connections[key], {"execution_id": token})
+        assert len(events) == count
+        finish.set()
+        assert (await job)["status"] == "SUCCESS"
+
+    asyncio.run(run())
+
+
+def test_worker_progress_rejects_untrusted_names_and_revoked_workers():
+    """Telemetry never substitutes a raw identifier or address for an authorized label."""
+    pool = make_pool()
+    events = []
+    socket = pool.hub.active_connections["a"]
+    pool.worker_progress["a"] = {
+        "id": "a" * 32, "socket": socket, "tenant": "tenant-a",
+        "model": JOB["model"], "waited_s": 0, "callback": events.append,
+    }
+
+    async def run():
+        for name in ("192.0.2.1", "https://node.example", "12345678-1234-1234-1234-123456789abc",
+                     "a" * 32, "Worker 12345678-1234-1234-1234-123456789abc"):
+            pool.hub.state.system_state["module_metadata"]["a"].update(
+                display_name=name, display_name_source="operator")
+            await pool.report_execution("a", socket, {"execution_id": "a" * 32})
+            assert "worker_name" not in events[-1]
+        pool.hub.state.system_state["module_metadata"]["a"]["tenant_id"] = "tenant-b"
+        count = len(events)
+        await pool.report_execution("a", socket, {"execution_id": "a" * 32})
+        assert len(events) == count
+        pool.hub.state.system_state["module_metadata"]["a"]["tenant_id"] = "tenant-a"
+        pool.hub.approved_modules["a"] = False
+        await pool.report_execution("a", socket, {"execution_id": "a" * 32})
+        assert len(events) == count
+
+    asyncio.run(run())
+
+
+def test_worker_job_reaches_ab_progress_via_hub_handler(monkeypatch, tmp_path):
+    """A real worker role reports its matching job through the hub to the AB receipt."""
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from agent.src.llm_spoke import LlmSpoke
+    from main import LabManagerHub
+
+    pool = _configure_pool(tmp_path)
+    pool.hub.state.system_state["global_config"]["llm_ab_work"] = {
+        "tenant": "tenant-a", "tasks": ["coding"],
+    }
+    pool.hub.state.system_state["module_metadata"]["a"].update(
+        display_name="Worker Alpha", display_name_source="operator")
+    worker = LlmSpoke("a", {})
+    worker._service_started = True
+    hub = LabManagerHub.__new__(LabManagerHub)
+    hub.llm_pool = pool
+    events = []
+    started, finish, observed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def send(kind, data):
+        assert kind == "LLM_WORKER_PROGRESS"
+        conn = SimpleNamespace(pk="a", websocket=pool.hub.active_connections["a"])
+        await hub._spoke_msg_llm_worker_progress(conn, {}, {"data": data}, None)
+        observed.set()
+        return True
+
+    async def complete(*args):
+        started.set()
+        await finish.wait()
+        return {"status": "SUCCESS", "text": "DONE"}
+
+    async def dispatch(key, command, data, **kwargs):
+        assert key == "a"
+        return await worker.handle_command(command, data)
+
+    worker.control_plane = SimpleNamespace(send_to_hub=send)
+    worker._complete = complete
+    pool.hub.request_response = AsyncMock(side_effect=dispatch)
+
+    async def run():
+        job = asyncio.create_task(pool.ab_complete(
+            {"task": "coding", "prompt": "hi"}, ["ab"], on_status=events.append))
+        await started.wait()
+        await asyncio.wait_for(observed.wait(), 1)
+        assert any(e.get("worker_state") == "executing" and e.get("worker_name") == "Worker Alpha"
+                   and e.get("model") == JOB["model"] for e in events)
+        assert all("_worker_key" not in e and "_worker_proof" not in e for e in events)
+        finish.set()
+        assert (await job)["status"] == "SUCCESS"
+
+    asyncio.run(run())
 
 
 def test_hub_handle_hub_request_sends_hub_progress_only_when_opted_in():
