@@ -127,7 +127,7 @@ function renderAccounts(root) {
     root._complianceAbort = controller;
     const tenant = currentTenant;
     const view = createView({ el: root, state: { data: null, selected: '', busy: false, error: '',
-        canEdit: isTenantAdmin() && !isAdmin()
+        canEdit: (isTenantAdmin() || isAdmin())
             && !(typeof currentUser !== 'undefined' && currentUser?.permissions?.read_only) }, render: markup });
     let sequence = 0;
     let dirty = false;

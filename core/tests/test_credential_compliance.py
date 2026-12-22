@@ -511,6 +511,23 @@ async def test_cached_public_inventory_and_verified_named_deletion(env):
 
 
 @pytest.mark.asyncio
+async def test_global_admin_credential_deletion_records_its_role(env):
+    """A confirmed global-admin deletion records its role in the real journal."""
+    await inventory(env)
+    env.hub.state.system_state["active_tenant"] = "t1"
+    app = FastAPI()
+    register(app, env.hub, SimpleNamespace(_session_user=lambda r: {
+        "user": {"permissions": {"admin": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/compliance/credentials/delete", json={
+            "tenant": "t1", "instance_id": env.instance_id, "credential_id": RETIRED,
+            "credential_name": "Retired integration", "confirm_integration_impact": True})
+    assert response.status_code == 200
+    assert response.json()["instances"][0]["history"][-1]["actor"] == "Global administrator"
+    assert RETIRED not in env.keys
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("target,confirmation,name", [
     (AUTOMATION, True, "LM automation"), (RETIRED, False, "Retired integration"),
     (RETIRED, 1, "Retired integration"), (RETIRED, True, "Wrong name")])

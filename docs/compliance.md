@@ -6,8 +6,9 @@ keywords: [compliance, pfsense, firewall, ports, api_keys, rotation]
 # Compliance
 
 **Compliance** in the left menu reports evidence for the selected tenant.
-Tenant administrators see their own tenant's report. Global administrators can
-read a selected tenant's report, but cannot initiate SSH audits on its devices.
+Tenant administrators see their own tenant's report. Writable Global administrators
+can read and manage the active tenant's Compliance settings, accounts and API
+credentials and initiate SSH audits on its devices.
 The Overview tab does not change firewall policies or rotate provider API
 keys. The separate Credential Vault action can explicitly reset an existing
 local account on an SSH-managed AOS-CX switch or a named AOS-S manager using its
@@ -58,7 +59,7 @@ tenant vault reference, a human label, the current key's issue/last-rotation
 date and optional expiry. The form accepts metadata only, never a key value.
 Re-saving the same provider/vault reference updates its tracked dates.
 
-External dates are **tenant-admin reported**, not provider-verified.
+External dates are **administrator-reported**, not provider-verified.
 An unknown issue date stays Unknown; a vault edit does not reset key age.
 The report shows age in days, expiry and a due date using the tenant's
 Credential Vault rotation period. With the period disabled, due enforcement
@@ -109,8 +110,8 @@ unsupported. There is no scheduled automatic reset.
 
 Open **Compliance → Accounts** for the selected tenant. Tenant administrators
 can add multiple named instances using automation-readable credentials already
-stored in their own Credential Vault. Global administrators and read-only users
-can read reports, but cannot change policies or remove accounts.
+stored in their own Credential Vault. Writable Global administrators can manage
+the active tenant's policies and accounts; read-only users can only read reports.
 The global Setup configuration API excludes these tenant policies and rejects
 attempts to replace them; account-removal approval must use the tenant-only routes.
 
@@ -264,8 +265,8 @@ resets nor rotates keys, and does not manage Classic Central tokens.
 - `GET /tenant/compliance/credentials?tenant=<selected tenant>`: cached credential reports.
 - `POST /tenant/compliance/credentials/audit`: `{tenant, instance_id}`; read-only inventory.
 - `POST /tenant/compliance/credentials/protection`: `{tenant, instance_id, protected_ids}`.
-- `POST /tenant/cred-vault/rotation/current`: `{bucket, name, psk}`; tenant-admin-only immutable password selection for normal NW scan reporting; an empty name clears the selection.
+- `POST /tenant/cred-vault/rotation/current`: `{bucket, name, psk}`; immutable password selection for normal NW scan reporting by a tenant admin or a Global Admin in the active tenant; an empty name clears the selection.
 - `POST /tenant/compliance/credentials/delete`: `{tenant, instance_id, credential_id, credential_name, confirm_integration_impact: true}`; one explicitly confirmed credential.
 
-Dates are UTC epoch seconds or `null`. Collection and key-metadata writes
-require an owning, non-read-only tenant administrator.
+Dates are UTC epoch seconds or `null`. Writes and audits require a non-read-only
+owning tenant administrator or Global administrator in the active tenant.

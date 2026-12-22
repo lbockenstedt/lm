@@ -1,7 +1,7 @@
 """Exercise the Compliance view's real actions and stale-tenant guards."""
 import json
-import pytest
 
+import pytest
 from test_webui_safe_html import _run
 from webui_src import WEBUI
 
@@ -56,6 +56,41 @@ def test_credential_view_hides_uuid_names_and_escapes_public_metadata_without_ve
     """)
     assert all(result[key] for key in ("hidden", "unnamed", "escaped"))
     assert result["calls"] == [["/tenant/compliance/credentials?tenant=t1", "GET"]]
+
+
+@pytest.mark.parametrize("role,read_only,allowed", [
+    ("tenant", False, True), ("global", False, True),
+    ("tenant", True, False), ("global", True, False),
+])
+def test_credential_inventory_actions_follow_admin_and_read_only_role(role, read_only, allowed):
+    """Global and tenant admins see the same controls unless read-only."""
+    module = (WEBUI / "js/views/compliance-credentials.js").as_uri()
+    result = _run(f"""
+        globalThis.window = {{}};
+        globalThis.currentView = 'compliance'; globalThis.currentSubView = 'API Credentials';
+        globalThis.currentTenant = 't1'; globalThis.lmViews = {{}};
+        globalThis.isTenantAdmin = () => {json.dumps(role)} === 'tenant';
+        globalThis.isAdmin = () => {json.dumps(role)} === 'global';
+        globalThis.currentUser = {{permissions: {{read_only: {json.dumps(read_only)}}}}};
+        globalThis.showToast = () => {{}};
+        const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
+        const report = {{instances: [{{id: 'i', name: 'Workspace', vault_name: 'key',
+            protected: [], credentials: [], history: []}}]}};
+        const calls = [];
+        globalThis.fetch = async (url, options) => {{
+            calls.push([url, options.method]);
+            return {{ok: true, json: async () => report}};
+        }};
+        await import({json.dumps(module)});
+        const view = lmViews.complianceCredentials(root);
+        await new Promise(setImmediate);
+        const visible = root.innerHTML.includes('Inventory now');
+        await root._lmActions.audit({{dataset: {{id: 'i'}}}});
+        console.log(JSON.stringify({{visible, editable: view.state.canEdit, calls}}));
+    """)
+    assert result["visible"] is allowed
+    assert result["editable"] is allowed
+    assert len(result["calls"]) == (2 if allowed else 1)
 
 
 def test_protection_toggle_revert_restores_controls_and_clears_deletion_consent():
@@ -132,7 +167,8 @@ def test_both_nw_scan_actions_render_partial_discovery_without_success_toasts(te
     assert result["toasts"] == [["Evidence saved as Unknown", "warning"]]
 
 
-def test_real_compliance_actions_escape_evidence_and_save_key_dates():
+@pytest.mark.parametrize("role", ["tenant", "global"])
+def test_real_compliance_actions_escape_evidence_and_save_key_dates(role):
     """Rendering performs only a cache read; audits and date saves are explicit."""
     module = (WEBUI / "js/views/compliance.js").as_uri()
     result = _run(f"""
@@ -140,8 +176,8 @@ def test_real_compliance_actions_escape_evidence_and_save_key_dates():
         globalThis.currentView = 'compliance';
         globalThis.currentTenant = 't1';
         globalThis.lmViews = {{}};
-        globalThis.isTenantAdmin = () => true;
-        globalThis.isAdmin = () => false;
+        globalThis.isTenantAdmin = () => {json.dumps(role)} === 'tenant';
+        globalThis.isAdmin = () => {json.dumps(role)} === 'global';
         globalThis.showToast = () => {{}};
         const root = {{isConnected: true, innerHTML: '', addEventListener() {{}}}};
         const report = {{

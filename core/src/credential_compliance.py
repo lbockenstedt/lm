@@ -348,7 +348,7 @@ class CredentialCompliance:
                                  retry_at=now + min(DAY, 300 * 2 ** (count - 1)))
                 self.cache_file(tenant).schedule_save()
 
-    async def delete(self, tenant, instance_id, credential_id, name, confirmation):
+    async def delete(self, tenant, instance_id, credential_id, name, confirmation, *, actor="Tenant administrator"):
         """Confirm one named credential, recheck all guards and durably journal before DELETE."""
         self.accounts.instance(tenant, instance_id)
         if (not isinstance(credential_id, str) or not isinstance(name, str)
@@ -379,7 +379,7 @@ class CredentialCompliance:
                         raise HTTPException(409, "This credential is protected or linked to LM")
                     action = {"id": credential_id, "name": name, "at": int(time.time()),
                               "outcome": "pending" if fresh else "already_absent",
-                              "actor": "Tenant administrator",
+                              "actor": actor,
                               "source": {"client_id": oauth_identity(credential)[0],
                                          "workspace": context["workspace"]}}
                     old_history = record.get("credential_history", [])

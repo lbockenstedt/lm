@@ -3,7 +3,6 @@ import json
 from urllib.parse import urlparse
 
 import pytest
-
 from test_webui_safe_html import _run
 from webui_src import WEBUI
 
@@ -168,7 +167,7 @@ def test_account_row_protections_save_existing_policy(role):
         page.goto("http://lm.test/")
         page.evaluate("""role => {
             window.currentView='compliance'; window.currentSubView='Accounts'; window.currentTenant='t1';
-            window.lmViews={}; window.isTenantAdmin=()=>true; window.isAdmin=()=>role==='global_admin';
+            window.lmViews={}; window.isTenantAdmin=()=>role!=='global_admin'; window.isAdmin=()=>role==='global_admin';
             window.currentUser={permissions:{read_only:role==='read_only'}}; window.showToast=()=>{};
         }""", role)
         page.evaluate("""async () => {
@@ -177,7 +176,7 @@ def test_account_row_protections_save_existing_policy(role):
         }""")
         page.get_by_role("heading", name="Workspace", exact=True).wait_for()
         new = page.get_by_role("checkbox", name="Protect new")
-        if role != "tenant":
+        if role == "read_only":
             assert new.count() == 0
             assert calls == []
             browser.close()
@@ -229,7 +228,7 @@ def test_remove_instance_browser_confirmation_scope_and_unsaved_policy(role):
         page.goto("http://lm.test/")
         page.evaluate("""role => {
             window.currentView='compliance'; window.currentSubView='Accounts'; window.currentTenant='t1';
-            window.lmViews={}; window.isTenantAdmin=()=>true; window.isAdmin=()=>role==='global_admin';
+            window.lmViews={}; window.isTenantAdmin=()=>role!=='global_admin'; window.isAdmin=()=>role==='global_admin';
             window.currentUser={permissions:{read_only:role==='read_only'}}; window.showToast=()=>{};
         }""", role)
         page.evaluate("""async () => {
@@ -238,7 +237,7 @@ def test_remove_instance_browser_confirmation_scope_and_unsaved_policy(role):
         }""")
         page.get_by_role("heading", name="<Workspace &>", exact=True).wait_for()
         button = page.get_by_role("button", name="Remove instance", exact=True)
-        if role != "tenant":
+        if role == "read_only":
             assert button.count() == 0
             assert calls == []
             browser.close()

@@ -105,7 +105,7 @@ function renderCredentials(root) {
     root._complianceAbort = controller;
     const tenant = currentTenant;
     const view = createView({ el: root, state: { data: null, selected: '', credential: '', confirmed: false,
-        busy: false, error: '', canEdit: isTenantAdmin() && !isAdmin()
+        busy: false, error: '', canEdit: (isTenantAdmin() || isAdmin())
             && !(typeof currentUser !== 'undefined' && currentUser?.permissions?.read_only) }, render: markup });
     let dirty = false;
     let sequence = 0;

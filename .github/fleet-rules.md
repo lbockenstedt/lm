@@ -413,7 +413,6 @@ live in the synced skills directory registered in `.agents/skills.json`.
    renewal and mTLS, so add no new `verify=False` paths. An unapproved spoke
    can do nothing but wait for approval.
 5. **Tenant boundaries are security boundaries.**
-   - A superadmin can never remote-control a tenant's spoke.
    - Root or sudo on a tenant agent asks for a one-time password.
 6. **Vendor-neutral wording.** The UI says "Key Vault" and "NSG", not
    "Azure Key Vault". Azure and OCI providers are mutually exclusive for

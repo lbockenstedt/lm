@@ -1,5 +1,6 @@
 """Tenant compliance cache, route authorization and read-only NW collection."""
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import compliance
 import cred_vault
@@ -155,13 +156,14 @@ def test_runtime_projection_accepts_only_fixed_diagnostics(reason):
     ({"role": "tenant_admin"}, ["t2"], 404, 404),
     ({"role": "tenant_admin"}, [], 404, 404),
     ({}, ["t1"], 404, 404),
-    ({"admin": True}, [], 200, 403),
-    ({"role": "tenant_admin", "admin": True}, ["t1"], 200, 403),
+    ({"admin": True}, [], 200, 200),
+    ({"role": "tenant_admin", "admin": True}, ["t1"], 200, 200),
     ({"role": "tenant_admin", "read_only": True}, ["t1"], 200, 403),
 ])
 async def test_real_routes_scope_and_reject_unauthorized_ssh(
         hub, permissions, tenants, expected_read, expected_write):
     """Even without middleware, route handlers enforce roles and tenant scope."""
+    hub.state.system_state["active_tenant"] = "t1"
     app = FastAPI()
     session = {"user": {"permissions": permissions, "tenants": tenants}}
     register(app, hub, SimpleNamespace(_session_user=lambda request: session))
@@ -182,11 +184,127 @@ async def test_real_routes_scope_and_reject_unauthorized_ssh(
 
 
 @pytest.mark.asyncio
-async def test_route_rejects_commands_and_foreign_inventory(hub):
-    """The API accepts inventory identity only, never arbitrary SSH commands."""
+@pytest.mark.parametrize("active,read_only,expected", [
+    ("t2", False, 404), (None, False, 404), ("t1", True, 403),
+])
+async def test_global_firewall_audit_requires_active_writable_tenant(hub, active, read_only, expected):
+    """Inactive or read-only global sessions never command an NW spoke."""
+    hub.state.system_state["active_tenant"] = active
+    relay = AsyncMock()
+    hub.request_response = relay
     app = FastAPI()
     register(app, hub, SimpleNamespace(_session_user=lambda request: {
-        "user": {"permissions": {"role": "tenant_admin"}, "tenants": ["t1"]}}))
+        "user": {"permissions": {"admin": True, "read_only": read_only}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/compliance/audit", json={"tenant": "t1", "device_id": "f1"})
+    assert response.status_code == expected
+    relay.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,extra,method", [
+    ("/accounts/instances", {"name": "Workspace", "vault_credential": {"bucket": "t1", "name": "key"}}, "add"),
+    ("/accounts/instances/remove", {"instance_id": "i", "instance_name": "Workspace", "confirm_remove": True}, "remove_instance"),
+    ("/accounts/policy", {"instance_id": "i", "period_days": 90, "protected_ids": [],
+                          "auto_purge": False, "confirm_workspace_removal": False}, "set_policy"),
+    ("/accounts/audit", {"instance_id": "i"}, "account_audit"),
+    ("/accounts/purge", {"instance_id": "i", "user_ids": ["u"]}, "purge"),
+    ("/credentials/audit", {"instance_id": "i"}, "credential_audit"),
+    ("/credentials/protection", {"instance_id": "i", "protected_ids": []}, "set_protections"),
+    ("/credentials/delete", {"instance_id": "i", "credential_id": "k", "credential_name": "Key",
+                              "confirm_integration_impact": True}, "delete"),
+    ("/keys", {"provider": "Mist", "name": "Key", "vault_name": "key"}, "track_key"),
+])
+@pytest.mark.parametrize("active,read_only,expected", [
+    ("t1", False, 200),
+    ("t2", False, 404),
+    (None, False, 404),
+    ("t1", True, 403),
+])
+async def test_global_admin_compliance_writes_require_active_tenant(
+        hub, monkeypatch, path, extra, method, active, read_only, expected):
+    """Every Compliance write checks the live active tenant and read-only flag."""
+    import instance_vault
+
+    hub.state.system_state["active_tenant"] = active
+    methods = {name: AsyncMock() for name in (
+        "add", "remove_instance", "set_policy", "account_audit", "purge",
+        "credential_audit", "set_protections", "delete", "track_key")}
+    hub.account_compliance = SimpleNamespace(
+        report=lambda tenant: {}, add=methods["add"], remove_instance=methods["remove_instance"],
+        set_policy=methods["set_policy"], audit=methods["account_audit"], purge=methods["purge"])
+    hub.credential_compliance = SimpleNamespace(
+        report=lambda tenant: {}, audit=methods["credential_audit"],
+        set_protections=methods["set_protections"], delete=methods["delete"])
+    validate = AsyncMock()
+    monkeypatch.setattr(instance_vault, "validate_ref", validate)
+    monkeypatch.setattr(compliance, "track_key", methods["track_key"])
+    monkeypatch.setattr(compliance, "report", lambda *args: {})
+    session = {"user": {"permissions": {"admin": True, "read_only": read_only}, "tenants": []}}
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: session))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/compliance" + path, json={"tenant": "t1", **extra})
+    assert response.status_code == expected
+    assert methods[method].await_count == (1 if expected == 200 else 0)
+    if expected == 200 and method in ("purge", "delete"):
+        assert methods[method].await_args.kwargs["actor"] == "Global administrator"
+    if method == "add" and expected == 200:
+        assert validate.await_args.kwargs["is_admin"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["", "/accounts", "/credentials"])
+async def test_global_admin_cannot_read_inactive_compliance_tenant(hub, path):
+    """A global administrator sees only the currently active live tenant."""
+    hub.state.system_state["active_tenant"] = "t2"
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user": {"permissions": {"admin": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/tenant/compliance" + path, params={"tenant": "t1"})
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_read_only_global_admin_can_read_selected_tenant(hub):
+    """Read-only admins switch locally and cannot change the hub's active tenant."""
+    hub.state.system_state["active_tenant"] = "t2"
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user": {"permissions": {"admin": True, "read_only": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/tenant/compliance", params={"tenant": "t1"})
+    assert response.status_code == 200
+    assert response.json()["tenant_name"] == "Tenant One"
+
+
+@pytest.mark.asyncio
+async def test_global_admin_write_follows_tenant_switch(hub, monkeypatch):
+    """A later request must use the current tenant, not a previously authorized tenant."""
+    track = AsyncMock()
+    monkeypatch.setattr(compliance, "track_key", track)
+    monkeypatch.setattr(compliance, "report", lambda *args: {})
+    hub.state.system_state["active_tenant"] = "t1"
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user": {"permissions": {"admin": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/tenant/compliance/keys", json={"tenant": "t1"})).status_code == 200
+        hub.state.system_state["active_tenant"] = "t2"
+        assert (await client.post("/tenant/compliance/keys", json={"tenant": "t1"})).status_code == 404
+        assert (await client.post("/tenant/compliance/keys", json={"tenant": "t2"})).status_code == 200
+    assert [call.args[1] for call in track.await_args_list] == ["t1", "t2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_route_rejects_commands_and_foreign_inventory(hub, admin):
+    """The API accepts inventory identity only, never arbitrary SSH commands."""
+    hub.state.system_state["active_tenant"] = "t1"
+    app = FastAPI()
+    register(app, hub, SimpleNamespace(_session_user=lambda request: {
+        "user": {"permissions": {"role": "admin" if admin else "tenant_admin"}, "tenants": ["t1"]}}))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.post("/tenant/compliance/audit", json={
             "tenant": "t1", "device_id": "f1", "command": "something"})).status_code == 400

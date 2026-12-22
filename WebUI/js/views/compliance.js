@@ -52,7 +52,7 @@ function markup(state) {
                 <td class="px-4 py-2">${date(f.last_success_at)}</td>
                 <td class="px-4 py-2 space-x-2"><button data-action="select" data-id="${f.id}"
                     title="View cached configured rules and NAT mappings" class="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-full px-2 py-1 text-xs font-bold">View policies</button>
-                    ${state.canAudit ? safeHtml`<button data-action="audit" data-id="${f.id}"
+                    ${state.canEdit ? safeHtml`<button data-action="audit" data-id="${f.id}"
                         title="Read configuration and active-rule evidence over SSH; never change the firewall"
                         ${state.busy ? safeHtml`disabled` : ''}
                         class="bg-brand/10 hover:bg-brand/20 text-primary-text border border-brand rounded-full px-2 py-1 text-xs font-bold">Audit now</button>` : ''}</td>
@@ -64,9 +64,9 @@ function markup(state) {
         <h3 class="text-lg font-bold text-navy">API-key age and rotation</h3>
         <p class="text-xs text-slate-500">Track LabManager, Aruba Central, Mist or other providers using a tenant vault reference.
             Enter the issue date or last known rotation date of the current key. Unknown dates are not inferred from vault edits.
-            External dates are tenant-admin reported, not vendor-verified. Rotation due dates use the Credential Vault policy.
+            External dates are administrator-reported, not vendor-verified. Rotation due dates use the Credential Vault policy.
             Your tenant-bound LM LLM keys are included automatically; other keys must be registered.</p>
-        ${state.canAudit ? safeHtml`<form data-submit="trackKey" class="space-y-2">
+        ${state.canEdit ? safeHtml`<form data-submit="trackKey" class="space-y-2">
             <div class="flex flex-wrap gap-2">
                 <select name="provider" required title="API-key tracking provider" class="border rounded px-2 py-1">
                     ${(data.key_providers || []).map(provider => safeHtml`<option value="${provider}">${provider}</option>`)}
@@ -143,7 +143,7 @@ function renderCompliance(root) {
     root._complianceAbort = controller;
     const tenant = currentTenant;
     const view = createView({ el: root, state: { data: null, error: '', selected: '', busy: false,
-        canAudit: isTenantAdmin() && !isAdmin()
+        canEdit: (isTenantAdmin() || isAdmin())
             && !(typeof currentUser !== 'undefined' && currentUser?.permissions?.read_only) }, render: markup });
     // The tenant captured at request time must still be selected.
     const active = () => root.isConnected && root._complianceAbort === controller
@@ -173,7 +173,7 @@ function renderCompliance(root) {
     delegate(root, {
         // Save dates and a vault reference, never plaintext API credentials.
         async trackKey(form) {
-            if (view.state.busy || !view.state.canAudit) return;
+            if (view.state.busy || !view.state.canEdit) return;
             ++loadSequence;
             const values = form.elements;
             view.setState({ busy: true, error: '' });
@@ -201,7 +201,7 @@ function renderCompliance(root) {
         select(button) { view.setState({ selected: button.dataset.id }); },
         // Audit one inventory target; failure refreshes persisted Unknown evidence.
         async audit(button) {
-            if (view.state.busy || !view.state.canAudit) return;
+            if (view.state.busy || !view.state.canEdit) return;
             ++loadSequence;
             view.setState({ busy: true, error: '', selected: button.dataset.id });
             showToast('Reading firewall policy evidence', 'info');

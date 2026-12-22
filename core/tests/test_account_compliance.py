@@ -373,11 +373,12 @@ async def test_late_tenant_warm_cache_and_readded_membership(env):
 @pytest.mark.parametrize("permissions,tenants,read,write", [
     ({"role": "tenant_admin"}, ["t1"], 200, 200),
     ({"role": "tenant_admin"}, ["t2"], 404, 404),
-    ({"admin": True}, [], 200, 403),
+    ({"admin": True}, [], 200, 200),
     ({"role": "tenant_admin", "read_only": True}, ["t1"], 200, 403),
 ])
 async def test_route_authorization_and_strict_input(env, permissions, tenants, read, write):
-    """Even without middleware, cross-tenant and global-admin account mutations are rejected."""
+    """Even without middleware, cross-tenant and read-only account writes are rejected."""
+    env.hub.state.system_state["active_tenant"] = "t1"
     app = FastAPI()
     register(app, env.hub, SimpleNamespace(_session_user=lambda r: {
         "user": {"permissions": permissions, "tenants": tenants}}))
@@ -399,6 +400,40 @@ async def test_route_authorization_and_strict_input(env, permissions, tenants, r
         if write == 200:
             assert response.json()["instances"] == []
             assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_global_admin_links_only_active_tenant_vault_credential(env):
+    """A global admin without tenant memberships can link an active-tenant secret."""
+    env.hub.state.system_state["active_tenant"] = "t1"
+    await cred_vault.put_secret(env.hub, "t1", "second", {"access_token": "second-test-token"},
+                                mode="hub", psk="t1-test-psk")
+    app = FastAPI()
+    register(app, env.hub, SimpleNamespace(_session_user=lambda r: {
+        "user": {"permissions": {"admin": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/compliance/accounts/instances", json={
+            "tenant": "t1", "name": "Another", "vault_credential": {"bucket": "t1", "name": "second"}})
+        assert response.status_code == 200
+        response = await client.post("/tenant/compliance/accounts/instances", json={
+            "tenant": "t1", "name": "Foreign", "vault_credential": {"bucket": "t2", "name": "identity"}})
+        assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_global_admin_purge_records_its_role(env):
+    """A real named removal records the initiating administrator's role."""
+    await approve(env)
+    env.hub.state.system_state["active_tenant"] = "t1"
+    app = FastAPI()
+    register(app, env.hub, SimpleNamespace(_session_user=lambda r: {
+        "user": {"permissions": {"admin": True}, "tenants": []}}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/tenant/compliance/accounts/purge", json={
+            "tenant": "t1", "instance_id": env.identifier, "user_ids": [OLD]})
+    assert response.status_code == 200
+    assert response.json()["instances"][0]["history"][-1]["actor"] == "Global administrator"
+    assert OLD not in env.users
 
 
 @pytest.mark.asyncio

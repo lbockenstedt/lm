@@ -172,7 +172,7 @@ def key_report(hub, tenant, user_id=None):
             status = "unknown"
         rows.append({**record, "age_days": int((now - issued) // _DAY) if issued else None,
                      "next_due_at": due, "status": status,
-                     "date_source": record.get("date_source", "Tenant-admin reported; not vendor-verified")})
+                     "date_source": record.get("date_source", "Administrator-reported; not vendor-verified")})
     return rows
 
 
