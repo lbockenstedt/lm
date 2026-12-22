@@ -59,6 +59,8 @@ class RequestJournal:
                 out[field] = live[field]
         if live.get("worker_state") == "executing":
             out["worker_age_s"] = round(age, 3)
+        if live.get("state") == "queued":
+            out["queue_age_s"] = round(age, 3)
         return out
 
     def _file(self, key):

@@ -224,6 +224,13 @@ def test_ab_complete_status_and_hub_progress_opt_in(monkeypatch, tmp_path):
         assert "position" not in status_reply
         assert status_reply.get("queued") == 1
         assert status_reply.get("queue_scope") == "tenant"
+        journal_key = next(iter(pool.ab_requests.live_status_seen))
+        pool.ab_requests.live_status_seen[journal_key] -= 25
+        cached = await pool.ab_complete(
+            {"task": "coding", "request_id": req_id, "operation": "status"},
+            ["ab.lab.local"],
+        )
+        assert 25 <= cached["queue_age_s"] < 26
 
         _set_worker(pool, "a", available=True)
         return await job_task
