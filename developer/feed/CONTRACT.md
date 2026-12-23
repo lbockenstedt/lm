@@ -120,3 +120,42 @@ SSH credentials to the web; this prototype opens no listener.
   must exercise the actual manager, trusted transport and gateway; fake
   callbacks cannot establish those guarantees. Until the design and tests are
   security reviewed, no route may forward traffic.
+
+### Connection and revocation coordination (proposed)
+
+The runtime owner reports a controller prototype that authenticates a manager
+peer over a private Unix socket, checks an environment/incarnation/generation
+fence, and transfers a connected descriptor with `SCM_RIGHTS`, a connection ID
+and certificate pin. Its shutdown-error handling is under investigation.
+Controller expiry is reconciliation-driven, not a proven deadline. The manager
+does not yet receive or authenticate descriptors, perform pinned TLS, bind
+user authorization, or supervise streams. None of these prototype claims
+establishes an authorized connection.
+
+The portal owner reports only an unmounted authorization prototype, with no
+browser-session lifecycle, current group refresh or revocation bus. A proposed
+decision must bind a verified server-owned Entra session and current Developer
+entitlement to a server-selected environment, exact runtime generation,
+stream ID, permission and bounded deadline. The private manager channel must
+authenticate its peer independently; caller-supplied actor or headers and
+branch claims cannot authenticate the user. Cross-owner connect policy and
+lease duration remain undecided.
+
+Ingress must validate session, authorization and browser origin/CSRF on each
+request or WebSocket handshake, independently authenticate the manager and
+verify the descriptor and certificate against the current manager fence
+before forwarding. It must own and actively shut down both sides on logout,
+session expiry, membership loss, failed or unknown reauthorization, policy or
+generation change, manager loss, pin mismatch or uncertain state. The manager
+must enforce its own deadline; closing a duplicate descriptor alone is not
+sufficient to revoke a transferred descriptor. Group removal detection is
+bounded by the recheck interval unless a verified revocation arrives sooner.
+No component here implements these guarantees.
+
+Acceptance requires actual multi-process tests for peer impersonation,
+descriptor substitution/count errors, pin mismatch, stop/restart during
+handshake, concurrent revocation, manager or identity-backend outage,
+expired/revoked sessions, group removal, and close of established HTTP and
+WebSocket streams. Failures must close streams without leaking credentials.
+Keep the portal loopback-only and no public UI or SSH exposure while setup
+remains unfinished; no connect route is enabled by this proposal.
