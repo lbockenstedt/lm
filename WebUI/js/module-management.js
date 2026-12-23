@@ -641,6 +641,8 @@ ${schemaBtnHtml}
             const has = editItem[f.id] !== undefined && editItem[f.id] !== null && editItem[f.id] !== '';
             if (el.tagName === 'SELECT') { if (has) el.value = String(editItem[f.id]); }
             else el.value = has ? editItem[f.id] : '';
+            // A stored secret is never sent back; blank keeps it.
+            if (editItem[f.id + '_set']) el.placeholder = 'Stored; leave blank to keep';
         });
     }
 }
