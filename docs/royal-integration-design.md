@@ -179,6 +179,12 @@ and restarts the listener. Pending approvals expire after 90 seconds. AsyncSSH
 packet-level debug logs are suppressed in the proxy process to prevent logging
 passwords. The proxy host key is persisted under its data directory.
 
+Shutdown waits a limited time (about 20 seconds) for a gateway connection that
+is still being set up, then cancels it. If a connection cannot be confirmed
+closed, the proxy reports the shutdown as failed and does not start a new
+listener. The next configuration push or hub disconnect tries again, so a
+connection that closes late does not need a proxy restart.
+
 ## Historical design — superseded
 
 The following earlier proposal is retained as historical context only. Its

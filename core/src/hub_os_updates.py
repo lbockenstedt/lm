@@ -123,6 +123,10 @@ from cache_core import JsonCacheFile  # sibling leaf
 from display_names import node_name  # sibling leaf
 # CVE matching against installed packages.
 from os_cve import CVE_RE, FeedCache, match_node  # sibling leaf
+from pxmx_safety_evidence import (  # sibling leaf
+    assess_pxmx_evac_observations, assess_pxmx_safety, pxmx_sample_out_of_date,
+    validate_pxmx_evac_observation,
+)
 # Shared periodic-loop runner.
 from sync_loop import run_sync_loop  # sibling leaf
 # Proxmox VM snapshot helpers.
@@ -145,6 +149,13 @@ _CATCHUP_PER_PASS = 8
 _CATCHUP_CONCURRENCY = 4
 _CATCHUP_STAGGER_S = 90.0
 _CATCHUP_DELAY_S = 60.0
+# Cluster readiness: an idle cluster is re-read every 240s, one that is not ready every 60s so a
+# finished operation shows soon, and one whose evidence was dropped on the next 30s tick.
+_PVE_SAFETY_TICK_S = 30.0
+_PVE_SAFETY_INTERVAL_S = 240.0
+_PVE_SAFETY_ACTIVE_S = 60.0
+_PVE_SAFETY_TTL_S = 300.0
+_PVE_SAFETY_TIMEOUT_S = 15.0
 # Why each never-probed type is unmanaged (shown in the panel).
 _NEVER_PROBE_REASON = {
     "nw": "network device (switch/AP) — no host OS we manage; firmware is out of scope",
@@ -164,6 +175,8 @@ _MAINT_PREFLIGHT_FEATURE = "maintenance-preflight-v1"
 # A PXMX agent that advertises this feature reports ``maintenance_status`` in its update check and
 # proves a disable with a live HA reply. Every peer must have it before any clustered node is drained.
 _MAINT_SAFETY_FEATURE = "maintenance-safety-v2"
+_MEMBERSHIP_UNKNOWN = ("Its agent has not confirmed whether this host is in a cluster; "
+                       "check for updates again, or update the agent.")
 _REBOOT_GRACE_S = 90.0          # shutdown -r +1, plus time to go down
 _REBOOT_RETURN_TIMEOUT_S = 20 * 60.0
 # How a run item's automatic reboot ended (``reboot_state``; ``auto_reboot`` is the text). They
@@ -275,13 +288,15 @@ def _maint_disable_outcome(r: Dict[str, Any], *, allow_missing_busy: bool = Fals
 def _maint_status_of(d: Dict[str, Any]) -> Dict[str, Any]:
     """The live ``maintenance_status`` of an OS_UPDATE_CHECK reply, kept only from a dict and only
     with its status, maintenance, draining, busy and message fields as the agent sent them (raw,
-    never coerced). A reply without the dict yields nothing, so an old agent is not "clear"."""
+    never coerced). A reply without the dict yields nothing, so an old agent is not "clear".
+    ``maintenance_observed_at`` lets the page prefer newer safety evidence over an old status."""
     ms = d.get("maintenance_status")
     if not isinstance(ms, dict):
         return {}
     return {"maintenance_status": {k: ms[k] for k in
                                    ("status", "maintenance", "draining", "busy", "message",
-                                    "maintenance_safety_v2", "maintenance_intent_pending") if k in ms}}
+                                    "maintenance_safety_v2", "maintenance_intent_pending") if k in ms},
+            "maintenance_observed_at": time.time()}
 
 
 def _maint_verified_clear(ms: Any) -> bool:
@@ -394,6 +409,15 @@ def _osu_route(t: Dict[str, Any]) -> "tuple[str, str, str, str]":
     result row only, never from a name, so an agent moved to another spoke is a new route."""
     return (str(t.get("kind") or ""), str(t.get("id") or ""),
             str(t.get("spoke_id") or ""), str(t.get("agent_id") or ""))
+
+
+def _osu_cluster_group(n: Dict[str, Any]) -> "Optional[tuple[str, str]]":
+    """``(spoke id, cluster name)`` of a clustered Proxmox node, else None."""
+    info = n.get("pve_cluster")
+    name = info.get("name") if isinstance(info, dict) else None
+    if n.get("kind") != "agent" or not n.get("spoke_id") or not isinstance(name, str) or not name:
+        return None
+    return str(n["spoke_id"]), name
 
 
 class HubOsUpdatesMixin:
@@ -642,6 +666,7 @@ class HubOsUpdatesMixin:
             # exception: that node is unreachable, not unmanaged.
             return {**base, "eligible": None, "unreachable": True,
                     "reason": f"no answer: {d.get('message') or 'error'}", "count": 0}
+        pve_cluster = d.get("pve_cluster", {})
         # Normalised result. A strict reading is an eligible SUCCESS with a bool reboot flag.
         strict = (d.get("status") == "SUCCESS" and d.get("eligible") is True
                   and isinstance(d.get("reboot_required"), bool))
@@ -659,7 +684,9 @@ class HubOsUpdatesMixin:
             "warnings": d.get("warnings") or [],
             "features": d.get("features") or [],
             "apply_blocker": d.get("apply_blocker") or "",
-            "pve_cluster": d.get("pve_cluster") or {},
+            # An agent on a host with no cluster omits the key. Any other value that isn't an object
+            # says nothing about membership, so keep it apart (None) from "no cluster" ({}).
+            "pve_cluster": pve_cluster if isinstance(pve_cluster, dict) else None,
             **_maint_status_of(d),
             "checked_at": time.time(),
             # Popped by osu_check_fleet and the other stores; never in the snapshot or the state.
@@ -993,12 +1020,16 @@ class HubOsUpdatesMixin:
         catchup = asyncio.ensure_future(run_sync_loop(
             stagger=_CATCHUP_STAGGER_S, guard=_guard, body=self._osu_catchup_agents,
             delay=lambda: _CATCHUP_DELAY_S, error_label="os-updates agent catch-up failed"))
+        safety = asyncio.ensure_future(run_sync_loop(
+            stagger=90, guard=lambda: True, body=self._osu_cluster_safety_tick,
+            delay=lambda: _PVE_SAFETY_TICK_S, error_label="Proxmox safety check failed"))
         try:
             await run_sync_loop(stagger=45, guard=_guard, body=_check, delay=_delay,
                                 error_label="os-updates auto-check loop cycle failed")
         finally:
             catchup.cancel()
-            await asyncio.gather(catchup, return_exceptions=True)
+            safety.cancel()
+            await asyncio.gather(catchup, safety, return_exceptions=True)
 
     async def run_os_updates_autopatch_loop(self):
         """Every few minutes: when the maintenance window has opened and
@@ -1482,6 +1513,11 @@ class HubOsUpdatesMixin:
             tenant_id = self._osu_node_tenant_id(live[key])
             n["tenant"] = self._osu_tenant_name(tenant_id)
             n["tenant_key"] = access._norm_tenant_id(tenant_id)
+            if n["kind"] == "agent" and isinstance(n.get("pve_cluster"), dict) and n["pve_cluster"]:
+                n["reboot_readiness"] = self._osu_cluster_readiness(n, "drain")
+                n["evacuation_observation"] = self._osu_cluster_observation(n)
+            elif n["kind"] == "agent" and n.get("eligible") and _is_cluster_node(n) and not is_proven_standalone(n):
+                n["reboot_readiness"] = {"state": "unknown", "reason": _MEMBERSHIP_UNKNOWN}
         # Nodes we cannot patch (appliances, unsupported OS) are left out of
         # the panel entirely; only their count is reported.
         # Hide unmanaged nodes but count them.
@@ -1858,13 +1894,41 @@ class HubOsUpdatesMixin:
             return {"status": "ERROR", "message": f"{n['label']}: needs an LM update "
                                                   "before it can be rebooted from here"}
         # Cluster nodes go through maintenance mode.
-        if _is_cluster_node(n):
+        if _is_cluster_node(n) or n.get("pve_cluster"):
+            if n.get("pve_cluster"):
+                # Decide on evidence read now, not on what the badge last showed.
+                await self._osu_refresh_cluster_safety(only=_osu_cluster_group(n))
+                verdict = self._osu_cluster_readiness(n, "drain")
+                if verdict.get("state") != "ready":
+                    return {"status": "ERROR", "message": f"{n['label']}: cluster reboot safety is not "
+                                                          f"verified. {verdict.get('reason') or ''}".strip()}
+            else:
+                doubt = await self.osu_standalone_doubt(n)
+                if doubt:
+                    return {"status": "ERROR", "message": f"{n['label']}: reboot safety is not verified. {doubt}"}
+            # Another run may have started during that read; two runs must never overlap.
+            if (self._osu_state().get("run") or {}).get("status") == "running":
+                return {"status": "ERROR", "message": "an update run is in progress — "
+                                                      "reboot after it finishes"}
             return self._osu_start_cluster_reboot(
                 {**n, "_approved_tenant": self._osu_node_tenant_id(n)}, actor)
         res = await self._osu_reboot(n, actor)
         if res.get("status") == "SUCCESS":
             self._osu_supersede_reboot_problem(node_key)
         return res
+
+    async def osu_standalone_doubt(self, n: Dict[str, Any]) -> str:
+        """Why a Proxmox host can't be treated as standalone right now, or "" when its agent
+        just reported that it has no cluster. The stored classification can be a day old, and a
+        host that joined a cluster since then has peers whose safety must be checked."""
+        reply = await self._osu_maintenance(n, "status")
+        clustered = reply.get("clustered") if isinstance(reply, dict) else None
+        # An ERROR reply (say, a failed drain) still carries the membership the agent just read.
+        if clustered is False:
+            return ""
+        if clustered is True:
+            return "The host has joined a cluster; check for updates again to assess its peers."
+        return "Its agent did not confirm that the host has no cluster; try again, or update the agent."
 
     def _osu_supersede_reboot_problem(self, node_key: str) -> None:
         """A reboot by hand went through: the last run's "not rebooted" / "reboot
@@ -2154,9 +2218,8 @@ class HubOsUpdatesMixin:
                     d["maintenance_maybe_enabled"] = True
             return d
 
-    async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]
-                                     ) -> "tuple[str, Callable[[], None]]":
-        """Wait for cluster locks on their owning agents before entering maintenance."""
+    def _osu_cluster_peers(self, n: Dict[str, Any]) -> "tuple[List[Dict[str, Any]], Callable[[], None]]":
+        """Resolve the complete same-tenant peer set and a scope recheck."""
         from access import raw_tenant_id, same_tenant, spoke_owner_tenant, tenant_is_shared
 
         info = n.get("pve_cluster") or {}
@@ -2208,6 +2271,204 @@ class HubOsUpdatesMixin:
                                    "(shared hypervisor spokes require explicit matching tenant pins)")
 
         check_scope()
+        return peers, check_scope
+
+    def _osu_safety_state(self) -> Dict[str, Dict[Any, Any]]:
+        """Readiness bookkeeping per cluster group, created on first use: ``lock`` (one read at a
+        time), ``tried`` (when it was last read) and ``changes`` (how often it was invalidated)."""
+        if not hasattr(self, "_osu_safety_groups"):
+            self._osu_safety_groups = {"lock": {}, "tried": {}, "changes": {}}
+            self._osu_safety_cache = {}
+        return self._osu_safety_groups
+
+    def _osu_safety_store(self, group: "tuple[str, str]", entries: Dict[Any, Any]) -> None:
+        """Replace one cluster's evidence in one step, so the badge keeps the last verified state
+        while a read runs. Empty ``entries`` drop it to unknown."""
+        self._osu_safety_cache = {
+            **{route: entry for route, entry in self._osu_safety_cache.items() if entry["group"] != group},
+            **entries}
+
+    def osu_cluster_safety_changed(self, spoke_id: Any, cluster: Any) -> None:
+        """Drop a cluster's evidence because LM is changing one of its nodes. It reads unknown
+        until the next tick, and a read already in flight is thrown away."""
+        groups, group = self._osu_safety_state(), (str(spoke_id or ""), str(cluster or ""))
+        groups["changes"][group] = groups["changes"].get(group, 0) + 1
+        groups["tried"].pop(group, None)
+        self._osu_safety_store(group, {})
+
+    async def _osu_cluster_safety_tick(self) -> None:
+        """Re-read the clusters whose evidence is due and forget clusters that are gone."""
+        groups = self._osu_safety_state()
+        present = {group for group in map(_osu_cluster_group, self.osu_snapshot()["nodes"]) if group}
+        for group in {entry["group"] for entry in self._osu_safety_cache.values()} - present:
+            self._osu_safety_store(group, {})
+        for group in set(groups["tried"]) - present:
+            groups["tried"].pop(group)
+        finished = (self._osu_state().get("run") or {}).get("finished_at") or 0
+        for group in sorted(present):
+            entries = [e for e in self._osu_safety_cache.values() if e["group"] == group]
+            active = any(e["drain"]["state"] == "not_ready" for e in entries)
+            tried = groups["tried"].get(group)
+            if (tried is None or any(e["checked_at"] <= finished for e in entries)
+                    or time.monotonic() - tried >= (_PVE_SAFETY_ACTIVE_S if active else _PVE_SAFETY_INTERVAL_S)):
+                await self._osu_refresh_cluster_safety(only=group)
+
+    async def _osu_refresh_cluster_safety(self, only: "Optional[tuple[str, str]]" = None) -> None:
+        """Read the safety evidence of every cluster (or just ``only``) from its agents. Read-only:
+        it never starts maintenance or changes guests."""
+        groups = self._osu_safety_state()
+        leaders: Dict[Any, Dict[str, Any]] = {}
+        for node in self.osu_snapshot()["nodes"]:
+            group = _osu_cluster_group(node)
+            if group and only in (None, group):
+                leaders.setdefault(group, node)
+        for group, leader in leaders.items():
+            async with groups["lock"].setdefault(group, asyncio.Lock()):
+                groups["tried"][group] = time.monotonic()
+                before = groups["changes"].get(group, 0)
+                entries = await self._osu_read_cluster_safety(group, leader)
+                # A change made through LM during the read makes the samples worthless.
+                if groups["changes"].get(group, 0) == before:
+                    self._osu_safety_store(group, entries)
+
+    async def _osu_read_cluster_safety(self, group: "tuple[str, str]",
+                                       leader: Dict[str, Any]) -> Dict[Any, Any]:
+        """Sample every member of one cluster and return its cache entries, or {} when the
+        members, their owners or the tenant can't be verified before and after the read."""
+        gate = asyncio.Semaphore(8)
+        approved = {**leader, "_approved_tenant": self._osu_node_tenant_id(leader)}
+        try:
+            peers, check_scope = self._osu_cluster_peers(approved)
+        except RuntimeError as exc:
+            logger.warning("OS-UPDATE: cluster safety evidence unavailable: %s", exc)
+            return {}
+        owners = {(peer["spoke_id"], peer.get("agent_id") or peer["id"]) for peer in peers}
+        if len(owners) != len(peers):
+            logger.warning("OS-UPDATE: cluster safety evidence has ambiguous agent ownership")
+            return {}
+        start_wall, start_mono = time.time(), time.monotonic()
+
+        async def probe(peer: Dict[str, Any], command: str) -> Any:
+            """Read one peer and recheck tenant ownership after the reply."""
+            try:
+                async with gate:
+                    check_scope()
+                    started = time.monotonic()
+                    response = await self.request_response(
+                        peer["spoke_id"], "SPOKE_RELAY",
+                        {"target_agent_id": peer.get("agent_id") or peer["id"],
+                         "command": command, "data": {}},
+                        timeout=_PVE_SAFETY_TIMEOUT_S)
+                    check_scope()
+                    if time.monotonic() - started >= _PVE_SAFETY_TIMEOUT_S:
+                        return None
+                    return _unwrap(response)
+            except Exception as exc:  # noqa: BLE001 - a failed peer is unknown, never ready
+                logger.warning("OS-UPDATE: cluster safety evidence failed (%s)", type(exc).__name__)
+                return None
+
+        commands = ("PXMX_SAFETY_EVIDENCE", "PXMX_EVAC_OBSERVATION")
+        replies = await asyncio.gather(*(probe(peer, command) for peer in peers for command in commands))
+        # The members, their routes and the tenant must be the same as before the read.
+        try:
+            check_scope()
+            current, _ = self._osu_cluster_peers(approved)
+            expected_routes = {(_osu_route(peer), peer["pve_cluster"]["node"]) for peer in peers}
+            if {(_osu_route(peer), peer["pve_cluster"]["node"]) for peer in current} != expected_routes:
+                raise RuntimeError("cluster membership changed during the safety check")
+        except RuntimeError as exc:
+            logger.warning("OS-UPDATE: discarded cluster safety evidence: %s", exc)
+            return {}
+        if time.monotonic() - start_mono >= _PVE_SAFETY_TTL_S:
+            return {}
+        samples, observations, outdated = {}, {}, []
+        received_wall = start_wall + time.monotonic() - start_mono
+        for index, peer in enumerate(peers):
+            node = peer["pve_cluster"]["node"]
+            # An answer that was not sampled for this request proves nothing about now.
+            pair = [None if pxmx_sample_out_of_date(reply, start_wall, received_wall) else reply
+                    for reply in replies[index * 2:index * 2 + 2]]
+            if pair != replies[index * 2:index * 2 + 2]:
+                outdated.append(node.upper())
+            samples[node] = pair[0]
+            try:
+                observations[node] = validate_pxmx_evac_observation(pair[1], node)
+            except ValueError:
+                observations[node] = None
+        members, moving = sorted(samples), assess_pxmx_evac_observations(observations)
+
+        def assess(node: str, mode: str) -> Dict[str, Any]:
+            """Combine the safety rules with the guest movement seen on every member."""
+            verdict = assess_pxmx_safety(samples, members, node, mode)
+            if verdict["state"] == "not_ready":
+                return verdict
+            if moving:
+                return moving
+            if outdated:
+                return {"state": "unknown", "reason": f"The safety check from {', '.join(outdated)} is out of "
+                                                      "date; compare its clock with the hub's."}
+            if verdict["state"] == "ready" and None in observations.values():
+                return {"state": "unknown", "reason": "Guest movement could not be checked on every node."}
+            return verdict
+
+        entries = {}
+        for peer in peers:
+            node = peer["pve_cluster"]["node"]
+            entries[_osu_route(peer)] = {
+                "group": group, "cluster": peer["pve_cluster"].copy(), "check_scope": check_scope,
+                "expires_mono": start_mono + _PVE_SAFETY_TTL_S,
+                "checked_at": start_wall, "expires_at": start_wall + _PVE_SAFETY_TTL_S,
+                "drain": assess(node, "drain"), "reboot": assess(node, "reboot"),
+                "observation": observations[node],
+            }
+        return entries
+
+    def _osu_cluster_readiness(self, n: Dict[str, Any], mode: str) -> Dict[str, Any]:
+        """Return a fresh scoped assessment, or unknown if it cannot be trusted."""
+        unknown = {"state": "unknown", "reason": "Cluster safety evidence is unavailable."}
+        run = self._osu_state().get("run") or {}
+        if run.get("status") == "running":
+            return {"state": "not_ready", "reason": "An OS update run is in progress."}
+        entry = (getattr(self, "_osu_safety_cache", {}) or {}).get(_osu_route(n))
+        if not entry or entry["cluster"] != n.get("pve_cluster"):
+            return unknown
+        try:
+            entry["check_scope"]()
+        except RuntimeError:
+            return unknown
+        # Evidence from before the last run ended can't show what that run did to the cluster.
+        if time.monotonic() >= entry["expires_mono"] or entry["checked_at"] <= (run.get("finished_at") or 0):
+            return {**unknown, "checked_at": entry["checked_at"], "expires_at": entry["expires_at"]}
+        return {**entry[mode], "checked_at": entry["checked_at"], "expires_at": entry["expires_at"]}
+
+    def _osu_cluster_observation(self, n: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a scoped, fresh redacted observation without inferring progress."""
+        unknown = {"state": "unknown"}
+        # Only evidence read for this same cluster and scope counts, and only until it expires.
+        entry = (getattr(self, "_osu_safety_cache", {}) or {}).get(_osu_route(n))
+        if not entry or entry["cluster"] != n.get("pve_cluster"):
+            return unknown
+        try:
+            entry["check_scope"]()
+        except RuntimeError:
+            return unknown
+        if time.monotonic() >= entry["expires_mono"] or entry.get("observation") is None:
+            return unknown
+        # Leave out guest kinds, counts and times: other tenants' guests may be on the host.
+        detail = entry["observation"]["drain_failure_detail"]
+        safe_detail = {"state": detail["state"]}
+        if detail["state"] == "failed":
+            safe_detail.update(code=detail["code"], provenance="historical")
+        return {"state": "observed", "progress": "unknown", "terminal": "unknown",
+                "drain_failure_detail": safe_detail, "checked_at": entry["checked_at"],
+                "expires_at": entry["expires_at"]}
+
+    async def _osu_preflight_cluster(self, n: Dict[str, Any], run: Dict[str, Any]
+                                     ) -> "tuple[str, Callable[[], None]]":
+        """Wait for cluster locks on their owning agents before entering maintenance."""
+        peers, check_scope = self._osu_cluster_peers(n)
+        cluster = (n.get("pve_cluster") or {}).get("name")
+        names = [(p.get("pve_cluster") or {}).get("node") for p in peers]
         expected = sorted(names)
         request_id = uuid.uuid4().hex
         completed = False
@@ -2432,7 +2693,7 @@ class HubOsUpdatesMixin:
                 return (f"failed: guests did not move off in time ({', '.join(guests)}) — "
                         "not rebooted, not handed back; operator reconciliation required, "
                         "rest of the run stopped"), True, _REBOOT_DRAINED
-            run["current"] = f"{label} — moving/shutting down {len(guests)} guest(s)"
+            run["current"] = f"{label} — waiting for evacuation ({len(guests)} guest(s) remaining; movement unverified)"
             await asyncio.sleep(_MAINT_POLL_S)
             r = await self._osu_maintenance(n, "status")
             if not _maint_state_ok(r, require_safety_v2=clustered) or (
@@ -2651,6 +2912,14 @@ def _is_cluster_node(n: Dict[str, Any]) -> bool:
     """A Proxmox host whose agent can do maintenance mode (HA migration on a
     cluster, graceful guest shutdown on a standalone host) before a reboot."""
     return "maintenance" in (n.get("features") or [])
+
+
+def is_proven_standalone(n: Dict[str, Any]) -> bool:
+    """A Proxmox host whose agent reported that it has no cluster. Agents without the safety-v2
+    feature also reported no cluster when they could not read the cluster status, so their word
+    proves nothing; newer ones fail the whole check instead."""
+    return (_is_cluster_node(n) and _MAINT_SAFETY_FEATURE in (n.get("features") or [])
+            and n.get("pve_cluster") == {})
 
 
 def _unwrap(resp: Any) -> Dict[str, Any]:

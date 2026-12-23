@@ -592,6 +592,10 @@ async def test_failed_accepted_socket_cleanup_is_reported():
             """Set up a socket that fails its first close."""
             self.closed = False
 
+        def fileno(self):
+            """Report a descriptor that no close has released."""
+            return 7
+
         def setblocking(self, _blocking):
             """Fail before transport handoff."""
             raise OSError("setup failed")
@@ -634,6 +638,11 @@ async def test_rejected_gateway_close_failure_is_reported(monkeypatch, reason):
         def __init__(self):
             """Record close attempts."""
             self.closes = 0
+            self.descriptor = 7
+
+        def fileno(self):
+            """Report the descriptor until the test releases it."""
+            return self.descriptor
 
         def setblocking(self, _blocking):
             """Accept nonblocking setup."""
@@ -669,6 +678,98 @@ async def test_rejected_gateway_close_failure_is_reported(monkeypatch, reason):
     broker.listener = None
     with pytest.raises(RuntimeError, match="shutdown failed"):
         await broker.stop()
+    # The next attempt succeeds once the descriptor is really released.
+    sock.descriptor = -1
+    await broker.stop()
+    assert not broker.gateways
+
+
+@pytest.mark.asyncio
+async def test_failed_close_that_released_the_descriptor_frees_capacity(monkeypatch):
+    """A close error on a released descriptor must not use up a gateway slot for good."""
+    left, right = socket.socketpair()
+
+    class ReleasedWithError:
+        """Close the real socket, then report an error as the kernel may."""
+        setblocking = left.setblocking
+        fileno = left.fileno
+
+        def close(self):
+            """Release the descriptor and raise."""
+            left.close()
+            raise OSError("close failed")
+
+    accepted = [(ReleasedWithError(), ("127.0.0.1", 1))]
+
+    class Listener:
+        def accept(self):
+            """Return the test socket once."""
+            if not accepted:
+                raise BlockingIOError()
+            return accepted.pop()
+
+    broker = RoyalSSHBroker(SimpleNamespace())
+    broker.listener = Listener()
+    broker.running = True
+    monkeypatch.setattr(broker, "gateway_allowed", lambda _peer: False)
+    try:
+        broker._accept_gateways()
+        assert not broker.gateways
+        broker.listener = None
+        await broker.stop()
+    finally:
+        right.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected, ignores_cancel", [(False, False), (False, True), (True, True)])
+async def test_stop_bounds_a_handoff_that_never_completes(
+        tmp_path, gateway_tls, monkeypatch, connected, ignores_cancel):
+    """Shutdown ends in bounded time and reports a socket it could not close."""
+    proxy = SimpleNamespace(tenant_id="tenant-a", tenant_shared=False,
+                            _data_dir=str(tmp_path), control_plane=None,
+                            tls_cert=gateway_tls.server[0], tls_key=gateway_tls.server[1])
+    broker = RoyalSSHBroker(proxy)
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    await broker.start({"enabled": True, "port": 0, "bind_host": "127.0.0.1",
+                        "config_version": "a" * 64, **_gateway_config(gateway_tls),
+                        "gateway_cidrs": ["127.0.0.1/32"],
+                        "known_hosts": f"device.example {trusted_key}"})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    real_handoff = asyncio.get_running_loop().connect_accepted_socket
+
+    async def stuck_handoff(*args, **kwargs):
+        """Never complete, and optionally outlive cancellation too."""
+        if connected:
+            await real_handoff(*args, **kwargs)
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                if not ignores_cancel:
+                    raise
+        raise OSError("handoff ended")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "connect_accepted_socket", stuck_handoff)
+    monkeypatch.setattr(royal_ssh, "_HANDOFF_TIMEOUT", 0.05)
+    reader, writer = await asyncio.open_connection("127.0.0.1", broker.listener.getsockname()[1])
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        accepted = next(iter(broker.gateways))
+        if ignores_cancel:
+            with pytest.raises(RuntimeError, match="shutdown failed"):
+                await asyncio.wait_for(broker.stop(), 3)
+            assert accepted in broker.gateways
+            release.set()
+        await asyncio.wait_for(broker.stop(), 3)
+        assert accepted.socket.fileno() == -1 and not broker.gateways
+        await _assert_peer_closed(reader)
+    finally:
+        release.set()
+        writer.close()
+        await writer.wait_closed()
 
 
 @pytest.mark.parametrize("error", [errno.ECONNABORTED, errno.EINTR, errno.EMFILE, errno.ENFILE,
@@ -992,6 +1093,56 @@ async def test_hub_disconnect_stops_listener_until_fresh_configuration(tmp_path,
     await proxy.on_hub_disconnect()
     assert proxy._royal_ssh is None and future.cancelled() and not old.running
     assert (await proxy._apply_config(payload))["status"] == "SUCCESS"
+    assert proxy._royal_ssh is not old and proxy._royal_ssh.running
+    await proxy.on_hub_disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["reconnect", "disconnect", "tenant", "certificate"])
+async def test_next_push_recovers_a_failed_royal_shutdown(tmp_path, gateway_tls, monkeypatch, trigger):
+    """The same settings restart the listener, and a retry never revives stale ones."""
+    proxy = ProxySpoke("proxy", {"data_dir": str(tmp_path)})
+    proxy.tls_cert, proxy.tls_key = gateway_tls.server[:2]
+
+    async def no_web():
+        """Skip the HTTPS listener."""
+
+    monkeypatch.setattr(proxy, "_ensure_web_server", no_web)
+    trusted_key = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+    config = {"enabled": True, "port": 0, "bind_host": "127.0.0.1", "config_version": "a" * 64,
+              **_gateway_config(gateway_tls),
+              "gateway_cidrs": ["127.0.0.1/32"],
+              "known_hosts": f"device.example {trusted_key}"}
+    payload = {"tenant_id": "tenant-a", "royal_sync": config}
+    assert (await proxy._apply_config(payload))["status"] == "SUCCESS"
+    old = proxy._royal_ssh
+    real_stop = old._stop
+
+    async def failed_stop():
+        """Close everything, then report one socket as still open."""
+        await real_stop()
+        raise RuntimeError("Royal SSH session shutdown failed")
+
+    monkeypatch.setattr(old, "_stop", failed_stop)
+    if trigger == "certificate":
+        _, key, pem = gateway_tls.other
+        key_pem = await asyncio.to_thread(Path(key).read_text, encoding="utf-8")
+        assert (await proxy._apply_cert({"cert": pem, "key": key_pem}))["status"] == "ERROR"
+    else:
+        with pytest.raises(RuntimeError, match="shutdown failed"):
+            if trigger == "tenant":
+                await proxy._apply_config({"tenant_id": "tenant-b"})
+            else:
+                await proxy.on_hub_disconnect()
+    assert proxy._royal_ssh is old and not old.running
+    monkeypatch.setattr(old, "_stop", real_stop)
+
+    # A push without Royal settings restarts only what the connected hub still wants.
+    tenant = "tenant-b" if trigger == "tenant" else "tenant-a"
+    if trigger != "reconnect":
+        assert (await proxy._apply_config({"tenant_id": tenant}))["status"] == "SUCCESS"
+        assert bool(proxy._royal_ssh) is (trigger == "certificate")
+    assert (await proxy._apply_config({"tenant_id": tenant, "royal_sync": config}))["status"] == "SUCCESS"
     assert proxy._royal_ssh is not old and proxy._royal_ssh.running
     await proxy.on_hub_disconnect()
 

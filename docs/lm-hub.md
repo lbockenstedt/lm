@@ -149,6 +149,8 @@ A Proxmox host agent can dial two agent-hosting spokes at once and sit pending o
 
 **OS Updates catch-up:** With automatic checks enabled, a background catch-up starts 90 seconds after hub startup and looks every minute for connected agents missed by a full scan. It checks at most eight agents per pass, four concurrently; unsuccessful catch-up attempts wait at least five minutes before retrying. It reads existing package lists and live maintenance status, without refreshing package lists, installing packages, changing maintenance mode or rebooting. Catch-up pauses during an OS patch/reboot run and shares the normal check lock; the configured full-scan interval and last-full-scan timestamp are unchanged.
 
+A clustered Proxmox node also shows a **Ready**, **Not ready** or **Readiness unknown** badge, and its Reboot button works only when Ready. See "Reboot readiness of a clustered node" in the [Proxmox docs](pxmx.md).
+
 When a hosted role and its generic agent are connected under the same assigned tenant, patch the parent agent once. Check the parent's auto-patch setting: LM does not transfer a role's approval to its parent.
 
 ## Test Data Feed
