@@ -124,9 +124,9 @@ page, and this step names the file and line.
 ## Royal document sync (`royal-powershell.yml`)
 
 Runs when the `scripts/royal-inventory-*.ps1` scripts or their tests change. It
-installs a pinned, checksum-verified `RoyalDocument.PowerShell` module on a Linux
+installs a pinned, checksum-verified `RoyalDocument.PowerShell` module on a macOS
 runner and runs `core/tests/test_royal_document_stage.py`, which skips in `ci.yml`.
-The job fails if any test skips. It is not a required check and does not test Windows
+The job fails if any test skips. It is not a required check and does not test Linux, Windows
 or a Royal Server.
 
 ## Spoke compatibility (`spoke-dispatch.yml`)
