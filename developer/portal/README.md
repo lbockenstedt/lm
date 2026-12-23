@@ -6,12 +6,10 @@
 The setup server binds exclusively to `127.0.0.1`; do not bind it to a public
 address, proxy it from the internet, or expose the private operator socket. Keep
 the current private-network/AF_UNIX bootstrap service unchanged. Follow the
-operator's current access policy; it may prohibit SSH. If SSH is explicitly
-permitted, an authenticated tunnel can be used:
-
-```sh
-ssh -L 8765:127.0.0.1:8765 <operator>@<lm-dev-host>
-```
+operator's current access policy: SSH and public ingress are prohibited, and
+neither Azure Serial Console nor Run Command may be used to deliver a proof or
+password. Initial setup is unavailable until private browser access and
+administrator approval are verified.
 
 Create a state directory owned by the portal service account with mode `0700`,
 for example:
@@ -20,23 +18,22 @@ for example:
 install -d -o <portal-user> -g <portal-group> -m 0700 /var/lib/lm-dev-portal
 ```
 
-Run both commands below as that same service account, from the deployed source
-root. The CLI writes only a SHA-256 proof digest into the mode-`0600` state
-file and prints the 15-minute proof once to the SSH terminal:
+Run the setup service as that same service account, from the deployed source
+root:
 
 ```sh
-sudo -u <portal-user> env LM_DEV_PORTAL_STATE_FILE=/var/lib/lm-dev-portal/state.json \
-  python3.13 -m developer.portal.bootstrap
 sudo -u <portal-user> env LM_DEV_PORTAL_STATE_FILE=/var/lib/lm-dev-portal/state.json \
   python3.13 -m developer.portal.setup_server --host 127.0.0.1 --port 8765
 ```
 
-Open `http://127.0.0.1:8765` on the operator workstation while the tunnel is
-active. Enter the proof and set a 14–128 character password. The proof and
-password are sent only in same-origin POST bodies; query strings are rejected,
-and request logging omits query strings, headers and bodies. The state file and
-lock file are service-owned and mode `0600`; the state directory must be
-service-owned and mode `0700`. Do not paste the proof or password into chat.
+The default UI hides first-admin enrollment. The state file and lock file are
+service-owned and mode `0600`; the state directory must be service-owned and
+mode `0700`. Do not paste a proof or password into chat.
+
+A browser-generated fingerprint enrollment prototype is test-only and cannot
+be enabled through the server CLI. Do not deploy or enable it until both the
+browser connection and the administrator approval path are independently
+authenticated and confidential; the fingerprint does not provide either.
 
 The server exposes a dependency-free health/setup check on the VM:
 

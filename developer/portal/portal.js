@@ -1,5 +1,20 @@
 const notice = document.querySelector("#notice");
 let csrfToken = "";
+let browserEnrollmentProof = "";
+
+// Keep the generated proof in this page only; the operator sees its fingerprint.
+async function prepareBrowserEnrollment() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  browserEnrollmentProof = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(browserEnrollmentProof));
+  document.querySelector("#browser-fingerprint").textContent =
+    Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  document.querySelector("#browser-fingerprint-container").hidden = false;
+  document.querySelector("#operator-proof").hidden = true;
+  document.querySelector("#proof").disabled = true;
+  document.querySelector("#enrollment-instructions").textContent =
+    "Have an authorized administrator approve this exact fingerprint. Keep this page open.";
+}
 
 // Keep setup calls same-origin and use the HttpOnly cookie for authentication.
 async function api(path, options = {}) {
@@ -47,8 +62,14 @@ async function initialize() {
   try {
     const status = await api("/api/setup/status");
     if (status.setup_required) {
+      if (status.browser_enrollment_available) {
+        await prepareBrowserEnrollment();
+        document.querySelector("#enrollment-form").hidden = false;
+      }
       document.querySelector("#enrollment").hidden = false;
-      showNotice("Use an enrollment proof issued from the trusted VM console.");
+      showNotice(status.browser_enrollment_available
+        ? "Awaiting administrator approval; your private proof stays in this page."
+        : "Initial setup is unavailable until the private access and approval paths are verified.");
       return;
     }
     let session;
@@ -87,12 +108,13 @@ document.querySelector("#enrollment-form").addEventListener("submit", async (eve
     const result = await api("/api/setup/enroll", {
       method: "POST",
       body: JSON.stringify({
-        proof: proofField.value,
+        proof: browserEnrollmentProof || proofField.value,
         password: passwordField.value,
         password_confirm: confirmField.value,
       }),
     });
     csrfToken = result.csrf_token || "";
+    browserEnrollmentProof = "";
     document.querySelector("#enrollment").hidden = true;
     document.querySelector("#admin-portal").hidden = false;
     document.querySelector("#logout").hidden = false;

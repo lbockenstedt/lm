@@ -36,6 +36,7 @@ _STATE_LOCKS_GUARD = threading.Lock()
 _PASSWORD_ITERATIONS = 260_000
 _SESSION_TTL_S = 60 * 60
 _ENROLLMENT_TTL_S = 15 * 60
+_BROWSER_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_BODY_BYTES = 16 * 1024
 _DEFAULT_STATE = {
     "version": 1,
@@ -248,12 +249,40 @@ def issue_enrollment_proof(
     return proof
 
 
+def approve_browser_enrollment(
+    state_path: str | os.PathLike[str],
+    fingerprint: str,
+    *,
+    now: float | None = None,
+) -> None:
+    """Approve a browser fingerprint; the caller must authenticate the operator."""
+    if not isinstance(fingerprint, str) or not _BROWSER_FINGERPRINT_RE.fullmatch(fingerprint):
+        raise SetupError("invalid browser enrollment fingerprint")
+
+    def store(state):
+        """Never replace a live approval or an already configured administrator."""
+        current_time = time.time() if now is None else now
+        if state.get("admin_password_hash"):
+            raise SetupError("initial administrator is already configured")
+        existing = state.get("enrollment") or {}
+        if float(existing.get("expires_at", 0)) > current_time:
+            raise SetupError("an unexpired enrollment proof already exists")
+        state["enrollment"] = {
+            "token_hash": fingerprint,
+            "expires_at": current_time + _ENROLLMENT_TTL_S,
+            "method": "browser-fingerprint",
+        }
+
+    _update_state(state_path, store)
+
+
 def complete_enrollment(
     state_path: str | os.PathLike[str],
     proof: str,
     password: str,
     *,
     now: float | None = None,
+    allow_browser_enrollment: bool = False,
 ) -> tuple[str, str]:
     """Atomically consume the proof, set the first password, and mint a session."""
     if not isinstance(proof, str) or not proof:
@@ -273,6 +302,7 @@ def complete_enrollment(
             state.get("admin_password_hash")
             or not stored_hash
             or current_time >= float(enrollment.get("expires_at", 0))
+            or (enrollment.get("method") == "browser-fingerprint" and not allow_browser_enrollment)
             or not hmac.compare_digest(submitted_hash, stored_hash)
         ):
             raise SetupError("enrollment proof is invalid, expired, or already used")
@@ -460,7 +490,9 @@ def save_azure_config(state_path: str | os.PathLike[str], config: dict) -> None:
     _update_state(state_path, store)
 
 
-def get_setup_status(state_path: str | os.PathLike[str]) -> dict:
+def get_setup_status(
+    state_path: str | os.PathLike[str], *, browser_enrollment_enabled: bool = False,
+) -> dict:
     """Return nonsecret setup progress without activating Entra authentication."""
     path = _validate_state_path(state_path)
     return _read_only_state(path, lambda state: {
@@ -468,6 +500,7 @@ def get_setup_status(state_path: str | os.PathLike[str]) -> dict:
         "azure_config_saved": bool(state.get("azure_config")),
         "entra_auth_available": False,
         "access_mode": "loopback-ssh-tunnel",
+        "browser_enrollment_available": browser_enrollment_enabled,
     })
 
 
@@ -638,7 +671,10 @@ class _SetupHandler(BaseHTTPRequestHandler):
             self.wfile.write(asset)
             return
         if path == "/api/setup/status":
-            self._send_json(HTTPStatus.OK, get_setup_status(self.server.state_path))
+            self._send_json(HTTPStatus.OK, get_setup_status(
+                self.server.state_path,
+                browser_enrollment_enabled=self.server.browser_enrollment_enabled,
+            ))
             return
         if path == "/api/setup/session":
             cookies = self._require_session()
@@ -676,7 +712,8 @@ class _SetupHandler(BaseHTTPRequestHandler):
                 return
             try:
                 session, csrf = complete_enrollment(
-                    self.server.state_path, data["proof"], data["password"]
+                    self.server.state_path, data["proof"], data["password"],
+                    allow_browser_enrollment=self.server.browser_enrollment_enabled,
                 )
             except SetupError as exc:
                 status = HTTPStatus.CONFLICT if "already configured" in str(exc) else HTTPStatus.FORBIDDEN
@@ -757,10 +794,16 @@ class LoopbackSetupServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address: tuple[str, int], state_path: str):
+    def __init__(
+        self, address: tuple[str, int], state_path: str, *,
+        browser_enrollment_enabled: bool = False,
+    ):
         """Bind only to a loopback address and validate the private state path."""
         if not ipaddress.ip_address(address[0]).is_loopback:
             raise SetupError("setup server must bind to a loopback address")
+        if type(browser_enrollment_enabled) is not bool:
+            raise SetupError("browser enrollment switch must be boolean")
+        self.browser_enrollment_enabled = browser_enrollment_enabled
         self.state_path = str(_validate_state_path(state_path))
         super().__init__(address, _SetupHandler)
 
