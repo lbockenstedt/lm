@@ -20,7 +20,7 @@ from developer.sandbox import server
 pytest_plugins = ["test_developer_sandbox_boundary"]
 
 
-@pytest.mark.parametrize("end_by", ["client", "controller", "partial"])
+@pytest.mark.parametrize("end_by", ["client", "controller", "disconnect", "partial"])
 def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch, end_by):
     """Exchange or interrupt a real handoff and reject the consumed ID's replay."""
     controller, _runner = sandbox
@@ -155,6 +155,14 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch, end_
                 assert controller.stop(ENV, INCARNATION, 1)["state"] == "stopped"
                 with pytest.raises(ingress.ControllerUnavailable):
                     _ = lease.stream
+            if end_by == "disconnect":
+                lease._control.shutdown(socket.SHUT_RDWR)
+                with pytest.raises(ingress.ControllerUnavailable):
+                    _ = lease.stream
+                limit = time.monotonic() + 3
+                while connection_id in controller._connections and time.monotonic() < limit:
+                    time.sleep(0.01)
+                assert connection_id not in controller._connections
             lease.close()
             lease = None
         with pytest.raises(ingress.ControllerUnavailable):
