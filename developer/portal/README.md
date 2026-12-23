@@ -8,6 +8,16 @@ address, proxy it from the internet, or expose the private operator socket. Keep
 the current private-network/AF_UNIX bootstrap service unchanged. Follow the
 operator's current access policy; LM-DEV must not expose SSH or the portal to
 the internet.
+
+The unmounted portal-to-AppBuilder client keeps delegated tokens and its mTLS
+identity server-side, validates responses against the verified actor and
+original intent, and never retries ambiguous writes. It is not connected to
+the manager, browser or AppBuilder service; PR creation remains disabled.
+
+The unmounted delegation prototype verifies an LM-audience access token and
+current Graph membership, and can request an AB-audience token via OBO. Its
+resolver is not a browser session, stream authorization, revocation service,
+or authenticated transport; do not activate it until those are implemented.
 Initial setup is unavailable until private browser access and administrator
 approval are verified.
 
