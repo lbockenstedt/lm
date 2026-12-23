@@ -32,6 +32,9 @@ or authenticated transport; do not activate it until those are implemented.
 The separate in-process session authority can issue short, fenced connection
 decisions and signal local revocation; it has no browser login, authenticated
 manager channel, revocation delivery, expiry scheduler or stream closure.
+The disabled offline decision binder depends on the manager's matching
+`developer/authority_channel.py` types. It provides no transport, execution
+authorization, revocation acknowledgment, or evidence of remote containment.
 The unmounted browser-session prototype separates opaque browser and CSRF
 proofs from server-held LM tokens. Rotation accepts an already-acquired LM
 token and revokes the old local session; it does not implement OAuth refresh.
