@@ -77,8 +77,47 @@ powershell.exe -NoProfile -NonInteractive -File "C:\LM\scripts\royal-inventory-n
 The target folder must already exist exactly once. New connections inherit its
 credentials and Secure Gateway settings; existing connection credentials are
 preserved. Configure those settings in Royal and verify gateway-to-device
-reachability separately. Missing managed devices, duplicate IDs and invalid
-inventory stop staging instead of deleting connections.
+reachability separately. Duplicate IDs and invalid inventory stop staging.
+
+A managed connection whose device is missing from inventory is handled by what
+LM can confirm. The inventory response carries `unavailable`, the devices of this
+tenant that LM still has but cannot export (a duplicate ID, or no name or
+address), and `complete`, which is false when LM's device list is missing or
+damaged. Neither field names another tenant's devices.
+
+| Missing device | Sync result |
+| :--- | :--- |
+| Deleted from LM, moved to another tenant, left without a tenant or excluded from Royal | The connection is removed, along with any copy in the document trashcan, and its name is written as a warning |
+| Listed in `unavailable` | The connection is left as it is |
+| `complete` is false, or an older hub sends neither field | Staging stops; the document is not changed |
+| LM returns no exportable devices at all, and a connection would be removed | Staging stops; the document is not changed |
+| More removals than `-MaxRemovals` (default 10, counting trashed copies; 0 never removes) | Staging stops; the document is not changed |
+
+These stops apply only when a connection would be removed. Otherwise, an older hub or
+an incomplete inventory still adds and updates the devices it does list.
+
+**Last device.** When a tenant's last exportable device is deleted, its connection
+stays and every sync stops with `LM returned no devices`. This is deliberate: an
+empty answer never deletes anything (fleet rule 4.5), even when `complete` is true.
+Remove that connection by hand in Royal TS and empty the document trashcan, because
+a trashed copy counts too. The sync also recovers once the tenant has an exportable
+device again.
+
+After a planned bulk removal, run the job once with a higher `-MaxRemovals`.
+Connections that the sync does not manage, and those of other tenants, are never
+removed. Backups keep removed connections until they are deleted. A device that is
+deleted and added again gets a new ID, so its connection is recreated and loses any
+settings made on the old one.
+
+A failed run names the phase (sign-in, inventory retrieval, document staging or
+logout) and its cause: an HTTP status, an exception type, or the staging script's
+own reason. Response bodies and exception messages are left out because they can
+contain credentials.
+
+The `Royal PowerShell` workflow runs the synthetic document tests on macOS with a
+pinned RoyalDocument module when the sync scripts or their tests change, and
+fails if they are skipped. It does not test Linux, Windows, a Royal
+Server or its document store.
 
 **Not production-ready:** record reuse and active-session transfer fencing are
 not yet resolved, and the gateway adapter has not been tested with Royal.
