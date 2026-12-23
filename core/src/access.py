@@ -3127,10 +3127,12 @@ class PrefixSnapshotUnavailable(Exception):
     """A complete tenant-prefix snapshot could not be obtained."""
 
 
-async def _tenant_networks(hub, require_complete: bool = False) -> Dict[str, List[Any]]:
+async def _tenant_networks(hub, require_complete: bool = False,
+                           tids: Optional[List[str]] = None) -> Dict[str, List[Any]]:
     """{tenant_id: [ip_network]} from each tenant's NetBox prefixes (tenant
-    groups excluded; the built-in Admin tenant always included)."""
-    tids = _scope_tenant_ids(hub)
+    groups excluded; the built-in Admin tenant always included). ``tids``
+    limits the read to those tenants."""
+    tids = _scope_tenant_ids(hub) if tids is None else tids
     # Fetch every tenant's prefixes concurrently, at most 8 at a time.
     nets_by_tid: Dict[str, List[Any]] = {}
     if fetch_tenant_prefixes is not None and tids:
