@@ -24,6 +24,9 @@ The unmounted delegation prototype verifies an LM-audience access token and
 current Graph membership, and can request an AB-audience token via OBO. Its
 resolver is not a browser session, stream authorization, revocation service,
 or authenticated transport; do not activate it until those are implemented.
+The separate in-process session authority can issue short, fenced connection
+decisions and signal local revocation; it has no browser login, authenticated
+manager channel, revocation delivery, expiry scheduler or stream closure.
 Initial setup is unavailable until private browser access and administrator
 approval are verified.
 
