@@ -205,6 +205,14 @@ def _valid_boot_id(value: Any) -> bool:
     return isinstance(value, str) and _BOOT_ID_RE.fullmatch(value) is not None
 
 
+def _osu_repair_fields(d: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep only well-typed Fix access fields from a managed node's failed check."""
+    managed = d.get("eligible") is True
+    blocker, features = d.get("apply_blocker"), d.get("features")
+    return {"apply_blocker": blocker if managed and isinstance(blocker, str) else "",
+            "features": features if managed and isinstance(features, list) else []}
+
+
 def _osu_scan_token(scan: Any) -> Optional[tuple]:
     """Validate a boot-bound startup scan signal and return its stable identity."""
     def finite(value: Any) -> bool:
@@ -713,8 +721,13 @@ class HubOsUpdatesMixin:
                                        "reboot_required": reboot["value"],
                                        "_boot_id": boot["value"], "_strict_ok": True}
             if not sample_ok or scan_token[6] != "succeeded":
+                # An agent whose tenant changed mid-check must not carry its old details over.
+                repair = d if t["kind"] != "agent" or _osu_same_owner(
+                    owner_before, self._osu_node_tenant_id(t)) else {}
                 return {**base, "eligible": None, "check_failed": True,
                         "reason": "Package scan failed or could not be verified",
+                        **_osu_repair_fields(repair),
+                        "reboot_required": repair.get("reboot_required") is True,
                         "count": 0, "_strict_ok": False, "_reboot_evidence": reboot_evidence}
             checked_at = request_started_at - scan["age_seconds"]
         if str(d.get("status") or "").upper() == "ERROR" and "eligible" not in d:
@@ -725,10 +738,7 @@ class HubOsUpdatesMixin:
         if str(d.get("status") or "").upper() == "ERROR":
             return {**base, "eligible": None, "check_failed": True,
                     "reason": str(d.get("message") or "OS update check failed"),
-                    "apply_blocker": d["apply_blocker"] if d.get("eligible") is True
-                    and isinstance(d.get("apply_blocker"), str) else "",
-                    "features": d["features"] if d.get("eligible") is True
-                    and isinstance(d.get("features"), list) else [],
+                    **_osu_repair_fields(d),
                     "reboot_required": d.get("reboot_required") is True,
                     "count": 0, "_strict_ok": False}
         # Normalised result. A strict reading is an eligible SUCCESS with a bool reboot flag.

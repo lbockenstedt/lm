@@ -4207,6 +4207,29 @@ async def test_startup_scan_failed_or_stale_never_becomes_fresh():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moved", [False, True])
+async def test_failed_startup_scan_keeps_repair_controls_for_the_same_owner(moved):
+    """A failed scan still offers Fix access, but not across a tenant change mid-check."""
+    hub = _catchup_hub([("guid-1", "pve-1")])
+    hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Acme"
+    hub._responses = {"pve-1": _startup_reply(
+        _startup_scan("error"), status="ERROR", apply_blocker="no helper",
+        features=["fix_access"], reboot_required=True)}
+    hub.holds["pve-1"] = asyncio.Event()
+    target = next(t for t in hub._osu_targets() if t["id"] == "guid-1")
+    task = asyncio.create_task(hub._osu_check_one(target, False))
+    await _spin_until(lambda: hub.inflight == 1)
+    if moved:
+        hub.state.system_state["module_metadata"]["spoke-1"]["tenant_id"] = "Other"
+    hub.holds["pve-1"].set()
+    row = await task
+    assert row["check_failed"] is True and row["eligible"] is None and row["_strict_ok"] is False
+    assert row["apply_blocker"] == ("" if moved else "no helper")
+    assert row["features"] == ([] if moved else ["fix_access"])
+    assert row["reboot_required"] is (not moved)
+
+
+@pytest.mark.asyncio
 async def test_stale_reconnect_signal_verifies_a_new_same_boot_scan():
     hub = _catchup_hub([("guid-1", "pve-1")])
     stale = _startup_scan(age=301)
