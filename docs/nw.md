@@ -19,7 +19,7 @@ Manages a **fleet** of switches/gateways (one spoke → many devices). Per-devic
 
 ## What it does
 
-**Shared scanner credentials.** Shared-tenant hub-mode vault logins are selectable by NW users without shared-tenant membership; the browser receives names and references, never password, enable-secret or SNMP-community values. Tenant-private credentials remain private. `GET /api/nw/scan-credentials` lists authorized metadata; `POST /api/nw/scan` requires a global or tenant admin and resolves the selected secret only for delivery to the approved scan agent. Legacy setup endpoints remain available to global admins.
+**Shared scanner credentials.** Shared-tenant hub-mode vault logins are selectable by NW users without shared-tenant membership; the browser receives selectable IDs, labels and secret-set flags, never vault-reference objects, password, enable-secret or SNMP-community values. Tenant-private credentials remain private. `GET /api/nw/scan-credentials` lists authorized metadata; `POST /api/nw/scan` requires a global or tenant admin and resolves the selected secret only for delivery to the approved scan agent. Legacy setup endpoints remain available to global admins.
 
 **Known ownership risk.** Delayed legacy or out-of-band NetBox writes are not fenced by a hub-side ownership check: they can restore the wrong tenant or delete newly owned inventory. Manual ownership changes should go through LM. The shared-credential and uppercase-label changes do not enable the separate shared-scanner automatic-transfer implementation.
 

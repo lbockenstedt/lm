@@ -1242,9 +1242,6 @@ def _public_scan_credential(record):
     public = {key: record[key] for key in
               ("id", "name", "username", "tenant_id", "tenant_key")
               if key in record}
-    ref = instance_vault._normalize_ref(record)
-    if ref:
-        public["vault_credential"] = ref
     for field in instance_vault.secret_field_names("nw_scan_credentials"):
         public[field + "_set"] = bool(record.get(field) or record.get("vault_credential"))
     return public

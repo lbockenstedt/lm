@@ -1308,6 +1308,7 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
     assert [row["id"] for row in response.json()["instances"]] == [
         "current_password:acme", "vault:shared:common-login"]
     assert reads == []
+    assert all("vault_credential" not in row for row in response.json()["instances"])
     assert "private-login" not in response.text and "canary" not in response.text
     scan = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={
         "tenant": "acme", "credential_ids": ["vault:shared:common-login"],
