@@ -48,6 +48,7 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/royal.nupkg" \
             "https://www.powershellgallery.com/api/v2/package/RoyalDocument.PowerShell/$MODULE_VERSION"
           echo "$MODULE_SHA256  $RUNNER_TEMP/royal.nupkg" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/psmodules/RoyalDocument.PowerShell"
           unzip -q "$RUNNER_TEMP/royal.nupkg" \
             -d "$RUNNER_TEMP/psmodules/RoyalDocument.PowerShell/$MODULE_VERSION"
       - name: Test the document sync
