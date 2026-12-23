@@ -7,6 +7,7 @@ import pytest
 
 from developer.portal.ab_head_gate import ABHeadGate, HeadSnapshot, HeadUnavailable
 from developer.portal.authorization import VerifiedEntraIdentity
+from developer.portal.browser_sessions import BrowserSessions
 from developer.portal.delegation import VerifiedUserAccess
 from developer.portal.session_authority import SessionAuthority
 
@@ -142,6 +143,30 @@ def test_logout_or_membership_loss_during_read_discards_head():
 
     asyncio.run(exercise(True))
     asyncio.run(exercise(False))
+
+
+@pytest.mark.parametrize("event", ["logout", "rotation"])
+def test_browser_session_change_during_head_read_discards_result(event):
+    """Browser logout or token rotation cannot complete an old owner-bound read."""
+    async def exercise():
+        deps = Dependencies()
+        authority, gate = deps.setup()
+        browser = BrowserSessions(authority=authority, origin="https://dev.example", max_lifetime=300)
+        credentials = await browser.create(TOKEN)
+        access = await browser.authenticate(credentials.cookie, "https://dev.example")
+
+        async def change():
+            if event == "logout":
+                browser.logout(credentials.cookie, "https://dev.example", credentials.csrf)
+            else:
+                await browser.refresh(credentials.cookie, "https://dev.example", credentials.csrf, TOKEN)
+
+        deps.on_head = change
+        with pytest.raises(HeadUnavailable):
+            await gate.dev_head(access.session_ref, ENV)
+        assert deps.calls == 1
+
+    asyncio.run(exercise())
 
 
 def test_rejects_mismatched_ab_actor_and_malformed_head():
