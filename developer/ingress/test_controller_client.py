@@ -378,3 +378,63 @@ def test_explicit_close_wakes_control_watcher():
     finally:
         controller.close()
         peer.close()
+
+
+def test_control_loss_wakes_a_blocked_stream_reader():
+    """Revocation interrupts a thread blocked in stream I/O."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    lease = module.LeasedConnection(client_control, stream, time.monotonic() + 30)
+    lease.bind(stream)
+    finished = threading.Event()
+
+    def read_stream():
+        try:
+            stream.recv(1)
+        except OSError:
+            pass
+        finally:
+            finished.set()
+
+    reader = threading.Thread(target=read_stream)
+    reader.start()
+    try:
+        controller.close()
+        assert finished.wait(2)
+        assert lease._finished.wait(2)
+        lease.close()
+    finally:
+        peer.close()
+        reader.join(2)
+    assert not reader.is_alive()
+
+
+def test_concurrent_close_is_idempotent():
+    """Multiple revocations must all finish after one close."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    lease = module.LeasedConnection(client_control, stream, time.monotonic() + 30)
+    lease.bind(stream)
+    barrier = threading.Barrier(5)
+    failures = []
+
+    def close():
+        try:
+            barrier.wait(timeout=2)
+            lease.close()
+        except Exception as exc:
+            failures.append(type(exc).__name__)
+
+    workers = [threading.Thread(target=close) for _ in range(4)]
+    for worker in workers:
+        worker.start()
+    try:
+        barrier.wait(timeout=2)
+        for worker in workers:
+            worker.join(2)
+        assert all(not worker.is_alive() for worker in workers)
+        assert failures == []
+        assert lease._finished.is_set()
+    finally:
+        controller.close()
+        peer.close()
