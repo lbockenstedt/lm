@@ -94,8 +94,11 @@ try {
         if ($devices.Count -eq 0) {
             throw 'LM returned no devices for a document with managed connections; no document was saved.'
         }
-        if ($removed.Count -gt $MaxRemovals) {
-            throw "Inventory would remove $($removed.Count) connections; the limit is $MaxRemovals. No document was saved."
+        # Count connections, not IDs: trashed copies can share an ID.
+        $removals = @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection -IncludeTrashcan |
+            Where-Object { $removed.ContainsKey([string] $_.ExternalID) }).Count
+        if ($removals -gt $MaxRemovals) {
+            throw "Inventory would remove $removals connections; the limit is $MaxRemovals. No document was saved."
         }
     }
     $changed = $removed.Count -gt 0

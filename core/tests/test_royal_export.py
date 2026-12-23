@@ -121,7 +121,8 @@ def test_removal_evidence_separates_removed_from_unavailable_devices():
     # An unassigned device left this tenant; an unreadable owner proves nothing.
     config["nw_devices"] += [{"id": "unassigned"}, {"id": "cleared", "tenant_id": ""}]
     assert removal_evidence(hub, "acme", {"acme-sw"})[1] is True
-    for damaged in ("damaged", {"id": "lost", "tenant_id": ["acme"]}):
+    owners = (["acme"], [], {}, False, 0)
+    for damaged in ("damaged", *({"id": "lost", "tenant_id": owner} for owner in owners)):
         config["nw_devices"].append(damaged)
         assert removal_evidence(hub, "acme", {"acme-sw"})[1] is False
         config["nw_devices"].pop()

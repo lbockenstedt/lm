@@ -165,7 +165,7 @@ $cases = @(
     @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $held 'true')},
     @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $null $true)},
     @{Message='no devices'; Inventory=(New-Inventory @() $held $true)},
-    @{Message='limit is 2'; Inventory=(New-Inventory @($keep) $held $true); Limit=2},
+    @{Message='limit is 3'; Inventory=(New-Inventory @($keep) $held $true); Limit=3},
     @{Message='limit is 0'; Inventory=(New-Inventory @($keep) $held $true); Limit=0},
     @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:beta:x') $true)},
     @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:acme:keep') $true)}
@@ -190,7 +190,7 @@ $explained = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'l
 if ($null -ne (& $env:STAGE_SCRIPT @stageArgs -Inventory $explained)) { throw 'Unexpected change.' }
 
 $copy = & $env:STAGE_SCRIPT @stageArgs -Inventory (New-Inventory @($keep) $held $true) `
-    -MaxRemovals 3 -WarningVariable warned -WarningAction SilentlyContinue
+    -MaxRemovals 4 -WarningVariable warned -WarningAction SilentlyContinue
 if ($copy -isnot [string]) { throw 'Expected one staged path.' }
 if ($warned.Count -ne 3 -or "$warned" -notlike "*'Gone1'*'Gone2'*'TrashOnly'*") { throw "Removals not reported: $warned" }
 $doc = Open-RoyalDocument -Store $store -FileName $copy -Password $password

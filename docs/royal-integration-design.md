@@ -91,7 +91,7 @@ damaged. Neither field names another tenant's devices.
 | Listed in `unavailable` | The connection is left as it is |
 | `complete` is false, or an older hub sends neither field | Staging stops; the document is not changed |
 | LM returns no exportable devices at all, and a connection would be removed | Staging stops; the document is not changed |
-| More removals than `-MaxRemovals` (default 10; 0 never removes) | Staging stops; the document is not changed |
+| More removals than `-MaxRemovals` (default 10, counting trashed copies; 0 never removes) | Staging stops; the document is not changed |
 
 After a planned bulk removal, run the job once with a higher `-MaxRemovals`.
 Connections that the sync does not manage, and those of other tenants, are never

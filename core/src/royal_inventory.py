@@ -52,7 +52,7 @@ def removal_evidence(hub, tenant_id, exported_ids):
         if not device_belongs_to_tenant(device, tenant_id):
             # No tenant means unassigned, so not this tenant's. A tenant that is
             # not text is damaged, and could have been this one.
-            if not isinstance(device.get("tenant_id") or "", str):
+            if not isinstance(device.get("tenant_id"), (str, type(None))):
                 complete = False
             continue
         device_id = device.get("id")
