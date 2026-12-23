@@ -1401,7 +1401,7 @@ def test_ab_complete_requires_certificate_and_allowlisted_task():
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "<think>\nhmm\n</think>\n{\"verdict\":\"Approve\"}"}
     assert asyncio.run(pool.ab_complete(request, ("ab-client",)))["text"] == '{"verdict":"Approve"}'
     pool.hub.request_response.return_value = {"status": "SUCCESS", "text": "[]"}
-    # Pass 1 review is Qwen; pass 2 is DeepSeek only and never falls back to Qwen.
+    # Both review passes are Qwen-backed; DeepSeek was dropped on 2026-12-23.
     review = asyncio.run(pool.ab_complete({**request, "task": "review"}, ("ab-client",)))
     assert review["status"] == "SUCCESS" and review["model"] == qwen["model"]
     # With no certificate in the rule, the LE-pinned AppBuilder caller is enough.
@@ -1414,8 +1414,9 @@ def test_ab_complete_requires_certificate_and_allowlisted_task():
     assert shared_ok["status"] == "SUCCESS"
     pool.hub.state.system_state["global_config"]["llm_ab_work"]["tenant"] = "tenant-a"
     pool.hub.state.system_state["global_config"]["llm_ab_work"]["tasks"].append("review_deep")
+    # review_deep now routes to the Qwen seat the test workers serve, so it succeeds.
     deep = asyncio.run(pool.ab_complete({**request, "task": "review_deep"}, ("ab-client",)))
-    assert deep["status"] == "ERROR" and deep["code"] == "no_capacity"
+    assert deep["status"] == "SUCCESS" and deep["model"] == qwen["model"]
 
 
 def test_ab_complete_forwards_chat_format_jobs_verbatim():
@@ -1584,7 +1585,7 @@ def test_no_capable_worker_still_records_no_capacity_per_artifact(monkeypatch):
 # --- automatic provisioning ---------------------------------------------------
 
 GIB = 2**30
-ORDER = ["gemma4-12b", "qwen4-coding", "deepseek-r1-70b"]
+ORDER = ["gemma4-12b", "qwen4-coding"]
 
 
 def prov_pool(monkeypatch, ram=128 * GIB, served=(), workers="a"):
@@ -1656,11 +1657,11 @@ def test_retry_provisioning_lifts_the_fixture_mismatch_window_for_one_worker(mon
     """The operator lever clears the saved unfit window, backoff and failure row, so the model is planned again."""
     pool = prov_pool(monkeypatch, workers="ab")
     for worker in "ab":
-        pool._provision_failed(worker, "deepseek-r1-70b", "fixture_mismatch")
-    assert "deepseek-r1-70b" not in pool._provision_plan("a")
+        pool._provision_failed(worker, "qwen4-coding", "fixture_mismatch")
+    assert "qwen4-coding" not in pool._provision_plan("a")
     assert pool.retry_provisioning("a") == ["a"]
-    assert "deepseek-r1-70b" in pool._provision_plan("a")
-    assert "a" not in pool.provision_failures and "deepseek-r1-70b" not in pool._provision_plan("b")
+    assert "qwen4-coding" in pool._provision_plan("a")
+    assert "a" not in pool.provision_failures and "qwen4-coding" not in pool._provision_plan("b")
 
 
 def test_finished_jobs_older_than_seven_days_are_dropped_but_metrics_stay(monkeypatch):
@@ -1678,11 +1679,11 @@ def test_finished_jobs_older_than_seven_days_are_dropped_but_metrics_stay(monkey
 def test_catalog_has_ram_minimums_in_gib():
     """Each catalog entry carries the owner-chosen minimum RAM."""
     assert {k: v["min_ram_bytes"] // GIB for k, v in CANDIDATES.items()} == {
-        "gemma4-12b": 16, "qwen4-coding": 40, "deepseek-r1-70b": 64}
+        "gemma4-12b": 16, "qwen4-coding": 40}
 
 
 def test_provisioner_installs_missing_models_smallest_first_on_a_non_shared_worker(monkeypatch):
-    """A tenant-owned worker gets all four models in order and the preparation row is removed."""
+    """A tenant-owned worker gets every catalog model in order and the preparation row is removed."""
     pool = prov_pool(monkeypatch)
     order = []
     fake_agent(pool, order)
@@ -1701,7 +1702,8 @@ def test_provisioner_skips_models_already_served(monkeypatch):
     order = []
     fake_agent(pool, order)
     run_provision(pool)
-    assert order == ["deepseek-r1-70b"]
+    # The catalog is fully served, so nothing is pulled.
+    assert order == []
 
 
 def test_provisioner_skips_models_too_big_for_the_worker(monkeypatch):
@@ -1712,7 +1714,7 @@ def test_provisioner_skips_models_too_big_for_the_worker(monkeypatch):
     run_provision(pool)
     assert order == ["gemma4-12b"]
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
-    assert len(row["skipped"]) == 2 and "Too small for" in row["detail"]
+    assert len(row["skipped"]) == 1 and "Too small for" in row["detail"]
 
 
 def test_provisioner_skips_workers_without_hardware_report(monkeypatch):
@@ -1728,11 +1730,11 @@ def test_provisioner_skips_workers_without_hardware_report(monkeypatch):
 def test_unfit_model_does_not_flag_a_worker_that_serves_others(monkeypatch):
     """fixture_mismatch waits the longest backoff and leaves a serving worker out of attention."""
     pool = prov_pool(monkeypatch, served=("gemma4-12b",))
-    pool.provision_failures["a"] = {"DeepSeek": "fixture_mismatch"}
+    pool.provision_failures["a"] = {CANDIDATES["qwen4-coding"]["label"]: "fixture_mismatch"}
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
     assert row["state"] == "ready" and "fixture_mismatch" in row["detail"]
-    pool._provision_failed("a", "deepseek-r1-70b", "fixture_mismatch")
-    assert pool.provision_retry_at[("a", "deepseek-r1-70b")] - llm_pool.time.monotonic() > 20000
+    pool._provision_failed("a", "qwen4-coding", "fixture_mismatch")
+    assert pool.provision_retry_at[("a", "qwen4-coding")] - llm_pool.time.monotonic() > 20000
 
 
 def test_failure_sets_backoff_and_attention_and_is_not_retried_early(monkeypatch):
@@ -1752,9 +1754,11 @@ def test_failure_sets_backoff_and_attention_and_is_not_retried_early(monkeypatch
         "models": {CANDIDATES["gemma4-12b"]["model"]: CANDIDATES["gemma4-12b"]["digest"]},
         "capabilities": {"mode": "cpu", "ram_bytes": 128 * GIB}})
     order.clear()
-    pool.hub.state.get_global_config()["llm_worker_preparations"] = {}
     run_provision(pool)
-    assert order == ["deepseek-r1-70b"] or order == []
+    # Gemma is served and Qwen is inside its backoff, so nothing is planned.
+    # The saved preparation row stays: its revision is what keeps the next
+    # attempt above the worker journal's last-used revision.
+    assert order == []
     assert "qwen4-coding" not in order
     # Once the backoff elapses the failed model is retried first.
     pool.provision_retry_at[("a", "qwen4-coding")] = 0
@@ -1881,14 +1885,13 @@ def test_later_success_keeps_earlier_model_failure_visible(monkeypatch):
     """Needs attention stays until the failed model itself succeeds."""
     pool = prov_pool(monkeypatch)
     keys = list(CANDIDATES)
-    pool.provision_failures["a"] = {CANDIDATES[keys[0]]["label"]: "candidate_pull_failed",
-                                    CANDIDATES[keys[2]]["label"]: "activation_failed"}
+    pool.provision_failures["a"] = {CANDIDATES[keys[0]]["label"]: "candidate_pull_failed"}
     fake_agent(pool, [])
+    # A success on another model must not hide the earlier failure...
     assert asyncio.run(pool._provision_model("a", keys[1])) is True
-    assert "a" in pool.provision_failures
+    assert list(pool.provision_failures["a"].values()) == ["candidate_pull_failed"]
+    # ...until the failed model's own success clears it.
     assert asyncio.run(pool._provision_model("a", keys[0])) is True
-    assert list(pool.provision_failures["a"].values()) == ["activation_failed"]
-    assert asyncio.run(pool._provision_model("a", keys[2])) is True
     assert "a" not in pool.provision_failures
 
 
@@ -1928,31 +1931,30 @@ def test_worker_without_a_runtime_is_provisioned_from_hardware_alone(monkeypatch
 def test_dashboard_catalog_states_survive_without_job_history(monkeypatch):
     """Every catalog model has an explicit state even after finished jobs are cleared."""
     pool = prov_pool(monkeypatch)
-    label = CANDIDATES["deepseek-r1-70b"]["label"]
+    label = CANDIDATES["qwen4-coding"]["label"]
     pool.provision_failures["a"] = {label: "fixture_mismatch"}
-    pool.provision_skipped["a"] = [CANDIDATES["qwen4-coding"]["label"]]
+    pool.provision_skipped["a"] = [CANDIDATES["gemma4-12b"]["label"]]
     pool.jobs.clear()
     row = next(w for w in pool.dashboard()["workers"] if w["name"] == "Worker a")
     got = {c["key"]: (c["state"], c.get("code")) for c in row["catalog"]}
-    assert got["deepseek-r1-70b"] == ("failed", "fixture_mismatch")
-    assert got["qwen4-coding"] == ("too_small", None)
-    assert got["gemma4-12b"][0] in ("not_loaded", "serving")
+    assert got["qwen4-coding"] == ("failed", "fixture_mismatch")
+    assert got["gemma4-12b"] == ("too_small", None)
 
 
 def test_unfit_model_is_not_retried_after_a_hub_restart(monkeypatch):
     """A fixture_mismatch is remembered across a restart, so the CPU bootstrap does not run again."""
-    pool = prov_pool(monkeypatch, served=("gemma4-12b", "qwen4-coding"))
-    pool._provision_failed("a", "deepseek-r1-70b", "fixture_mismatch")
+    pool = prov_pool(monkeypatch, served=("gemma4-12b",))
+    pool._provision_failed("a", "qwen4-coding", "fixture_mismatch")
     # A new pool object stands in for the restarted hub; only the saved config survives.
-    fresh = prov_pool(monkeypatch, served=("gemma4-12b", "qwen4-coding"))
+    fresh = prov_pool(monkeypatch, served=("gemma4-12b",))
     fresh.hub.state = pool.hub.state
     assert fresh._provision_plan("a") == []
     row = next(w for w in fresh.dashboard()["workers"] if w["name"] == "Worker a")
-    assert {c["key"]: c["state"] for c in row["catalog"]}["deepseek-r1-70b"] == "failed"
+    assert {c["key"]: c["state"] for c in row["catalog"]}["qwen4-coding"] == "failed"
     # Once the window passes, the model is tried again.
     monkeypatch.setattr(llm_pool.time, "time", lambda: pool.hub.state.get_global_config()
-                        ["llm_provision_unfit"]["a"]["deepseek-r1-70b"] + 1)
-    assert fresh._provision_plan("a") == ["deepseek-r1-70b"]
+                        ["llm_provision_unfit"]["a"]["qwen4-coding"] + 1)
+    assert fresh._provision_plan("a") == ["qwen4-coding"]
 
 
 def test_stopped_runtime_is_not_reprovisioned_but_missing_install_is(monkeypatch):
