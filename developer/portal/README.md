@@ -80,6 +80,11 @@ owns durable requests, opaque 32-hex IDs, server-owned desired/observed state,
 and stable `tid:oid` owners. The manager and the environment runtime receive
 neither an Entra token nor the setup password, cookie, or Azure key.
 
+The unmounted delegation prototype verifies an LM-audience access token and
+current Graph membership, and can request an AB-audience token via OBO. Its
+resolver is not a browser session, stream authorization, revocation service,
+or authenticated transport; do not activate it until those are implemented.
+
 Before that integration, there is no environment listing, request, stop, or
 delete action in this UI. Do not return sample environments or report an
 environment as provisioned unless a future manager adapter confirms durable
