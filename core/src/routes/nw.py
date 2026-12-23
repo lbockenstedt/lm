@@ -4797,6 +4797,12 @@ def register(app, hub, ctx):
             # is their own tenant id — so leave their already visibility-filtered
             # list untouched in that case.)
             req_tenant = str(request.query_params.get("tenant") or "").strip()
+            # An admin naming no tenant on the NW alias is on the Admin tenant,
+            # never on every tenant at once (rule 6.2). The Setup table does
+            # list them all: it is where a Global Admin edits every record.
+            if (not req_tenant and request.url.path == "/api/nw/scan-credentials"
+                    and _is_admin(sess)):
+                req_tenant = access.ADMIN_TENANT_ID
             if req_tenant and (req_tenant.casefold() != "default" or _is_admin(sess)):
                 scope = access.tenant_scope_ids(req_tenant)
                 instances = [i for i in instances

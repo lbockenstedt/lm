@@ -300,6 +300,47 @@ def test_setup_table_lists_only_records_it_can_edit():
     assert "vault:tenant-shared:common" in _ids(c.get("/api/nw/scan-credentials"))
 
 
+_ALIAS_SHARED = ["c-shared", "vault:tenant-shared:common"]
+_ALIAS_ADMIN_SCOPE = ["c-none", *_ALIAS_SHARED, "vault:default:global"]
+_ALIAS_OWN = ["c-admin", *_ALIAS_SHARED]
+
+
+@pytest.mark.parametrize("caller, query, expected", [
+    # A Global Admin naming no tenant is on the Admin tenant, not on all of them.
+    ("global", "", _ALIAS_ADMIN_SCOPE),
+    ("global", "?tenant=", _ALIAS_ADMIN_SCOPE),
+    ("global", "?tenant=%20", _ALIAS_ADMIN_SCOPE),
+    ("global", "?tenant=default", _ALIAS_ADMIN_SCOPE),
+    ("global", "?tenant=Default", _ALIAS_ADMIN_SCOPE),
+    ("global", "?tenant=tenant-lrb", ["c-lrb", *_ALIAS_SHARED, "vault:tenant-lrb:private"]),
+    ("global", f"?tenant={SHARED}", _ALIAS_SHARED),
+    # A tenant's own callers never leave their tenant and the shared one.
+    ("tenant-admin", "", _ALIAS_OWN),
+    ("tenant-admin", "?tenant=default", _ALIAS_OWN),
+    ("tenant-admin", "?tenant=tenant-admin", [*_ALIAS_OWN, "vault:tenant-admin:mine"]),
+    ("tenant-admin", "?tenant=tenant-lrb", _ALIAS_SHARED),
+    ("member", "", _ALIAS_OWN),
+    ("member", "?tenant=default", _ALIAS_OWN),
+    ("member", "?tenant=tenant-admin", _ALIAS_OWN),
+    ("member", "?tenant=tenant-lrb", _ALIAS_SHARED),
+])
+def test_nw_alias_lists_one_tenant_for_every_caller_and_param(monkeypatch, caller, query, expected):
+    """GET /api/nw/scan-credentials never lists every tenant's sets at once."""
+    monkeypatch.setattr(nw.access, "has_nw_access", lambda sess: True)
+    if caller == "global":
+        c, hub = _build()
+    else:
+        c, hub = _build(is_admin=False, own_tenants=["tenant-admin"],
+                        tenant_admin=caller == "tenant-admin")
+    _seed(hub)
+    _vault(hub, {SHARED: ["common"], "tenant-lrb": ["private"],
+                 "tenant-admin": ["mine"], "default": ["global"]})
+    assert _ids(c.get("/api/nw/scan-credentials" + query)) == sorted(expected)
+    if caller == "global" and not query:
+        assert _ids(c.get("/setup/nw-scan-credentials")) == [
+            "c-admin", "c-lrb", "c-none", "c-shared"], "the Setup table still lists every set"
+
+
 def test_setup_edit_round_trip_keeps_the_agent_and_hidden_secrets():
     """The Setup form sends back what it was shown: secrets blank, agent as listed."""
     c, hub = _build()
@@ -309,7 +350,8 @@ def test_setup_edit_round_trip_keeps_the_agent_and_hidden_secrets():
         "username": "admin", "password": "p-canary", "snmp_community": "s-canary"}]
     row = c.get("/setup/nw-scan-credentials").json()["instances"][0]
     assert row["spoke_id"] == "nw-1" and row["password_set"] is True
-    assert "spoke_id" not in c.get("/api/nw/scan-credentials").json()["instances"][0]
+    assert "spoke_id" not in c.get(
+        "/api/nw/scan-credentials?tenant=tenant-lrb").json()["instances"][0]
     r = c.put("/setup/nw-scan-credentials/login", json={"config": {
         "name": "New", "spoke_id": row["spoke_id"], "username": "admin",
         "password": "", "enable_secret": "", "snmp_community": None}})
