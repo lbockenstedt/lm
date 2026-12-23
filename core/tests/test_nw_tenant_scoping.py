@@ -1384,6 +1384,69 @@ def test_explicit_own_login_does_not_depend_on_conflicting_shared_bucket(monkeyp
     assert reads == [("acme", "login")] and "canary" not in scan.text
 
 
+_OWN, _SHARED, _STORED, _CURRENT = (
+    "vault:acme:login", "vault:shared:login", "stored", "current_password:acme")
+
+
+@pytest.mark.parametrize("shared_state", ["ok", "conflict", "missing"])
+@pytest.mark.parametrize("own_state", ["ok", "conflict", "missing"])
+@pytest.mark.parametrize("picked,needs_own,needs_shared", [
+    ([], True, False),
+    ([_STORED], False, False),
+    ([_OWN], True, False),
+    ([_SHARED], False, True),
+    ([_OWN, _SHARED], True, True),
+    ([_STORED, _SHARED], False, True),
+    ([_STORED, _OWN], True, False),
+    ([_CURRENT], True, False),
+    ([_CURRENT, _SHARED], True, True),
+])
+def test_only_the_picked_vault_scopes_can_refuse_a_scan(
+        monkeypatch, tmp_path, picked, needs_own, needs_shared, own_state, shared_state):
+    """The picked ids alone decide which buckets a scan and its schedule read:
+    a conflict elsewhere never refuses it, and no unpicked login is resolved."""
+    login = {"login": {"mode": "hub", "type": "login"}}
+    spellings = {"ok": 1, "conflict": 2, "missing": 0}
+    secrets = {name: dict(login) for name in
+               ["acme", " ACME "][:spellings[own_state]]
+               + ["shared", " SHARED "][:spellings[shared_state]]}
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "cred_vault": {"secrets": secrets},
+        "nw_scan_credentials": [{"id": _STORED, "name": "Stored", "tenant_id": "acme",
+                                 "username": "u", "password": "p"}],
+        "nw_tenant_cfg": {"acme": {"scan": {"credential_ids": picked}}}})
+    _scan_stubs(monkeypatch, hub)
+    reads = []
+
+    async def secret(_hub, bucket, name):
+        """Record each vault read."""
+        reads.append(bucket)
+        return {"username": "u", "password": "p"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
+    conflict = ((needs_own and own_state == "conflict")
+                or (needs_shared and shared_state == "conflict"))
+    rows = c.get("/api/nw/scan-schedules?tenant=acme", cookies={"lm_session": tok}).json()
+    assert [bool(r["vault_error"]) for r in rows["schedules"]] == [conflict]
+    r = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "credential_ids": picked, "dry_run": True,
+        "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
+    if conflict:
+        assert r.status_code == 409, r.text
+        assert reads == [] and not [x for x in hub.calls if x[1] == "NW_SCAN"]
+        return
+    if _CURRENT in picked:
+        # Current Password also needs a verified password and an own agent.
+        assert "conflict" not in r.text and "unavailable; contact" not in r.text
+        return
+    assert r.status_code == 200, r.text
+    expected = {b for b, state, wanted in (("acme", own_state, not picked or _OWN in picked),
+                                           ("shared", shared_state, _SHARED in picked))
+                if wanted and state == "ok"}
+    assert set(reads) == expected
+
+
 def test_scan_schedules_narrow_to_the_selected_tenant_in_any_case(monkeypatch, tmp_path):
     """A Global Admin's ?tenant= names a tenant in any case (fleet rule 6.1).
     A tenant admin's reaches the list only spelt as their tenants list has

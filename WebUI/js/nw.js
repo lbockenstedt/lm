@@ -1556,7 +1556,7 @@ async function _renderNwScanTab() {
         <div class="mb-4">
           <p class="${lblCls}">Scan Credential Sets</p>
           <div id="nwt-creds" class="space-y-1.5">${credRows}</div>
-          ${vaultError ? '<p class="text-xs text-red-600 mt-1">No vault login is offered; saved ones are kept, though not shown. A scan is refused while a vault login is saved, or when no set is ticked and none is saved: <span id="nwt-vault-error"></span></p>' : ''}
+          ${vaultError ? '<p class="text-xs text-red-600 mt-1">Some vault logins cannot be offered; saved ones are kept, though not shown. A scan that needs them is refused: <span id="nwt-vault-error"></span></p>' : ''}
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
           <label class="flex items-center gap-2 text-sm text-slate-600" title="Unavailable when neighbors could cross tenant or exclusion boundaries"><input type="checkbox" id="nwt-crawl" class="rounded border-slate-300 text-primary-text" ${chk(scan.crawl && !scan.crawl_restricted)} ${scan.crawl_restricted ? 'disabled' : ''}> Crawl LLDP neighbors</label>

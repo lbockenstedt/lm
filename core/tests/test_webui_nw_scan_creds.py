@@ -258,5 +258,4 @@ def test_the_hint_says_what_a_scan_with_no_set_ticked_does():
     # With no set ticked a scan uses the saved selection; it is not refused outright.
     assert "with no credential set ticked, a scan uses the saved selection" in html
     assert "a scan with no set ticked or a vault login ticked is refused" not in html
-    assert ("A scan is refused while a vault login is saved, or when no set is ticked "
-            "and none is saved") in html
+    assert "A scan that needs them is refused" in html

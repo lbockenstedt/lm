@@ -1242,7 +1242,10 @@ def _public_scan_credential(record, include_vault_reference=False):
     public = {key: record[key] for key in
               ("id", "name", "username", "tenant_id", "tenant_key")
               if key in record}
+    # Setup edits the record, so it also needs its agent and vault reference.
     if include_vault_reference:
+        if "spoke_id" in record:
+            public["spoke_id"] = record["spoke_id"]
         ref = instance_vault._normalize_ref(record)
         if ref:
             public["vault_credential"] = ref
@@ -4632,30 +4635,39 @@ def register(app, hub, ctx):
             })
         return sets
 
-    def _available_vault_scan_sets(hub, tenant_id, credential_ids=None):
-        """Offer own and explicitly shared hub-mode vault logins for scanning."""
-        shared_sets = []
+    def _shared_vault_scan_sets(hub):
+        """The shared tenant's vault logins, selectable for any tenant's scan;
+        its Current Password never is. Empty when no shared tenant is set."""
         shared = access.shared_tenant_id()
-        # Selected own logins must not depend on unrelated shared-bucket health.
-        if credential_ids:
-            buckets = (((hub.state.system_state.get("global_config") or {}).get("cred_vault") or {})
-                       .get("secrets") or {})
-            if not any(str(cid).startswith(f"vault:{bucket}:") for cid in credential_ids
-                       for bucket in buckets if shared and access.same_tenant(bucket, shared)):
-                return _vault_scan_sets(hub, tenant_id)
-        # Never silently drop a requested shared scope after a lookup failure.
-        if shared and not access.same_tenant(tenant_id, shared):
-            try:
-                shared_sets = [c for c in _vault_scan_sets(hub, shared)
-                               if not c["id"].startswith("current_password:")]
-            except ValueError as exc:
-                raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
-        # Shared-only selection must not depend on the private bucket's health.
-        needed = {cid for cid in credential_ids or []
-                  if str(cid).startswith(("vault:", "current_password:"))}
-        if needed and needed.issubset({c["id"] for c in shared_sets}):
-            return shared_sets
-        return _vault_scan_sets(hub, tenant_id) + shared_sets
+        if not shared:
+            return []
+        try:
+            return [c for c in _vault_scan_sets(hub, shared)
+                    if not c["id"].startswith("current_password:")]
+        except ValueError as exc:
+            # The cause names the shared tenant's buckets; keep it from tenants.
+            raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
+
+    def _available_vault_scan_sets(hub, tenant_id, credential_ids=None):
+        """The vault logins a scan of ``tenant_id`` with ``credential_ids`` picked
+        can use. The picked ids alone decide which buckets are read, so an
+        ambiguous bucket (ValueError) refuses only a scan that needs it:
+        - none picked: the tenant's own bucket. A shared login is opt-in.
+        - ``vault:<shared bucket>:<name>``: the shared bucket.
+        - any other vault or Current Password id: the tenant's own bucket.
+        - a stored set: neither."""
+        picked = [str(cid) for cid in credential_ids or []]
+        shared = access.shared_tenant_id()
+        # Ids in the shared bucket, unless the scanned tenant is the shared one.
+        from_shared = {
+            cid for cid in picked
+            if cid.startswith("vault:") and shared and not access.same_tenant(tenant_id, shared)
+            and access.same_tenant(cid.split(":", 2)[1], shared)}
+        from_own = [cid for cid in picked if cid not in from_shared
+                    and cid.startswith(("vault:", "current_password:"))]
+        # Read each needed bucket once.
+        own_sets = _vault_scan_sets(hub, tenant_id) if from_own or not picked else []
+        return own_sets + (_shared_vault_scan_sets(hub) if from_shared else [])
 
     def _instance_crud(route_prefix: str, storage_key: str, payload_fn=None,
                        legacy_key: str = None, legacy_to_instance=None,
@@ -4802,15 +4814,17 @@ def register(app, hub, ctx):
                     except ValueError as e:
                         vault_error = str(e)
             if storage_key == "nw_scan_credentials":
-                # Shared labels are selectable even when the caller cannot administer shared.
-                try:
-                    shared = access.shared_tenant_id()
-                    shared_sets = [c for c in _vault_scan_sets(hub, shared)
-                                   if not c["id"].startswith("current_password:")] if shared else []
-                    known = {row.get("id") for row in instances if isinstance(row, dict)}
-                    instances += [row for row in shared_sets if row["id"] not in known]
-                except ValueError:
-                    vault_error = vault_error or "Shared scan credentials are unavailable; contact a Global Admin"
+                # Shared vault logins are selectable by every NW user. They are
+                # vault entries, not records, so the Setup table (no ?tenant=),
+                # whose rows are edited and deleted by id, leaves them out.
+                if req_tenant or request.url.path == "/api/nw/scan-credentials":
+                    try:
+                        known = {row.get("id") for row in instances if isinstance(row, dict)}
+                        instances = instances + [
+                            row for row in _shared_vault_scan_sets(hub)
+                            if row["id"] not in known]
+                    except ValueError as e:
+                        vault_error = vault_error or str(e)
                 instances = [row for row in instances if isinstance(row, dict)
                              and ((request.url.path != "/api/nw/scan-credentials"
                                    and _is_admin(sess))
@@ -4915,6 +4929,13 @@ def register(app, hub, ctx):
                 if new_spoke and new_spoke != old_spoke and route_prefix in PRODUCT_ROLE:
                     role, module_type = PRODUCT_ROLE[route_prefix]
                     update_data["spoke_id"] = await ensure_role_loaded(hub, new_spoke, role, module_type)
+                # The list hides scan-credential secrets, so an unchanged one
+                # comes back blank: keep the stored value (fleet rule 5.1). An
+                # explicit null clears it.
+                if storage_key == "nw_scan_credentials":
+                    update_data = {
+                        k: v for k, v in update_data.items()
+                        if v != "" or k not in instance_vault.secret_field_names(storage_key)}
                 # Merge the changes into a copy of the instance.
                 updated = dict(instances[idx])
                 updated.update(update_data)

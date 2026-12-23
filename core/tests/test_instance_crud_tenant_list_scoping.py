@@ -263,12 +263,13 @@ def test_non_admin_gets_no_vault_logins_of_a_tenant_not_their_own(other):
 
 
 @pytest.mark.parametrize("tenant", ["tenant-admin", "tenant-lrb", SHARED, ""])
-def test_shared_vault_logins_are_selectable_without_membership(tenant):
+def test_shared_vault_logins_are_selectable_without_membership(monkeypatch, tenant):
     """A shared hub-mode login is an explicit scan-use grant, not a secret read."""
+    monkeypatch.setattr(nw.access, "has_nw_access", lambda sess: True)
     c, hub = _build(is_admin=False, own_tenants=["tenant-admin"])
     _seed(hub)
     _vault(hub, {SHARED: ["common"], "tenant-lrb": ["private"]})
-    response = c.get(f"/setup/nw-scan-credentials?tenant={tenant}")
+    response = c.get(f"/api/nw/scan-credentials?tenant={tenant}")
     assert "vault:tenant-shared:common" in _ids(response)
     assert "vault:tenant-lrb:private" not in _ids(response)
 
@@ -287,6 +288,36 @@ def test_scan_credential_list_never_returns_inline_or_nested_secrets():
     row = response.json()["instances"][0]
     assert row["password_set"] and row["enable_secret_set"] and row["snmp_community_set"]
     assert "extra" not in row
+
+
+def test_setup_table_lists_only_records_it_can_edit():
+    """Setup edits and deletes rows by id, so a vault entry is not one of them."""
+    c, hub = _build()
+    _seed(hub)
+    _vault(hub, {SHARED: ["common"]})
+    assert _ids(c.get("/setup/nw-scan-credentials")) == ["c-admin", "c-lrb", "c-none", "c-shared"]
+    assert "vault:tenant-shared:common" in _ids(c.get("/setup/nw-scan-credentials?tenant=tenant-lrb"))
+    assert "vault:tenant-shared:common" in _ids(c.get("/api/nw/scan-credentials"))
+
+
+def test_setup_edit_round_trip_keeps_the_agent_and_hidden_secrets():
+    """The Setup form sends back what it was shown: secrets blank, agent as listed."""
+    c, hub = _build()
+    gc = hub.state.system_state["global_config"]
+    gc["nw_scan_credentials"] = [{
+        "id": "login", "name": "Old", "tenant_id": "tenant-lrb", "spoke_id": "nw-1",
+        "username": "admin", "password": "p-canary", "snmp_community": "s-canary"}]
+    row = c.get("/setup/nw-scan-credentials").json()["instances"][0]
+    assert row["spoke_id"] == "nw-1" and row["password_set"] is True
+    assert "spoke_id" not in c.get("/api/nw/scan-credentials").json()["instances"][0]
+    r = c.put("/setup/nw-scan-credentials/login", json={"config": {
+        "name": "New", "spoke_id": row["spoke_id"], "username": "admin",
+        "password": "", "enable_secret": "", "snmp_community": None}})
+    assert r.status_code == 200, r.text
+    assert "canary" not in r.text
+    saved = gc["nw_scan_credentials"][0]
+    assert (saved["name"], saved["spoke_id"], saved["password"]) == ("New", "nw-1", "p-canary")
+    assert saved["snmp_community"] is None, "an explicit null clears a secret"
 
 
 def test_shared_set_cannot_refer_to_private_vault_bucket():
