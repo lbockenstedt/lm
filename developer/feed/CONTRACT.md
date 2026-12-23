@@ -72,6 +72,10 @@ adapter and does not prove delivery, network isolation or sanitization.
 
 ## Required ingress integration contract (not implemented)
 
+The portal must remain loopback-only while setup is unfinished and until the
+user can configure the UI. Do not deploy public ingress or expose or transmit
+SSH credentials to the web; this prototype opens no listener.
+
 * Authenticate the user through a trusted verified Entra session, authorize
   Developer access, and authenticate the gateway-to-manager private channel
   using OS-level peer identity. Neither browser-supplied identity headers nor
