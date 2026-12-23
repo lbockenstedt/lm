@@ -116,7 +116,8 @@ class KernelPeer:
                     return bytes(data)
             raise SandboxError("peer request exceeds limit")
         except (SandboxError, OSError, ValueError, struct.error):
-            self.close()
+            # A failed read must not erase a still-live epoch owner's kernel identity.
+            self.close_control()
             raise
 
     def close_control(self) -> None:
