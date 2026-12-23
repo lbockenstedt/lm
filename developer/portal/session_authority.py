@@ -24,7 +24,7 @@ _MAX_LEASE_SECONDS = 60.0
 _MAX_SESSION_SECONDS = 3600.0
 _RESOLUTION_TIMEOUT_SECONDS = 10.0
 _MAX_CONCURRENT_RESOLUTIONS = 8
-_ENVIRONMENT_ID = re.compile(r"^[0-9a-f]{32}$")
+_OPAQUE_ID = re.compile(r"[0-9a-f]{32}")
 _MAX_CLOCK_DRIFT_SECONDS = 1.0
 
 
@@ -50,9 +50,10 @@ class ResourceFence:
         values = (self.environment_id, self.incarnation, self.policy_revision)
         if (
             any(not _identifier(value) for value in values)
-            or not _ENVIRONMENT_ID.fullmatch(self.environment_id)
+            or not _OPAQUE_ID.fullmatch(self.environment_id)
+            or not _OPAQUE_ID.fullmatch(self.incarnation)
             or type(self.generation) is not int
-            or self.generation < 0
+            or not 1 <= self.generation <= 2**31 - 1
         ):
             raise ValueError("invalid resource fence")
 
@@ -325,7 +326,10 @@ class SessionAuthority:
         previous: StreamDecision | None,
     ) -> StreamDecision:
         """Check dependencies, then atomically bind the decision to current state."""
-        if type(fence) is not ResourceFence or not _identifier(connection_id):
+        if (
+            type(fence) is not ResourceFence or not isinstance(connection_id, str)
+            or not _OPAQUE_ID.fullmatch(connection_id)
+        ):
             raise SessionDenied("Invalid resource binding")
         wall, monotonic = self._now()
         session = self._active(session_ref, wall, monotonic)
