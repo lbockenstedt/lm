@@ -4,11 +4,12 @@ param(
     [Parameter(Mandatory = $true)] [string] $FolderName,
     [Parameter(Mandatory = $true)] [string] $StagingDirectory,
     [Parameter(Mandatory = $true)] [object] $Inventory,
-    [Parameter(Mandatory = $true)] [securestring] $DocumentPassword
+    [Parameter(Mandatory = $true)] [securestring] $DocumentPassword,
+    [ValidateRange(0, 100000)] [int] $MaxRemovals = 10
 )
 
 $ErrorActionPreference = 'Stop'
-Import-Module RoyalDocument.PowerShell -ErrorAction Stop
+Import-Module RoyalDocument.PowerShell -ErrorAction Stop | Out-Null
 
 if ([string]::IsNullOrWhiteSpace($Tenant) -or $Tenant -cne $Tenant.Trim()) {
     throw 'An exact tenant ID is required.'
@@ -34,6 +35,17 @@ foreach ($device in $inventory.devices) {
     }
     $devices.Add($device.id, $device)
 }
+# Devices LM still has but cannot export now; their connections are left alone.
+$unavailable = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($id in @($inventory.unavailable | Where-Object { $null -ne $_ })) {
+    if ($id -isnot [string] -or -not $id.StartsWith($prefix, [StringComparison]::Ordinal) -or
+        $devices.ContainsKey($id) -or -not $unavailable.Add($id)) {
+        throw 'Inventory contains an invalid unavailable device.'
+    }
+}
+# An older hub, or one with a damaged device list, cannot confirm a removal.
+$canRemove = $inventory.complete -is [bool] -and $inventory.complete -and
+    $inventory.unavailable -is [array]
 
 $source = (Resolve-Path -LiteralPath $DocumentPath).ProviderPath
 $staging = (Resolve-Path -LiteralPath $StagingDirectory).ProviderPath
@@ -48,18 +60,46 @@ try {
     if ($folders.Count -ne 1) { throw 'The target folder must exist exactly once.' }
     $folder = $folders[0]
     $existing = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $removed = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $kept = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($connection in @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection)) {
+        $kept.Add([string] $connection.ID) | Out-Null
         $id = $connection.ExternalID
         if ($id -isnot [string] -or -not $id.StartsWith($prefix, [StringComparison]::Ordinal)) {
             continue
         }
-        if ($connection.ParentID -ne $folder.ID -or $existing.ContainsKey($id) -or
-            -not $devices.ContainsKey($id)) {
-            throw 'A managed connection is misplaced, duplicated, or absent from inventory; no document was saved.'
+        if ($connection.ParentID -ne $folder.ID -or $existing.ContainsKey($id)) {
+            throw 'A managed connection is misplaced or duplicated; no document was saved.'
         }
         $existing.Add($id, $connection)
+        if (-not $devices.ContainsKey($id) -and -not $unavailable.Contains($id)) {
+            $removed.Add($id, $connection)
+        }
     }
-    $changed = $false
+    if ($removed.Count -gt 0) {
+        # Check every limit before the first removal: a failed load must not empty a document.
+        if (-not $canRemove) {
+            throw 'Managed connections are absent from inventory, but LM did not confirm their removal; no document was saved.'
+        }
+        if ($devices.Count -eq 0) {
+            throw 'LM returned no devices for a document with managed connections; no document was saved.'
+        }
+        if ($removed.Count -gt $MaxRemovals) {
+            throw "Inventory would remove $($removed.Count) connections; the limit is $MaxRemovals. No document was saved."
+        }
+    }
+    $changed = $removed.Count -gt 0
+    foreach ($connection in $removed.Values) {
+        Write-Warning "Removing connection '$($connection.Name)': its device is no longer in this tenant's LM inventory."
+        $kept.Remove([string] $connection.ID) | Out-Null
+    }
+    if ($removed.Count -gt 0) {
+        # -Force bypasses the document trashcan, where a connection stays readable;
+        # copies an administrator put there earlier go too.
+        @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection -IncludeTrashcan) |
+            Where-Object { $removed.ContainsKey([string] $_.ExternalID) } |
+            ForEach-Object { Remove-RoyalObject -Object $_ -Force -Confirm:$false | Out-Null }
+    }
     foreach ($id in $devices.Keys) {
         $device = $devices[$id]
         if ($existing.ContainsKey($id)) {
@@ -82,7 +122,8 @@ try {
     }
     if ($changed) {
         $output = Join-Path $staging ("royal-inventory-" + [Guid]::NewGuid().ToString('N') + '.rtsz')
-        Out-RoyalDocument -Document $document -FileName $output
+        # A cmdlet that writes to the pipeline would corrupt the returned path.
+        Out-RoyalDocument -Document $document -FileName $output | Out-Null
         $verifyStore = New-RoyalStore -UserName 'LM inventory verification'
         $verified = Open-RoyalDocument -Store $verifyStore -FileName $output -Password $DocumentPassword
         try {
@@ -95,6 +136,12 @@ try {
                 throw 'Staged document folder verification failed.'
             }
             $saved = @(Get-RoyalObject -Folder $verified -Type RoyalSSHConnection)
+            foreach ($connection in $saved) { $kept.Remove([string] $connection.ID) | Out-Null }
+            if ($kept.Count -ne 0) { throw 'Staged document lost a connection that should remain.' }
+            $all = @(Get-RoyalObject -Folder $verified -Type RoyalSSHConnection -IncludeTrashcan)
+            if (@($all | Where-Object { $removed.ContainsKey([string] $_.ExternalID) }).Count -ne 0) {
+                throw 'Staged document still contains a removed connection.'
+            }
             foreach ($id in $devices.Keys) {
                 $matches = @($saved | Where-Object { $_.ExternalID -ceq $id })
                 if ($matches.Count -ne 1 -or $matches[0].Name -cne $devices[$id].name -or
@@ -105,11 +152,11 @@ try {
             }
         }
         finally {
-            Close-RoyalDocument -Document $verified -Force
+            Close-RoyalDocument -Document $verified -Force | Out-Null
         }
         Write-Output $output
     }
 }
 finally {
-    Close-RoyalDocument -Document $document -Force
+    Close-RoyalDocument -Document $document -Force | Out-Null
 }

@@ -1,0 +1,63 @@
+name: Royal PowerShell
+
+# Runs the Royal document sync tests, which skip in ci.yml because they need
+# PowerShell and the RoyalDocument module. Synthetic documents only: a pass
+# says nothing about a real Royal Server or its document store.
+
+on:
+  push:
+    branches: [ dev ]
+    paths:
+      - 'scripts/royal-inventory-*.ps1'
+      - 'core/src/royal_inventory.py'
+      - 'core/src/routes/royal.py'
+      - 'core/tests/test_royal_document_stage.py'
+      - '.github/workflows/royal-powershell.yml'
+  pull_request:
+    branches: [ dev ]
+    paths:
+      - 'scripts/royal-inventory-*.ps1'
+      - 'core/src/royal_inventory.py'
+      - 'core/src/routes/royal.py'
+      - 'core/tests/test_royal_document_stage.py'
+      - '.github/workflows/royal-powershell.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: royal-powershell-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  document-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODULE_VERSION: 7.3.50415.0
+      MODULE_SHA256: 7fe1b0b0de8792e88a1e18944db44aedfb22a103ba3fe21f69b223e20745d8f0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test tools
+        run: pip install pytest cryptography
+      - name: Install the pinned RoyalDocument module
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/royal.nupkg" \
+            "https://www.powershellgallery.com/api/v2/package/RoyalDocument.PowerShell/$MODULE_VERSION"
+          echo "$MODULE_SHA256  $RUNNER_TEMP/royal.nupkg" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/royal.nupkg" \
+            -d "$RUNNER_TEMP/psmodules/RoyalDocument.PowerShell/$MODULE_VERSION"
+      - name: Test the document sync
+        env:
+          TEST_ROYAL_MODULES: ${{ runner.temp }}/psmodules
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs core/tests/test_royal_document_stage.py | tee result.txt
+          # A skipped test would leave this job green without testing anything.
+          if grep -q SKIPPED result.txt; then
+            echo "::error::Royal PowerShell tests were skipped"
+            exit 1
+          fi

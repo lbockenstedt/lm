@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $StagingDirectory,
     [Parameter(Mandatory = $true)] [pscredential] $LmCredential,
     [Parameter(Mandatory = $true)] [securestring] $DocumentPassword,
+    [ValidateRange(0, 100000)] [int] $MaxRemovals = 10,
     [switch] $SingleWriterConfirmed
 )
 
@@ -27,7 +28,7 @@ try {
     $originalHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $copy = & "$PSScriptRoot/royal-inventory-fetch.ps1" -Hub $Hub -Tenant $Tenant `
         -DocumentPath $source -FolderName $FolderName -StagingDirectory $staging `
-        -LmCredential $LmCredential -DocumentPassword $DocumentPassword
+        -LmCredential $LmCredential -DocumentPassword $DocumentPassword -MaxRemovals $MaxRemovals
     if ($null -eq $copy) {
         if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $originalHash) {
             throw 'The source document changed during sync; nothing was published.'

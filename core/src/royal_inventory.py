@@ -31,6 +31,38 @@ def device_belongs_to_tenant(device, tenant_id):
             and access.tenant_among(device.get("tenant_id"), [tenant_id]))
 
 
+def removal_evidence(hub, tenant_id, exported_ids):
+    """Tell the document sync which missing devices are not confirmed removals.
+
+    Returns ``(unavailable, complete)``. ``unavailable`` lists this tenant's
+    device IDs that are still configured but were not exported (duplicate ID,
+    or no name or address). ``complete`` is False when the inventory cannot
+    account for every device of the tenant, so nothing may be removed. Only
+    records of ``tenant_id`` are named; another tenant's IDs never are."""
+    config = (hub.state.system_state or {}).get("global_config")
+    records = config.get("nw_devices") if isinstance(config, dict) else None
+    # A missing or damaged list is a failed load, not an empty network.
+    if not isinstance(records, list):
+        return [], False
+    unavailable, complete = set(), True
+    for device in records:
+        if not isinstance(device, dict):
+            complete = False
+            continue
+        if not device_belongs_to_tenant(device, tenant_id):
+            # No tenant means unassigned, so not this tenant's. A tenant that is
+            # not text is damaged, and could have been this one.
+            if not isinstance(device.get("tenant_id") or "", str):
+                complete = False
+            continue
+        device_id = device.get("id")
+        if not isinstance(device_id, str) or not device_id.strip():
+            complete = False
+        elif device_id.strip() not in exported_ids:
+            unavailable.add(device_id.strip())
+    return sorted(unavailable), complete
+
+
 def tenant_device(hub, tenant_id, device_id):
     """Find one visible, non-excluded device assigned to this tenant."""
     device = unique_devices(hub).get(device_id)

@@ -8,6 +8,7 @@ import api_tokens
 import royal_broker
 from routes.royal import build_royal_export
 from royal_broker import broker_for
+from royal_inventory import removal_evidence
 from test_auth_session_security import _build
 
 _CLIENT = "SHA256:" + "A" * 43
@@ -99,6 +100,36 @@ def test_export_omits_duplicate_ids_within_a_tenant():
         "address": "10.0.0.20",
     })
     assert build_royal_export(hub, "acme")["devices"] == []
+
+
+def test_removal_evidence_separates_removed_from_unavailable_devices():
+    """Only a deleted, reassigned or excluded device may look removed to the sync."""
+    hub = _Hub()
+    config = hub.state.system_state["global_config"]
+    config["nw_devices"] += [
+        {"id": "nameless", "tenant_id": "acme", "address": "10.0.0.12"},
+        {"id": "no-address", "tenant_id": "acme", "name": "NOADDR"},
+        {"id": "twin", "tenant_id": "acme", "name": "TWIN", "address": "10.0.0.13"},
+        {"id": " twin ", "tenant_id": "beta", "name": "TWIN", "address": "10.1.0.13"},
+        {"id": "beta-nameless", "tenant_id": "beta"},
+        {"id": None, "tenant_id": "beta"},
+    ]
+    # Excluded and beta-owned devices are absent: they are removals for acme, never named.
+    assert removal_evidence(hub, "acme", {"acme-sw"}) == (["nameless", "no-address", "twin"], True)
+    assert removal_evidence(hub, "beta", {"beta-sw"}) == (["beta-nameless", "twin"], False)
+
+    # An unassigned device left this tenant; an unreadable owner proves nothing.
+    config["nw_devices"] += [{"id": "unassigned"}, {"id": "cleared", "tenant_id": ""}]
+    assert removal_evidence(hub, "acme", {"acme-sw"})[1] is True
+    for damaged in ("damaged", {"id": "lost", "tenant_id": ["acme"]}):
+        config["nw_devices"].append(damaged)
+        assert removal_evidence(hub, "acme", {"acme-sw"})[1] is False
+        config["nw_devices"].pop()
+    for damaged in ({"nw_devices": None}, {"nw_devices": {}}, {}, None):
+        hub.state.system_state["global_config"] = damaged
+        assert removal_evidence(hub, "acme", set()) == ([], False)
+    hub.state.system_state["global_config"] = {"nw_devices": []}
+    assert removal_evidence(hub, "acme", set()) == ([], True)
 
 
 def test_real_middleware_authorization_and_tenant_opt_in(tmp_path, monkeypatch):
@@ -203,6 +234,7 @@ def test_document_inventory_requires_own_opt_in_and_tenant_authorization(tmp_pat
     assert hub.state.tenant_state["tenants"]["acme"]["royal_sync"]["enabled"] is False
     exported = client.get(url, cookies={"lm_session": own})
     assert exported.json()["inventory_enabled"] is True
+    assert exported.json()["unavailable"] == [] and exported.json()["complete"] is True
     assert [row["name"] for row in exported.json()["devices"]] == ["ACME-SW1"]
     assert "must-not-export" not in exported.text and "vault_credential" not in exported.text
     user = {"user_id": "bearer", "permissions": {"nw": True}, "tenants": ["acme"]}
