@@ -175,6 +175,29 @@ async def test_sweep_with_errors_emits_sync_error_marker_with_message(caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"status": "PARTIAL", "ownership_pending": [42]}, "partial"),
+        ({"status": "SUCCESS", "ownership_pending": [42]}, "partial"),
+        ({"status": "SUCCESS", "errors": 1}, "error"),
+        ({"status": "SUCCESS", "ownership_pending": "bad"}, "error"),
+        ({}, "error"),
+    ],
+)
+async def test_sweep_incomplete_replies_are_not_success(reply, expected, caplog):
+    h = _SweepHub(responses={("netbox-1", "NETBOX_STALENESS_SWEEP"): reply})
+    caplog.set_level(logging.WARNING, logger="Hub")
+    result = await h.run_staleness_sweep_all()
+    assert result["status"] == expected
+    assert h.simulations_store.recorded == result
+    assert any("[sync-error]" in record.message for record in caplog.records)
+    if expected == "partial":
+        assert result["ownership_pending_count"] == 1
+        assert "ownership_pending" not in result
+
+
+@pytest.mark.asyncio
 async def test_sweep_request_exception_records_error_without_raising():
     # The spoke request raises (e.g. timeout) → status error, no unhandled exc.
     class _BoomHub(_SweepHub):

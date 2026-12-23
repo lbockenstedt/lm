@@ -51,6 +51,7 @@ Sync family:
 - `NETBOX_SYNC_ACCESS_TRACKER` — `sync_access_tracker(...)`: ClearPass sessions → only-add-missing (replace always False): device per MAC, NIC interface, framed IP, cable to a switch port interface.
 - `NETBOX_RESERVE_STATIC_HOSTS` — `netbox_static_reservations.reserve_static_hosts`: one static-host reservation pass from hub-relayed agent, sweep and Kea data; compare-and-set writes with before/after, rollback of the pass on a failed write, and `{"rollback": changes}` from the hub after a failed DHCP sync. See [dhcp.md](dhcp.md#static-hosts-become-reservations).
 - `NETBOX_STALENESS_SWEEP` — `staleness_sweep(stale_days=7, delete_days=30)`: not seen `stale_days` → offline + `decommissioned_at`; offline + aged `delete_days` → deleted (IPs freed).
+- When the spoke reports a partial sweep or deduplication, Setup shows it as incomplete rather than successful; pending device ownership is reported as a count.
 - `NETBOX_TENANT_VMID_RANGE` — tenant `vmid_start`/`vmid_end` cf + in-use `proxmox_vmid` for hub VMID auto-allocation.
 - `NETBOX_PROVISION_CUSTOM_FIELDS` — `force=True` re-run of `_ensure_custom_fields` (WebUI "Apply schema changes" button).
 - `NETBOX_GET_TENANT_GROUPS` — `get_tenant_groups()`: every NetBox tenant group with its **transitive** member tenants (a group owns its own tenants plus those of all descendant groups). Feeds the hub's tenant-group pseudo-tenants; see below.

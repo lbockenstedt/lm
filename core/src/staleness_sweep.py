@@ -159,12 +159,16 @@ class StalenessSweepMixin:
             errors = int((rd or {}).get("errors", 0) or 0)
             message = (rd or {}).get("message", "")
             per_tenant = (rd or {}).get("per_tenant", {}) or {}
-            rstate = "success" if rstatus != "ERROR" else "error"
+            pending = (rd or {}).get("ownership_pending", [])
+            if not isinstance(pending, list):
+                raise ValueError("Invalid NetBox ownership_pending response")
+            rstate = ("error" if rstatus not in ("SUCCESS", "PARTIAL") or errors
+                      else "partial" if rstatus == "PARTIAL" or pending else "success")
             # Hub-authoritative sync log: clean → INFO; errors/failure →
             # [sync-error] WARNING carrying the spoke's message so the cause
             # lands in the hub log + GET_ERROR_LOGS (ab).
             # Errors go to the error-log feed; a clean run logs at info.
-            if errors > 0 or rstatus == "ERROR":
+            if rstate != "success":
                 logger.warning("[sync-error] staleness-sweep status=%s scanned=%d "
                                "decommissioned=%d deleted=%d ip_freed=%d errors=%d — %s",
                                rstate, scanned, decommissioned, deleted, ip_freed,
@@ -176,8 +180,9 @@ class StalenessSweepMixin:
             status = {"status": rstate, "scanned": scanned,
                       "decommissioned": decommissioned, "deleted": deleted,
                       "ip_freed": ip_freed, "errors": errors,
-                      "message": message or ("sweep complete" if rstatus != "ERROR"
-                                              else "NetBox error"),
+                      "message": message or ("sweep complete" if rstate == "success"
+                                              else "NetBox sweep incomplete"),
+                      "ownership_pending_count": len(pending),
                       "per_tenant": per_tenant, "last_sync_ts": now}
         # Exception: log it and record an error status.
         except Exception as e:

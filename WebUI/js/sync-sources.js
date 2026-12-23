@@ -848,7 +848,7 @@ async function loadStalenessSweepStatus() {
             <span class="text-sm font-bold text-slate-700">Cluster-wide</span>
             <span class="text-xs px-2 py-0.5 rounded-full ${pill}">${esc(st || '—')}</span>
         </div>
-        <p class="text-xs text-slate-500">scanned ${Number(data.scanned) || 0} · decommissioned ${Number(data.decommissioned) || 0} · deleted ${Number(data.deleted) || 0} · IPs freed ${Number(data.ip_freed) || 0} · errors ${Number(data.errors) || 0} <span class="text-slate-500">· last ${fmtDate(data.last_sync_ts)}</span></p>
+        <p class="text-xs text-slate-500">scanned ${Number(data.scanned) || 0} · decommissioned ${Number(data.decommissioned) || 0} · deleted ${Number(data.deleted) || 0} · IPs freed ${Number(data.ip_freed) || 0} · errors ${Number(data.errors) || 0} · pending ${Number(data.ownership_pending_count) || 0} <span class="text-slate-500">· last ${fmtDate(data.last_sync_ts)}</span></p>
         ${data.message ? `<p class="text-xs text-slate-500 mt-1">${esc(data.message)}</p>` : ''}
     </div>`;
 }
@@ -863,14 +863,21 @@ async function runStalenessSweepNow() {
             body: JSON.stringify({})
         });
         const s = data.summary || {};
-        showToast(`Sweep: ${s.decommissioned || 0} decommissioned, ${s.deleted || 0} deleted, ${s.ip_freed || 0} IPs freed${(s.errors || 0) ? `, ${s.errors} errors` : ''}.`,
-                  (s.errors || 0) ? 'info' : 'success');
+        showToast(`Sweep ${s.status === 'success' ? 'complete' : 'incomplete'}: ${s.decommissioned || 0} decommissioned, ${s.deleted || 0} deleted, ${s.ip_freed || 0} IPs freed${(s.errors || 0) ? `, ${s.errors} errors` : ''}.`,
+                  s.status === 'success' && !(s.errors || 0) ? 'success' : 'info');
         await loadStalenessSweepStatus();
     } catch (e) {
         showToast('Sweep failed: ' + e.message, 'error');
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = orig; }
     }
+}
+
+// Treat unknown or pending cleanup outcomes as incomplete.
+function _netboxCleanupComplete(result) {
+    return String(result.status || '').toUpperCase() === 'SUCCESS' && !(result.errors || 0)
+        && (result.ownership_pending === undefined
+            || (Array.isArray(result.ownership_pending) && !result.ownership_pending.length));
 }
 
 async function runNetboxDedupe(apply) {
@@ -887,10 +894,11 @@ async function runNetboxDedupe(apply) {
         });
         renderNetboxDedupe(data.result || {}, !!apply);
         const r = data.result || {};
+        const complete = _netboxCleanupComplete(r);
         showToast(apply
-            ? `De-dupe: merged ${r.merged || 0} device(s) across ${(r.groups || []).length} group(s)${(r.errors || 0) ? `, ${r.errors} errors` : ''}.`
-            : `De-dupe scan: ${(r.groups || []).length} duplicate group(s) across ${r.scanned || 0} device(s).`,
-            (r.errors || 0) ? 'info' : 'success');
+            ? `De-dupe ${complete ? 'complete' : 'incomplete'}: merged ${r.merged || 0} device(s) across ${(r.groups || []).length} group(s)${(r.errors || 0) ? `, ${r.errors} errors` : ''}.`
+            : `De-dupe scan ${complete ? 'complete' : 'incomplete'}: ${(r.groups || []).length} duplicate group(s) across ${r.scanned || 0} device(s).`,
+            complete ? 'success' : 'info');
     } catch (e) {
         if (wrap) wrap.innerHTML = `<p class="text-xs text-red-500">Error: ${escapeHtml(String((e && e.message) || e))}</p>`;
         showToast('De-dupe failed: ' + (e && e.message || e), 'error');
@@ -903,12 +911,14 @@ function renderNetboxDedupe(res, applied) {
     const wrap = document.getElementById('netbox-dedupe-status');
     if (!wrap) return;
     const groups = res.groups || [];
-    const head = `<p class="text-xs text-slate-500">Scanned <strong>${res.scanned || 0}</strong> device(s) — <strong>${groups.length}</strong> duplicate group(s)${applied ? `, merged <strong>${res.merged || 0}</strong> device(s)` : ' (dry run — nothing changed)'}${res.errors ? `, <span class="text-red-500">${res.errors} error(s)</span>` : ''}.</p>`;
-    if (!groups.length) { wrap.innerHTML = head + '<p class="text-xs text-slate-500 italic">No duplicate devices found.</p>'; return; }
+    const pending = Array.isArray(res.ownership_pending) ? res.ownership_pending.length : 0;
+    const complete = _netboxCleanupComplete(res);
+    const head = `<p class="text-xs text-slate-500">Scanned <strong>${res.scanned || 0}</strong> device(s) — <strong>${groups.length}</strong> duplicate group(s)${applied ? `, merged <strong>${res.merged || 0}</strong> device(s)` : ' (dry run — nothing changed)'}${res.errors ? `, <span class="text-red-500">${res.errors} error(s)</span>` : ''}${!complete ? `, incomplete${Array.isArray(res.ownership_pending) ? ` (${pending} pending)` : ''}` : ''}.</p>`;
+    if (!groups.length) { wrap.innerHTML = head + (complete ? '<p class="text-xs text-slate-500 italic">No duplicate devices found.</p>' : ''); return; }
     const rows = groups.map(g => {
         const dups = (g.duplicate_ids || []).map(id => '#' + id).join(', ');
         const name = g.survivor_name ? ' (' + escapeHtml(g.survivor_name) + ')' : '';
-        return `<li class="text-xs text-slate-600"><code>${escapeHtml(g.key || '?')}</code> → keep #${g.survivor_id}${name}, ${applied ? 'merged' : 'would merge'} ${dups}</li>`;
+        return `<li class="text-xs text-slate-600"><code>${escapeHtml(g.key || '?')}</code> → ${complete && applied ? 'kept' : 'candidate'} #${g.survivor_id}${name}, ${applied ? (complete ? 'merged' : 'duplicates reported') : 'would merge'} ${dups}</li>`;
     }).join('');
     wrap.innerHTML = head + `<ul class="space-y-1 list-none">${rows}</ul>`;
 }
