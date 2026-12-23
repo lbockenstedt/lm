@@ -93,6 +93,13 @@ damaged. Neither field names another tenant's devices.
 | LM returns no exportable devices at all, and a connection would be removed | Staging stops; the document is not changed |
 | More removals than `-MaxRemovals` (default 10, counting trashed copies; 0 never removes) | Staging stops; the document is not changed |
 
+**Last device.** When a tenant's last exportable device is deleted, its connection
+stays and every sync stops with `LM returned no devices`. This is deliberate: an
+empty answer never deletes anything (fleet rule 4.5), even when `complete` is true.
+Remove that connection by hand in Royal TS and empty the document trashcan, because
+a trashed copy counts too. The sync also recovers once the tenant has an exportable
+device again.
+
 After a planned bulk removal, run the job once with a higher `-MaxRemovals`.
 Connections that the sync does not manage, and those of other tenants, are never
 removed. Backups keep removed connections until they are deleted. A device that is
@@ -106,8 +113,8 @@ contain credentials.
 
 The `Royal PowerShell` workflow runs the synthetic document tests on macOS with a
 pinned RoyalDocument module when the sync scripts or their tests change, and
-fails if they are skipped. It does not test Linux, Windows, a Royal Server or its document
-store.
+fails if they are skipped. It does not test Linux, Windows, a Royal
+Server or its document store.
 
 **Not production-ready:** record reuse and active-session transfer fencing are
 not yet resolved, and the gateway adapter has not been tested with Royal.
