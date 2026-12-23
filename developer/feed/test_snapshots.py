@@ -2,6 +2,7 @@
 
 import pytest
 
+from core.src.test_feed_scrub import build_payloads
 from developer.feed.snapshots import SnapshotDenied, read_snapshot
 
 
@@ -63,3 +64,22 @@ def test_approval_errors_do_not_grant_access():
 
     with pytest.raises(RuntimeError):
         read_snapshot(ENV_ID, SNAPSHOT, is_approved=approve)
+
+
+def test_policy_is_checked_on_every_read():
+    """A later denied request must not reuse a previously approved result."""
+    decisions = iter([True, False])
+
+    def approve(*_):
+        return next(decisions)
+
+    read_snapshot(ENV_ID, SNAPSHOT, is_approved=approve)
+    with pytest.raises(SnapshotDenied):
+        read_snapshot(ENV_ID, SNAPSHOT, is_approved=approve)
+
+
+def test_synthetic_fixture_can_be_consumed_as_preserved_feed():
+    """Exercise the existing feed receiver's preserved-snapshot adapter."""
+    snapshot = read_snapshot(ENV_ID, SNAPSHOT, is_approved=lambda *_: True)
+    payloads = build_payloads({"_preserved": snapshot}, "synthetic", "feed-")
+    assert payloads == snapshot["spokes"]

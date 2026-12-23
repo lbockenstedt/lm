@@ -37,6 +37,39 @@ connected until those contracts and the infrastructure boundaries receive
 security review and explicit activation. A synthetic fixture is not evidence
 that any production-derived snapshot is safe.
 
+## Automatic feed lifecycle (proposed; not implemented)
+
+One environment request should create the requested branch-connected hub
+and automatically arrange the existing Test Data Feed through the trusted
+relay. The user should not need a second action to turn it on. The source
+credentials remain with the relay; neither the environment request nor the
+branch runtime receives them. A synthetic fixture is not the live feed.
+
+The manager and relay must agree on an authenticated, generation-bound
+provisioning and status protocol. Feed setup should be idempotent and tied to
+the current environment generation; stop, replacement, revocation and cleanup
+must stop delivery to the old generation. Unknown authorization, unavailable
+policy or relay, stale generation and failed sanitization must deny delivery.
+Real source activation remains blocked until source-owner approval,
+independently verified sanitization, isolation and security review are in
+place. A failed gate must not silently switch to raw source data.
+
+The portal needs separate observed hub and feed states. At minimum it must
+distinguish feed pending, blocked, failed, and active, include whether its
+data is synthetic or approved source-derived, and avoid reporting the feed
+active without current relay evidence of delivery. Names, timestamps,
+freshness thresholds, error handling and the precise manager/portal protocol
+remain decisions for integration. An available hub with a blocked or failed feed
+must not be represented as satisfying the full request.
+
+Acceptance tests must exercise the real request path through portal, manager,
+relay and environment: automatic setup without a second user action; accurate
+pending, blocked, failure and active status; retry and cleanup; generation
+replacement and revocation; no source credentials in the runtime; and denial
+of real data when any approval, sanitization or isolation gate fails. The
+fixture test only verifies compatibility with the receiver's preserved-feed
+adapter and does not prove delivery, network isolation or sanitization.
+
 ## Required ingress integration contract (not implemented)
 
 * Authenticate the user through a trusted verified Entra session, authorize
