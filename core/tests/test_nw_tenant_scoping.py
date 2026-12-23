@@ -1286,7 +1286,9 @@ def _answer_scan(hub, result):
 
 
 @pytest.mark.parametrize("own_conflict", [False, True])
-def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(monkeypatch, tmp_path, own_conflict):
+@pytest.mark.parametrize("stored_own", [False, True])
+def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(
+        monkeypatch, tmp_path, own_conflict, stored_own):
     """Shared login labels are public to NW users; values go only to the agent."""
     c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
         "cred_vault": {"secrets": {
@@ -1299,6 +1301,11 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
             "ACME": {"private": {"mode": "hub", "type": "login"}},
             " Acme ": {"private": {"mode": "hub", "type": "login"}},
         })
+    if stored_own:
+        hub.state.system_state["global_config"]["nw_scan_credentials"] = [{
+            "id": "stored-own", "name": "Own scanner login", "tenant_id": "acme",
+            "username": "scanner",
+        }]
     _scan_stubs(monkeypatch, hub)
     reads = []
 
@@ -1312,19 +1319,23 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
     response = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
     assert response.status_code == 200, response.text
     assert [row["id"] for row in response.json()["instances"]] == (
+        (["stored-own"] if stored_own else []) +
         ["vault:shared:common-login"] if own_conflict else
+        (["stored-own"] if stored_own else []) +
         ["current_password:acme", "vault:shared:common-login"])
     assert reads == []
     assert all("vault_credential" not in row for row in response.json()["instances"])
     assert "private-login" not in response.text and "canary" not in response.text
     scan = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={
-        "tenant": "acme", "credential_ids": ["vault:shared:common-login"],
+        "tenant": "acme", "credential_ids": ["vault:shared:common-login"] +
+        (["stored-own"] if stored_own else []),
         "targets": ["10.0.0.10"], "ip_sources": ["explicit"], "dry_run": True,
     })
     assert scan.status_code == 200, scan.text
     assert reads == [("shared", "common-login")]
     payload = next(data for _sid, command, data in hub.calls if command == "NW_SCAN")
-    assert payload["credentials"][0]["password"] == "shared-scan-test-canary"
+    assert next(c for c in payload["credentials"] if c["id"] == "vault:shared:common-login")[
+        "password"] == "shared-scan-test-canary"
     assert "canary" not in scan.text
 
 

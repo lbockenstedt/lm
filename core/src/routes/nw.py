@@ -4651,7 +4651,9 @@ def register(app, hub, ctx):
             except ValueError as exc:
                 raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
         # Shared-only selection must not depend on the private bucket's health.
-        if credential_ids and set(credential_ids).issubset({c["id"] for c in shared_sets}):
+        needed = {cid for cid in credential_ids or []
+                  if str(cid).startswith(("vault:", "current_password:"))}
+        if needed and needed.issubset({c["id"] for c in shared_sets}):
             return shared_sets
         return _vault_scan_sets(hub, tenant_id) + shared_sets
 
