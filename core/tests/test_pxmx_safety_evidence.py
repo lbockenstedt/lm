@@ -98,6 +98,7 @@ def test_accepts_complete_cluster_and_standalone_evidence():
     {"blockers": [{"type": "task", "node": "pve1", "task": {}}]},
     {"sampled_at": True},
     {"elapsed_seconds": float("nan")},
+    {"elapsed_seconds": 16},
 ])
 def test_invalid_or_incomplete_evidence_is_rejected(changes):
     row = copy.deepcopy(evidence())

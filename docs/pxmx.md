@@ -181,7 +181,7 @@ An OS-update maintenance request requires readable HA state on a cluster and als
 
 - **Ready**: every member of the cluster answered a fresh, matching safety check, no reboot or maintenance rule blocks, and no OS update run is in progress. For a node not in maintenance this means it may enter maintenance and reboot; on the Hypervisors page, a node already in maintenance is checked for its reboot instead, which also needs all its guests stopped or moved.
 - **Not ready**: a rule blocks, and the reason names the node. Examples: a peer is in maintenance or has not restored its guests, a drain is running or has failed, a VM lock or a backup or snapshot task is active, or guests are being moved. Activity started outside LM counts when an agent reports it.
-- **Readiness unknown**: a member did not answer, its agent is too old for the check, the answers disagree, a restarted node has not confirmed its recovery, or the evidence expired (5 minutes).
+- **Readiness unknown**: a member did not answer, its agent is too old for the check, the answers disagree, a restarted node has not confirmed its recovery, an answer was sampled more than a minute outside the hub's request (an old answer or a wrong clock on the node or the hub), or the evidence expired (5 minutes).
 
 **Reboot** is disabled unless the badge reads Ready, and its tooltip gives the reason. The hub reads the evidence again before it accepts the reboot, and refuses with the reason (409 on Hypervisors). The agent repeats its own checks before acting.
 
@@ -189,7 +189,7 @@ If maintenance had to shut a guest down instead of moving it, the node can stay 
 
 The hub re-reads a cluster about every 4 minutes, or every minute while something blocks, and within about 30 seconds of a change made through LM. The checks (`PXMX_SAFETY_EVIDENCE` and `PXMX_EVAC_OBSERVATION`) are read-only: they never start maintenance, a reboot or a guest change. Ready covers what LM coordinates and its agents can see. It is not a reservation: an action taken outside LM right after the check cannot be prevented.
 
-A standalone host shows no badge: there are no peers to check, and its agent still refuses to reboot while guests run. The hub treats a host as standalone only when its agent confirmed that it has no cluster; otherwise it reads unknown and Reboot stays disabled. Before it accepts a reboot, the hub asks the agent again, and refuses if the host has joined a cluster since or the agent can't confirm it.
+A standalone host shows no badge: there are no peers to check, and its agent still refuses to reboot while guests run. The hub treats a host as standalone only when its agent reported that it has no cluster; otherwise it reads unknown and Reboot stays disabled. Before it accepts a reboot, the hub asks the agent again, and refuses if the host has joined a cluster since or the agent doesn't answer that. This is the agent's own reading of Proxmox's cluster status, not independent proof: whether a cluster member that lost its cluster configuration could read as standalone is still being investigated (pxmx issue 306).
 
 `PXMX_EVAC_OBSERVATION` can report that an earlier drain failed to read a guest configuration, without exposing guest identifiers. The migration tasks it sees are not tied to an LM drain, so progress and completion are never claimed. Guest and task counts are not shown to tenants, because a host may hold other tenants' guests.
 

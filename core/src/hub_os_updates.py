@@ -125,7 +125,8 @@ from display_names import node_name  # sibling leaf
 # CVE matching against installed packages.
 from os_cve import CVE_RE, FeedCache, match_node  # sibling leaf
 from pxmx_safety_evidence import (  # sibling leaf
-    assess_pxmx_evac_observations, assess_pxmx_safety, validate_pxmx_evac_observation,
+    assess_pxmx_evac_observations, assess_pxmx_safety, pxmx_sample_out_of_date,
+    validate_pxmx_evac_observation,
 )
 # Shared periodic-loop runner.
 from sync_loop import run_sync_loop  # sibling leaf
@@ -2214,7 +2215,7 @@ class HubOsUpdatesMixin:
 
     async def osu_standalone_doubt(self, n: Dict[str, Any]) -> str:
         """Why a Proxmox host can't be treated as standalone right now, or "" when its agent
-        just confirmed that it has no cluster. The stored classification can be a day old, and a
+        just reported that it has no cluster. The stored classification can be a day old, and a
         host that joined a cluster since then has peers whose safety must be checked."""
         reply = await self._osu_maintenance(n, "status")
         clustered = reply.get("clustered") if isinstance(reply, dict) else None
@@ -2676,12 +2677,18 @@ class HubOsUpdatesMixin:
             return {}
         if time.monotonic() - start_mono >= _PVE_SAFETY_TTL_S:
             return {}
-        samples, observations = {}, {}
+        samples, observations, outdated = {}, {}, []
+        received_wall = start_wall + time.monotonic() - start_mono
         for index, peer in enumerate(peers):
             node = peer["pve_cluster"]["node"]
-            samples[node] = replies[index * 2]
+            # An answer that was not sampled for this request proves nothing about now.
+            pair = [None if pxmx_sample_out_of_date(reply, start_wall, received_wall) else reply
+                    for reply in replies[index * 2:index * 2 + 2]]
+            if pair != replies[index * 2:index * 2 + 2]:
+                outdated.append(node.upper())
+            samples[node] = pair[0]
             try:
-                observations[node] = validate_pxmx_evac_observation(replies[index * 2 + 1], node)
+                observations[node] = validate_pxmx_evac_observation(pair[1], node)
             except ValueError:
                 observations[node] = None
         members, moving = sorted(samples), assess_pxmx_evac_observations(observations)
@@ -2693,6 +2700,9 @@ class HubOsUpdatesMixin:
                 return verdict
             if moving:
                 return moving
+            if outdated:
+                return {"state": "unknown", "reason": f"The safety check from {', '.join(outdated)} is out of "
+                                                      "date; compare its clock with the hub's."}
             if verdict["state"] == "ready" and None in observations.values():
                 return {"state": "unknown", "reason": "Guest movement could not be checked on every node."}
             return verdict

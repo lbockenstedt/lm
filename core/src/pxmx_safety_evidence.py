@@ -12,6 +12,18 @@ _FLAGS = (
 _HA_STATES = frozenset(("online", "maintenance", "pending", "unknown"))
 _TASKS = frozenset(("vzdump", "qmdelsnapshot", "vzdelsnapshot"))
 _GUEST = re.compile(r"(?:qemu|lxc):[0-9]+\Z")
+_CLOCK_TOLERANCE_S = 60
+_MAX_SAMPLE_S = 15
+
+
+def pxmx_sample_out_of_date(reply: Any, requested_at: float, received_at: float) -> bool:
+    """Whether the agent took this sample outside the hub's request, give or take a minute of clock
+    difference. An old sample and a wrong clock look the same, so neither may count as current.
+    A reply without a sample time is left to the validators, which reject it."""
+    if not isinstance(reply, dict) or type(reply.get("sampled_at")) not in (int, float):
+        return False
+    return not (requested_at - _CLOCK_TOLERANCE_S <= reply["sampled_at"]
+                <= received_at + _CLOCK_TOLERANCE_S)
 
 
 def validate_pxmx_evac_observation(reply: Any, expected_node: str) -> dict:
@@ -34,7 +46,7 @@ def validate_pxmx_evac_observation(reply: Any, expected_node: str) -> dict:
         if (type(value) not in (int, float) or not 0 <= value <= 1_000_000_000_000
                 or not math.isfinite(value)):
             raise ValueError("invalid evacuation observation timing")
-    if reply["sampled_at"] == 0 or reply["elapsed_seconds"] > 15:
+    if reply["sampled_at"] == 0 or reply["elapsed_seconds"] > _MAX_SAMPLE_S:
         raise ValueError("invalid evacuation observation timing")
     # Keep only the known fields of an earlier drain failure.
     detail = reply.get("drain_failure_detail")
@@ -145,6 +157,8 @@ def validate_pxmx_safety_evidence(reply: Any, expected_node: str) -> dict:
         if (type(value) not in (int, float) or value < 0
                 or (type(value) is float and not math.isfinite(value))):
             raise ValueError("invalid safety evidence timing")
+    if reply["elapsed_seconds"] > _MAX_SAMPLE_S:
+        raise ValueError("safety evidence took too long to sample")
     return reply
 
 

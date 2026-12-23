@@ -1266,7 +1266,7 @@ async def test_cluster_safety_fanout_is_read_only_scoped_and_expires(monkeypatch
         calls.append((spoke, command, data, timeout))
         if data["command"] == "PXMX_EVAC_OBSERVATION":
             return {"status": "SUCCESS", "schema": "pxmx-evac-observation-v1",
-                    "node": data["target_agent_id"], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+                    "node": data["target_agent_id"], "sampled_at": time.time(), "elapsed_seconds": 0.1,
                     "running_guest_count": 1, "observed_migration_count": 1,
                     "task_binding": "unbound", "progress": "unknown", "terminal": "unknown",
                     "drain_failure_detail": {"state": "failed", "code": "inventory_config_unreadable",
@@ -1280,7 +1280,7 @@ async def test_cluster_safety_fanout_is_read_only_scoped_and_expires(monkeypatch
             "maintenance_intent_pending": False, "startup_recovery_verified": True,
             "maintenance_busy": data["target_agent_id"] == "pve1", "draining": False,
             "drain_failed": False, "shutdown_pending": False, "preflight_active": False,
-            "running_guests": [], "blockers": [], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+            "running_guests": [], "blockers": [], "sampled_at": time.time(), "elapsed_seconds": 0.1,
         }}}
 
     hub.request_response = request
@@ -1407,7 +1407,7 @@ def _safety_hub(monkeypatch):
         sent.append((data["command"], node))
         if data["command"] == "PXMX_EVAC_OBSERVATION":
             return {"status": "SUCCESS", "schema": "pxmx-evac-observation-v1", "node": node,
-                    "sampled_at": 1.0, "elapsed_seconds": 0.1, "running_guest_count": 0,
+                    "sampled_at": time.time(), "elapsed_seconds": 0.1, "running_guest_count": 0,
                     "observed_migration_count": 0, "task_binding": "unbound", "progress": "unknown",
                     "terminal": "unknown", "drain_failure_detail": {"state": "unknown"},
                     "reboot_authorized": False, **movement[node]}
@@ -1417,11 +1417,39 @@ def _safety_hub(monkeypatch):
                 "maintenance_intent_pending": False, "startup_recovery_verified": True,
                 "maintenance_busy": False, "draining": False, "drain_failed": False,
                 "shutdown_pending": False, "shutdown_unresolved": False, "preflight_active": False,
-                "running_guests": [], "blockers": [], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+                "running_guests": [], "blockers": [], "sampled_at": time.time(), "elapsed_seconds": 0.1,
                 **evidence[node]}
 
     hub.request_response = request
     return hub, nodes, evidence, movement, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["evidence", "movement"])
+@pytest.mark.parametrize("offset", [-3600, 3600])
+async def test_a_sample_not_taken_for_this_request_is_unknown(monkeypatch, source, offset):
+    """An hour-old (or future) sample from one member never counts, whatever it says."""
+    hub, nodes, evidence, movement, _ = _safety_hub(monkeypatch)
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "ready"
+    {"evidence": evidence, "movement": movement}[source]["pve1"].update(
+        sampled_at=time.time() + offset,
+        **({"maintenance_busy": True} if source == "evidence" else {"observed_migration_count": 1}))
+    await hub._osu_refresh_cluster_safety()
+    for mode in ("drain", "reboot"):
+        verdict = hub._osu_cluster_readiness(nodes[0], mode)
+        if source == "movement" and mode == "reboot":
+            continue  # not in maintenance, so its own evidence already blocks a reboot
+        assert verdict["state"] == "unknown" and "PVE1 is out of date" in verdict["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_small_clock_difference_is_tolerated(monkeypatch):
+    hub, nodes, evidence, movement, _ = _safety_hub(monkeypatch)
+    evidence["pve0"]["sampled_at"] = time.time() - 30
+    movement["pve1"]["sampled_at"] = time.time() + 30
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "ready"
 
 
 @pytest.mark.asyncio
