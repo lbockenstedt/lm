@@ -334,14 +334,28 @@ class Controller:
 
     def _cleanup(self, record: dict) -> None:
         """Keep deny rules until the owned container and network are removed."""
-        self._close_connections(record)
+        try:
+            self._close_connections(record)
+        except SandboxError:
+            # Failed shutdown must not prevent killing the socket's peer.
+            logger.error("Stream shutdown incomplete; terminating sandbox worker")
         name = f"lmdev-{self._resource(record)}"
         if self._exists("container", name):
             self._verify_owner("container", record)
             self._docker("container", "rm", "--force", name)
+        if self._exists("container", name):
+            raise SandboxError("sandbox worker still present after removal")
         if self._exists("network", name):
             self._verify_owner("network", record)
             self._docker("network", "rm", name)
+        if self._exists("network", name):
+            raise SandboxError("sandbox network still present after removal")
+        # Only confirmed peer removal permits forgetting an unrevoked duplicate.
+        identity = (record["env_id"], record["incarnation"], record["generation"])
+        for connection_id, (owner, stream, _expires) in list(self._connections.items()):
+            if owner == identity:
+                stream.close()
+                del self._connections[connection_id]
         tables = self._decode(self._nft("-j", "list", "tables"))["nftables"]
         table = f"lmdev_{self._resource(record)}"
         if any(item.get("table", {}).get("name") == table
@@ -554,9 +568,12 @@ class Controller:
     def reconcile(self, *, recovering: bool = False) -> None:
         """Contain orphaned/incompletely verified resources on service recovery."""
         with self._lock():
-            for connection_id, (_identity, _stream, expires) in list(self._connections.items()):
-                if expires <= time.monotonic():
-                    self._close_connection(connection_id)
+            for connection_id, (identity, _stream, expires) in list(self._connections.items()):
+                if connection_id in self._connections and expires <= time.monotonic():
+                    try:
+                        self._revoke_connection(self._matching(*identity), connection_id)
+                    except SandboxError:
+                        logger.error("Expired sandbox stream required worker containment")
             for path in self.config.state_root.glob("*.json"):
                 if not IDENTIFIER.fullmatch(path.stem):
                     continue
@@ -612,7 +629,7 @@ class Controller:
                 yield result, stream
             except (SandboxError, OSError, KeyError, TypeError, ValueError):
                 if connection_id in self._connections:
-                    self._close_connection(connection_id)
+                    self._revoke_connection(record, connection_id)
                 else:
                     stream.close()
                 raise
@@ -628,27 +645,52 @@ class Controller:
             value = self._connections.get(connection_id)
             if not value or value[0] != (env_id, incarnation, generation):
                 raise SandboxError("unknown or stale connection identity")
-            self._close_connection(connection_id)
+            self._revoke_connection(record, connection_id)
             return self._public(record)
+
+    def _revoke_connection(self, record: dict, connection_id: str) -> None:
+        """Terminate the peer on failed shutdown; preserve evidence/retry on failure."""
+        try:
+            self._close_connection(connection_id)
+        except SandboxError as exc:
+            record["state"] = "cleanup_failed"
+            try:
+                try:
+                    self._save(record)
+                finally:
+                    self._cleanup(record)
+                record["state"] = "failed"
+            except (SandboxError, OSError, KeyError, TypeError, ValueError) as failure:
+                logger.error("Sandbox stream revocation remains incomplete")
+                raise SandboxError("stream revocation incomplete; state=cleanup_failed") from failure
+            finally:
+                self._save(record)
+            raise SandboxError(f"stream revocation failed; state={record['state']}") from exc
 
     def _close_connection(self, connection_id: str) -> None:
         """Shutdown affects every passed duplicate, unlike closing only our FD."""
-        _identity, stream, _expires = self._connections.pop(connection_id)
+        _identity, stream, _expires = self._connections[connection_id]
         try:
             stream.shutdown(socket.SHUT_RDWR)
         except OSError as exc:
             if exc.errno != errno.ENOTCONN:
                 logger.warning("Sandbox stream shutdown failed: errno=%s", exc.errno)
                 raise SandboxError("sandbox stream shutdown failed") from exc
-        finally:
-            stream.close()
+        stream.close()
+        del self._connections[connection_id]
 
     def _close_connections(self, record: dict) -> None:
         """Revoke all current-fence streams before removing/replacing a worker."""
         identity = (record["env_id"], record["incarnation"], record["generation"])
+        failed = False
         for connection_id, (owner, _stream, _expires) in list(self._connections.items()):
             if owner == identity:
-                self._close_connection(connection_id)
+                try:
+                    self._close_connection(connection_id)
+                except SandboxError:
+                    failed = True
+        if failed:
+            raise SandboxError("sandbox stream shutdown incomplete")
 
     def _public(self, record: dict) -> dict:
         """Expose only opaque identity/status and a trusted loopback proxy target."""

@@ -71,6 +71,12 @@ controller. Idle/after-request reconciliation withdraws unverifiable workers and
 retries incomplete cleanup. Unit crashes, blocked commands and external
 root-policy changes still require live failure-injection validation.
 
+Failed socket shutdown retains the original descriptor and tracking for retry.
+Release, expiry or failed handoff then terminates the worker, verifying container
+and network absence before discarding retained handles. If termination fails,
+state stays `cleanup_failed`, new admission/connect is denied and reconciliation
+retries; revocation is explicitly **incomplete**, not reported as safe/successful.
+
 ## Fixed execution policy
 
 One environment admitted by default on the small pilot host. An operator-owned

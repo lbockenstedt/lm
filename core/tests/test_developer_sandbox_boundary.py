@@ -1,6 +1,7 @@
 """Offline controller/transport tests; never run Docker, nft or branch code."""
 
 import array
+import errno
 import hashlib
 import io
 import json
@@ -40,6 +41,7 @@ class FakeRunner:
         self.tables = {}
         self.fail_start = False
         self.fail_remove = False
+        self.on_remove = None
         self.image_volumes = None
         self.dep_guard_disabled = False
         self.info = {"ID": "test-daemon", "Runtimes": {"runsc": {"path": "/unused"}}}
@@ -84,6 +86,8 @@ class FakeRunner:
             removed = resources.pop(args[-1])
             if kind == "container":
                 self.networks[args[-1]]["Containers"].pop(removed["Id"], None)
+                if self.on_remove is not None:
+                    self.on_remove()
             return ""
         labels = dict(item.split("=", 1) for index, item in enumerate(args)
                       if index > 0 and args[index - 1] == "--label")
@@ -663,3 +667,106 @@ def test_sandbox_restart_recovers_worker_before_admission(sandbox):
     controller.reconcile(recovering=True)
     assert controller.status(ENV, INCARNATION, 1)["state"] == "failed"
     assert not runner.containers and not runner.tables
+
+
+@pytest.mark.parametrize("termination_fails", [False, True])
+def test_sandbox_shutdown_failure_retains_real_duplicate_until_peer_killed(
+        sandbox, monkeypatch, termination_fails):
+    """EIO cannot discard tracking; failed worker kill stays blocked and retryable."""
+    controller, runner = sandbox
+    controller.start(ENV, INCARNATION, 1, IMAGE)
+    original_socket = socket.socket
+    worker, counterpart = socket.socketpair()
+    duplicate = original_socket(fileno=os.dup(worker.fileno()))
+
+    class FailingStream(FakeStream):
+        """Inject EIO while retaining the actual original and duplicated stream."""
+
+        def fileno(self):
+            """Expose the real retained descriptor."""
+            return worker.fileno()
+
+        def shutdown(self, how):
+            """Model a kernel shutdown failure without affecting either descriptor."""
+            raise OSError(errno.EIO, "injected shutdown failure")
+
+        def close(self):
+            """Release only the controller's actual descriptor."""
+            self.closed = True
+            worker.close()
+
+    stream = FailingStream()
+    try:
+        monkeypatch.setattr(module.socket, "socket", lambda *args: stream)
+        monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
+        with controller.connect(ENV, INCARNATION, 1) as (result, _stream):
+            pass
+        connection_id = result["connection_id"]
+        with pytest.raises(SandboxError, match="shutdown failed"):
+            controller._close_connection(connection_id)
+        assert connection_id in controller._connections and not stream.closed
+        duplicate.sendall(b"still-live")
+        assert counterpart.recv(10) == b"still-live"
+        runner.fail_remove = termination_fails
+        runner.on_remove = counterpart.close
+        with pytest.raises(SandboxError, match="cleanup_failed" if termination_fails else "state=failed"):
+            controller.release(ENV, INCARNATION, 1, connection_id)
+        status = controller.status(ENV, INCARNATION, 1)
+        assert status["endpoint"] is None
+        if termination_fails:
+            assert connection_id in controller._connections and not stream.closed
+            assert runner.containers and runner.tables
+            with pytest.raises(SandboxError, match="not running"), \
+                    controller.connect(ENV, INCARNATION, 1):
+                pytest.fail("quarantined worker admitted a new stream")
+            runner.fail_remove = False
+            controller.reconcile()
+        assert not controller._connections and stream.closed
+        assert not runner.containers and not runner.networks and not runner.tables
+        duplicate.settimeout(1)
+        assert duplicate.recv(1) == b""
+    finally:
+        for connection in (worker, counterpart, duplicate):
+            connection.close()
+
+
+@pytest.mark.parametrize("operation", ["expiry", "stop", "failed_handoff"])
+def test_sandbox_every_revocation_site_terminates_on_persistent_shutdown_error(
+        sandbox, monkeypatch, operation):
+    """The same error class cannot leave a usable worker via sibling call sites."""
+    controller, runner = sandbox
+    controller.start(ENV, INCARNATION, 1, IMAGE)
+
+    class FailingStream(FakeStream):
+        """Represent persistent shutdown failure at all cleanup call sites."""
+
+        def shutdown(self, how):
+            """Keep the socket unrevoked until worker deletion is verified."""
+            raise OSError(errno.EIO, "injected")
+
+    streams = []
+
+    def factory(*args):
+        """Create separately tracked fake descriptors."""
+        stream = FailingStream()
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(module.socket, "socket", factory)
+    monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
+    with controller.connect(ENV, INCARNATION, 1):
+        pass
+    if operation == "expiry":
+        with controller.connect(ENV, INCARNATION, 1):
+            pass
+        for key, (identity, stream, _expires) in list(controller._connections.items()):
+            controller._connections[key] = (identity, stream, 0)
+        controller.reconcile()
+    elif operation == "stop":
+        assert controller.stop(ENV, INCARNATION, 1)["state"] == "stopped"
+    else:
+        with pytest.raises(SandboxError, match="state=failed"), \
+                controller.connect(ENV, INCARNATION, 1):
+            raise SandboxError("injected descriptor handoff failure")
+    assert all(stream.closed for stream in streams)
+    assert not controller._connections and not runner.containers and not runner.tables
