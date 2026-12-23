@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $VaultName,
     [Parameter(Mandatory = $true)] [string] $LmCredentialName,
     [Parameter(Mandatory = $true)] [string] $DocumentPasswordName,
+    [ValidateRange(0, 100000)] [int] $MaxRemovals = 10,
     [switch] $SingleWriterConfirmed
 )
 
@@ -22,4 +23,5 @@ if ($credential -isnot [pscredential] -or $password -isnot [securestring]) {
 }
 & "$PSScriptRoot/royal-inventory-publish.ps1" -Hub $Hub -Tenant $Tenant `
     -DocumentPath $DocumentPath -FolderName $FolderName -StagingDirectory $StagingDirectory `
-    -LmCredential $credential -DocumentPassword $password -SingleWriterConfirmed
+    -LmCredential $credential -DocumentPassword $password `
+    -MaxRemovals $MaxRemovals -SingleWriterConfirmed

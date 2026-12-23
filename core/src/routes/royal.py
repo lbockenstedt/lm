@@ -11,6 +11,7 @@ from royal_config import _DEFAULTS, validate_config
 from royal_inventory import (
     device_address,
     device_belongs_to_tenant,
+    removal_evidence,
     tenant_device,
     unique_devices,
 )
@@ -312,6 +313,13 @@ def register(app, hub, ctx):
         record = hub.state.tenant_state["tenants"][tenant_id]
         enabled = isinstance(record, dict) and record.get("royal_inventory_enabled") is True
         payload = build_royal_export(hub, tenant_id) if enabled else {"tenant": tenant_id, "devices": []}
+        if enabled:
+            # Lets the sync tell a deleted device from one it cannot export right now.
+            prefix = f"lm:{tenant_id}:"
+            exported = {row["id"][len(prefix):] for row in payload["devices"]}
+            unavailable, complete = removal_evidence(hub, tenant_id, exported)
+            payload["unavailable"] = [prefix + device_id for device_id in unavailable]
+            payload["complete"] = complete
         payload["inventory_enabled"] = enabled
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
