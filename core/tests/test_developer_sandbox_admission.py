@@ -968,6 +968,37 @@ def test_valid_fragmented_credentials(monkeypatch):
     peer.close()
 
 
+def test_bad_frame_retains_live_owner_identity_and_denies_takeover(tmp_path, monkeypatch):
+    """Simulated pidfds prove ownership retention; this is not a Linux kernel attestation."""
+    directory = tmp_path / "prototype"
+    directory.mkdir(mode=0o700)
+    backend = SyntheticBackend(directory)
+    owner = synthetic_kernel_reader(monkeypatch, [(b"bad\n", [credentials(pid=124)], 0, None)])
+    candidate = synthetic_kernel_reader(monkeypatch, [])
+    owner.pidfd, owner_writer = os.pipe()
+    candidate.pidfd, candidate_writer = os.pipe()
+    candidate.pid = 124
+    monkeypatch.delattr(owner, "process_alive")
+    monkeypatch.delattr(candidate, "process_alive")
+    monkeypatch.setattr(owner, "wait_failure", lambda _timeout: owner.control.closed)
+    monkeypatch.setattr(candidate, "wait_failure", lambda _timeout: candidate.control.closed)
+    core = create(directory, backend)
+    try:
+        core.claim(owner)
+        with pytest.raises(SandboxError, match="writer"):
+            owner.read_frame()
+        assert owner.control.closed and owner.process_alive()
+        os.fstat(owner.pidfd)
+        wait_for(lambda: core._cleanup_verified)
+        with pytest.raises(SandboxError, match="another live process"):
+            core.claim(candidate)
+    finally:
+        core.close()
+        candidate.close()
+        os.close(owner_writer)
+        os.close(candidate_writer)
+
+
 @pytest.mark.skipif(not os.sys.platform.startswith("linux"), reason="actual Linux peer UAPI required")
 def test_actual_local_kernel_peer_capabilities():
     """A local Linux probe does not attest LM-DEV or the sandbox/network boundary."""
