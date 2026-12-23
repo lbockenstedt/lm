@@ -54,7 +54,7 @@ def _certificate(tmp_path):
     return pem.decode(), str(cert_file), str(key_file)
 
 
-def _result(port, pem):
+def _result(port, pem, authorization_deadline):
     """Return a synthetic successful controller response."""
     return {
         "handle": "d" * 24, "env_id": ENV, "incarnation": INC,
@@ -62,7 +62,8 @@ def _result(port, pem):
         "endpoint": f"https://127.0.0.1:{port}", "connection_id": CONNECTION,
         "tls_certificate": pem,
         "tls_sha256": hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest(),
-        "protocol_version": 2, "lease_seconds": 300,
+        "protocol_version": 3, "lease_seconds": 60,
+        "authorization_deadline": authorization_deadline,
     }
 
 
@@ -83,7 +84,8 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
     control.bind(str(unix_path))
     control.listen()
     control.settimeout(3)
-    result = _result(tcp.getsockname()[1], pem)
+    authorization_deadline = time.monotonic() + 30
+    result = _result(tcp.getsockname()[1], pem, authorization_deadline)
     if change:
         change(result)
 
@@ -120,21 +122,24 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
     client = module.ControllerClient(unix_path, timeout=3)
     try:
         if change is None and fd_count == 1 and server_certificate is None:
-            connection, lease = client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 30)
+            connection, lease = client.connect(ENV, INC, 1, connection_id=CONNECTION,
+                                               authorization_deadline=authorization_deadline)
             assert connection == CONNECTION
             lease.stream.sendall(b"x")
             assert lease.stream.recv(1) == b"y"
             lease.close()
         else:
             with pytest.raises(module.ControllerUnavailable):
-                client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 30)
+                client.connect(ENV, INC, 1, connection_id=CONNECTION,
+                               authorization_deadline=authorization_deadline)
     finally:
         worker.join(5)
         temporary.cleanup()
     assert not worker.is_alive()
     assert not server_errors
     assert requests == [{"operation": "connect", "env_id": ENV, "incarnation": INC,
-                         "generation": 1, "protocol_version": 2}]
+                         "generation": 1, "protocol_version": 3, "connection_id": CONNECTION,
+                         "authorization_deadline": authorization_deadline}]
 
 
 def test_actual_fd_and_tls_round_trip(tmp_path, monkeypatch, certificate):
@@ -163,8 +168,10 @@ def test_untrusted_tls_certificate_is_rejected(tmp_path, monkeypatch, certificat
 @pytest.mark.parametrize("field,value", [
     ("env_id", "f" * 32), ("generation", 2), ("state", "failed"),
     ("endpoint", "https://example.test:443"), ("connection_id", "../bad"),
-    ("protocol_version", 1), ("protocol_version", True),
-    ("lease_seconds", 301), ("lease_seconds", True),
+    ("connection_id", "f" * 32),
+    ("protocol_version", 2), ("protocol_version", True),
+    ("lease_seconds", 61), ("lease_seconds", True),
+    ("authorization_deadline", 0), ("authorization_deadline", True),
 ])
 def test_invalid_result_is_rejected(tmp_path, monkeypatch, certificate, field, value):
     """No malformed, stale, or non-loopback controller record is accepted."""
@@ -266,13 +273,13 @@ def test_unbounded_timeout_is_rejected(timeout):
         module.ControllerClient(timeout=timeout)
 
 
-@pytest.mark.parametrize("deadline", [None, -1, 0, float("inf"), float("nan"), True])
+@pytest.mark.parametrize("deadline", [None, -1, 0, float("inf"), float("nan"), True, 10**400])
 def test_missing_or_invalid_authorization_deadline_denies_before_rpc(monkeypatch, deadline):
     """No connection is attempted without a finite unexpired trusted deadline."""
     client = module.ControllerClient()
     monkeypatch.setattr(client, "_rpc", lambda *_args, **_kwargs: pytest.fail("unexpected RPC"))
     with pytest.raises(module.ControllerUnavailable):
-        client.connect(ENV, INC, 1, authorization_deadline=deadline)
+        client.connect(ENV, INC, 1, connection_id=CONNECTION, authorization_deadline=deadline)
 
 
 def test_authorization_deadline_above_prototype_ceiling_is_denied(monkeypatch):
@@ -280,7 +287,16 @@ def test_authorization_deadline_above_prototype_ceiling_is_denied(monkeypatch):
     client = module.ControllerClient()
     monkeypatch.setattr(client, "_rpc", lambda *_args, **_kwargs: pytest.fail("unexpected RPC"))
     with pytest.raises(module.ControllerUnavailable):
-        client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 61)
+        client.connect(ENV, INC, 1, connection_id=CONNECTION, authorization_deadline=time.monotonic() + 61)
+
+
+@pytest.mark.parametrize("connection_id", [None, "", "A" * 32, "../bad", "d" * 33])
+def test_missing_or_invalid_connection_id_denies_before_rpc(monkeypatch, connection_id):
+    """Only a manager-minted ID can be bound to the controller request."""
+    client = module.ControllerClient()
+    monkeypatch.setattr(client, "_rpc", lambda *_args, **_kwargs: pytest.fail("unexpected RPC"))
+    with pytest.raises(module.ControllerUnavailable):
+        client.connect(ENV, INC, 1, connection_id=connection_id, authorization_deadline=time.monotonic() + 30)
 
 
 def test_wrong_peer_and_path_are_rejected(monkeypatch):

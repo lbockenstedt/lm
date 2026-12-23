@@ -26,7 +26,8 @@ _IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
 _PIN = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _ENDPOINT = re.compile(r"https://127\.0\.0\.1:([1-9][0-9]{0,4})\Z", re.ASCII)
 _BASE = {"handle", "env_id", "incarnation", "generation", "state", "image", "endpoint"}
-_EXTRA = {"connection_id", "tls_certificate", "tls_sha256", "protocol_version", "lease_seconds"}
+_EXTRA = {"connection_id", "tls_certificate", "tls_sha256", "protocol_version",
+          "lease_seconds", "authorization_deadline"}
 _MAX_RESPONSE = 16384
 
 
@@ -136,7 +137,17 @@ def _valid_identity(env_id, incarnation, generation):
     )
 
 
-def _valid_result(result, env_id, incarnation, generation, connect):
+def _finite_number(value):
+    """Reject booleans, non-numbers and unrepresentable or nonfinite values."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_result(result, env_id, incarnation, generation, connect, connection_id=None, authorization_deadline=None):
     """Check exact controller response schema and the requested fence."""
     if not isinstance(result, dict) or set(result) != (_BASE | _EXTRA if connect else _BASE):
         return False
@@ -161,8 +172,11 @@ def _valid_result(result, env_id, incarnation, generation, connect):
         return (
             state == "running" and isinstance(result["connection_id"], str)
             and _ID.fullmatch(result["connection_id"]) is not None
-            and type(result["protocol_version"]) is int and result["protocol_version"] == 2
-            and type(result["lease_seconds"]) is int and result["lease_seconds"] == 300
+            and result["connection_id"] == connection_id
+            and type(result["protocol_version"]) is int and result["protocol_version"] == 3
+            and type(result["lease_seconds"]) is int and result["lease_seconds"] == 60
+            and _finite_number(result["authorization_deadline"])
+            and result["authorization_deadline"] == authorization_deadline
             and isinstance(result["tls_certificate"], str)
             and isinstance(result["tls_sha256"], str)
             and _PIN.fullmatch(result["tls_sha256"]) is not None
@@ -315,7 +329,7 @@ class ControllerClient:
             for descriptor in descriptors:
                 os.close(descriptor)
 
-    def connect(self, env_id, incarnation, generation, *, authorization_deadline=None):
+    def connect(self, env_id, incarnation, generation, *, connection_id=None, authorization_deadline=None):
         """Acquire a supervised TLS lease, without granting user access.
 
         The deadline must come from a trusted same-host authorization decision.
@@ -325,9 +339,9 @@ class ControllerClient:
         started = time.monotonic()
         if (
             not _valid_identity(env_id, incarnation, generation)
-            or isinstance(authorization_deadline, bool)
-            or not isinstance(authorization_deadline, (int, float))
-            or not math.isfinite(authorization_deadline)
+            or not isinstance(connection_id, str)
+            or _ID.fullmatch(connection_id) is None
+            or not _finite_number(authorization_deadline)
             or authorization_deadline <= started
             or authorization_deadline > started + 60
         ):
@@ -336,27 +350,19 @@ class ControllerClient:
         stream = None
         control = None
         lease = None
-        connection_id = None
         succeeded = False
         deadline = min(started + self.timeout, authorization_deadline)
         try:
             response, descriptors, control = self._rpc({
                 "operation": "connect", "env_id": env_id,
                 "incarnation": incarnation, "generation": generation,
-                "protocol_version": 2,
+                "protocol_version": 3, "connection_id": connection_id,
+                "authorization_deadline": authorization_deadline,
             }, deadline, keep_open=True)
             if not isinstance(response, dict) or set(response) != {"ok", "result"} or response["ok"] is not True:
                 raise ControllerUnavailable("Controller unavailable")
             result = response["result"]
-            if (
-                isinstance(result, dict) and result.get("env_id") == env_id
-                and result.get("incarnation") == incarnation
-                and type(result.get("generation")) is int and result["generation"] == generation
-                and isinstance(result.get("connection_id"), str)
-                and _ID.fullmatch(result["connection_id"])
-            ):
-                connection_id = result["connection_id"]
-            if not _valid_result(result, env_id, incarnation, generation, True):
+            if not _valid_result(result, env_id, incarnation, generation, True, connection_id, authorization_deadline):
                 raise ControllerUnavailable("Controller unavailable")
             if len(descriptors) != 1:
                 raise ControllerUnavailable("Controller unavailable")
