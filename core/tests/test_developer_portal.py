@@ -1,14 +1,17 @@
 """Security and contract tests for the isolated Developer portal router."""
 
+import subprocess
 import sys
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from developer.portal.authorization import PortalAuthorizationError, VerifiedEntraIdentity
+from developer.portal import routes
 from developer.portal.routes import create_router
 
 
@@ -178,7 +181,14 @@ def test_environment_api_stays_unavailable_without_private_manager():
         tenant_id=TENANT,
         developer_group_id=DEV_GROUP,
     ))
-    assert TestClient(app).get("/api/environments").status_code == 503
+    client = TestClient(app)
+    assert client.get("/api/environments").status_code == 503
+    response = client.post(
+        "/api/environments",
+        headers={"Idempotency-Key": "test-key-00000001"},
+        json={"mode": "new", "branch": "feature/new", "base_branch": "dev"},
+    )
+    assert response.status_code == 503
 
 
 def test_local_session_claims_or_client_actor_are_not_accepted():
@@ -224,6 +234,87 @@ def test_create_validates_fields_and_passes_server_resolved_identity():
     assert manager.request_args["mode"] == "new"
     assert manager.request_args["branch"] == "feature/portal"
     assert manager.request_args["permission"] == "create"
+
+
+@pytest.mark.parametrize("branch", ["feature/a+b@c;d", "@", "é" * 127 + "a"])
+def test_create_accepts_git_branches_up_to_255_utf8_bytes(branch):
+    """Valid Git branch and base names reach the manager with trusted identity."""
+    client, manager = _client(_identity())
+    response = client.post(
+        "/api/environments",
+        headers={
+            "x-requested-with": "DeveloperPortal",
+            "Idempotency-Key": "test-key-00000001",
+        },
+        json={"mode": "new", "branch": branch, "base_branch": branch},
+    )
+    assert response.status_code == 202
+    assert manager.request_args["branch"] == branch
+    assert manager.request_args["base_branch"] == branch
+    assert manager.request_args["actor"] == f"{TENANT}:{OWNER}"
+    assert manager.request_args["permission"] == "create"
+
+
+def test_existing_git_branch_can_be_requested_without_a_base():
+    """Existing mode passes its validated branch without creating a base ref."""
+    client, manager = _client(_identity())
+    response = client.post(
+        "/api/environments",
+        headers={
+            "x-requested-with": "DeveloperPortal",
+            "Idempotency-Key": "test-key-00000001",
+        },
+        json={"mode": "existing", "branch": "feature/a+b@c;d", "base_branch": None},
+    )
+    assert response.status_code == 202
+    assert manager.request_args["mode"] == "existing"
+    assert manager.request_args["base_branch"] is None
+
+
+@pytest.mark.parametrize("branch", [
+    "é" * 128, "a..b", "part.lock/name", ".hidden/name", "branch name",
+    "branch~1", "branch@{1}", "branch\\name", "-option", "@{-1}",
+])
+@pytest.mark.parametrize("field", ["branch", "base_branch"])
+def test_create_rejects_invalid_branch_and_base_ref(field, branch):
+    """Invalid or overlong UTF-8 refs never reach the manager."""
+    client, manager = _client(_identity())
+    payload = {"mode": "new", "branch": "feature/valid", "base_branch": "dev"}
+    payload[field] = branch
+    response = client.post(
+        "/api/environments",
+        headers={
+            "x-requested-with": "DeveloperPortal",
+            "Idempotency-Key": "test-key-00000001",
+        },
+        json=payload,
+    )
+    assert response.status_code == 400
+    assert manager.request_args is None
+
+
+@pytest.mark.parametrize("error", [
+    OSError("git unavailable"), subprocess.TimeoutExpired("git", 5),
+])
+def test_branch_validation_failure_is_explicit_and_never_reaches_manager(monkeypatch, error):
+    """Git execution failures return unavailable rather than an invalid-ref result."""
+    def fail_git(*args, **kwargs):
+        """Simulate an unavailable or stalled Git executable."""
+        raise error
+
+    monkeypatch.setattr(routes.subprocess, "run", fail_git)
+    client, manager = _client(_identity())
+    response = client.post(
+        "/api/environments",
+        headers={
+            "x-requested-with": "DeveloperPortal",
+            "Idempotency-Key": "test-key-00000001",
+        },
+        json={"mode": "new", "branch": "feature/valid", "base_branch": "dev"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Branch validation unavailable"
+    assert manager.request_args is None
 
 
 def test_invalid_branch_and_write_guard_are_rejected():

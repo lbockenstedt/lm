@@ -7,8 +7,10 @@ permissions, a local account, or an actor identity supplied by the browser.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import re
+import subprocess
 from typing import Any, Protocol
 
 from fastapi import APIRouter, HTTPException, Request
@@ -22,7 +24,6 @@ from .authorization import (
 
 
 _ENVIRONMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-_BRANCH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:-]{16,128}$")
 _REQUEST_FIELDS = {"mode", "branch", "base_branch"}
 
@@ -50,17 +51,24 @@ class DeveloperEnvironmentManager(Protocol):
 
 
 def _valid_branch(value: object) -> bool:
-    """Check a Git ref-like branch name before it reaches the manager."""
-    if not isinstance(value, str) or not value or len(value) > 128:
+    """Apply the manager's exact Git branch and UTF-8 length policy."""
+    if not isinstance(value, str) or not value:
         return False
-    if value.startswith("/") or value.endswith(("/", ".")) or ".." in value or "//" in value:
+    try:
+        if len(value.encode("utf-8")) > 255:
+            return False
+    except UnicodeEncodeError:
         return False
-    if "@{" in value or value.endswith(".lock"):
+    if value.startswith(("-", "@{")):
         return False
-    return all(
-        _BRANCH_COMPONENT_RE.fullmatch(part) and not part.startswith(".")
-        for part in value.split("/")
-    )
+    try:
+        result = subprocess.run(
+            ["git", "check-ref-format", "--branch", value],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("Unable to validate branch name") from exc
+    return result.returncode == 0 and result.stdout.rstrip("\n") == value
 
 
 def _public_environment(
@@ -209,15 +217,19 @@ def create_router(
         branch = data["branch"]
         base_branch = data["base_branch"]
         idempotency_key = request.headers.get("idempotency-key", "")
-        if mode not in ("new", "existing") or not _valid_branch(branch):
+        if mode not in ("new", "existing"):
             raise HTTPException(status_code=400, detail="Invalid mode or branch")
-        if mode == "new":
-            if not _valid_branch(base_branch):
-                raise HTTPException(status_code=400, detail="A valid base branch is required")
-        elif base_branch is not None:
+        if mode == "existing" and base_branch is not None:
             raise HTTPException(status_code=400, detail="Existing branches must not specify a base")
         if not _IDEMPOTENCY_RE.fullmatch(idempotency_key):
             raise HTTPException(status_code=400, detail="Invalid idempotency key")
+        try:
+            if not await asyncio.to_thread(_valid_branch, branch):
+                raise HTTPException(status_code=400, detail="Invalid mode or branch")
+            if mode == "new" and not await asyncio.to_thread(_valid_branch, base_branch):
+                raise HTTPException(status_code=400, detail="A valid base branch is required")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Branch validation unavailable") from exc
         try:
             availability = await manager.list_environments(
                 actor=identity.actor,
