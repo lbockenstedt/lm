@@ -20,6 +20,13 @@ from dev_environment_store import (
 AB_OWNER = "10000000-0000-0000-0000-000000000001:20000000-0000-0000-0000-000000000002"
 
 
+def _claim_ab(store, record):
+    attempt = record["branch_creation"]
+    return store.claim_ab_branch_dispatch(
+        record["id"], str(uuid.UUID(hex=attempt["id"])), AB_OWNER, attempt["intent"],
+        record["generation"], record["observation_version"])
+
+
 def test_ab_branch_intent_is_durable_actor_bound_and_cannot_use_legacy_finish(tmp_path):
     store = DevelopmentEnvironmentStore(tmp_path)
     record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
@@ -35,6 +42,9 @@ def test_ab_branch_intent_is_durable_actor_bound_and_cannot_use_legacy_finish(tm
         store.finish_branch_creation(record["id"], attempt["id"], "created", created_sha="a" * 40)
     with pytest.raises(BranchCreationConflict):
         store.finish_ab_branch_creation(record["id"], operation, expected | {"actor": "other"}, "created")
+    with pytest.raises(BranchCreationConflict):
+        store.finish_ab_branch_creation(record["id"], operation, expected, "created")
+    _claim_ab(store, record)
     result = store.finish_ab_branch_creation(record["id"], operation, expected, "created")
     assert result["branch_creation"]["state"] == "created"
     assert store.finish_ab_branch_creation(record["id"], operation, expected, "created") == result
@@ -46,10 +56,11 @@ def test_ab_non_success_never_becomes_created_or_retries(tmp_path, status):
     record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
     record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
     attempt = record["branch_creation"]
+    record = _claim_ab(store, record)
     result = store.finish_ab_branch_creation(
         record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], status)
     assert result["branch_creation"]["state"] == {
-        "pending": "started", "writing": "started", "unknown": "unknown",
+        "pending": "dispatching", "writing": "dispatching", "unknown": "unknown",
         "conflict": "rejected", "failed": "rejected",
     }[status]
     with pytest.raises(BranchCreationConflict):
@@ -66,10 +77,11 @@ def test_ab_result_must_match_each_immutable_intent_field(tmp_path, field):
     record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
     record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
     attempt = record["branch_creation"]
+    _claim_ab(store, record)
     with pytest.raises(BranchCreationConflict):
         store.finish_ab_branch_creation(
             record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"] | {field: "wrong"}, "created")
-    assert store.get(record["id"])["branch_creation"]["state"] == "started"
+    assert store.get(record["id"])["branch_creation"]["state"] == "dispatching"
 
 
 def test_ab_result_does_not_reverse_a_concurrent_stop(tmp_path):
@@ -77,6 +89,7 @@ def test_ab_result_does_not_reverse_a_concurrent_stop(tmp_path):
     record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
     record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
     attempt = record["branch_creation"]
+    _claim_ab(store, record)
     store.set_desired(record["id"], "stopped", AB_OWNER)
     result = store.finish_ab_branch_creation(
         record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], "created")
@@ -103,11 +116,14 @@ def test_concurrent_ab_attempts_leave_one_durable_intent(tmp_path):
     assert store.get(record["id"])["branch_creation"]["state"] == "started"
 
 
-def test_restart_recovery_holds_unconfirmed_ab_attempt_without_replay(tmp_path):
+@pytest.mark.parametrize("claimed", [False, True])
+def test_restart_recovery_holds_unconfirmed_ab_attempt_without_replay(tmp_path, claimed):
     store = DevelopmentEnvironmentStore(tmp_path)
     record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
     record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
     attempt = record["branch_creation"]
+    if claimed:
+        record = _claim_ab(store, record)
     recovered = DevelopmentEnvironmentStore(tmp_path)
     assert recovered.recover_ab_branch_creations() == 1
     result = recovered.get(record["id"])
@@ -120,6 +136,37 @@ def test_restart_recovery_holds_unconfirmed_ab_attempt_without_replay(tmp_path):
     with pytest.raises(BranchCreationConflict):
         recovered.begin_ab_branch_creation(
             record["id"], 1, result["observation_version"], "owner/repo", "a" * 40)
+
+
+def test_only_one_concurrent_dispatch_can_claim_the_intent(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+
+    def claim(_):
+        try:
+            return _claim_ab(DevelopmentEnvironmentStore(tmp_path), record)
+        except (BranchCreationConflict, ObservationConflict):
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(claim, range(4)))
+    assert sum(result is not None for result in results) == 1
+    assert store.get(record["id"])["branch_creation"]["state"] == "dispatching"
+
+
+def test_dispatch_claim_rejects_wrong_actor_and_stale_stop(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    with pytest.raises(BranchCreationConflict):
+        store.claim_ab_branch_dispatch(
+            record["id"], str(uuid.UUID(hex=attempt["id"])), "wrong", attempt["intent"],
+            record["generation"], record["observation_version"])
+    store.set_desired(record["id"], "stopped", AB_OWNER)
+    with pytest.raises(ObservationConflict):
+        _claim_ab(store, record)
 
 
 def test_ab_intent_rejects_stale_request_wrong_base_and_noncanonical_owner(tmp_path):

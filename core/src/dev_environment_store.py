@@ -280,6 +280,40 @@ class DevelopmentEnvironmentStore:
             self._write(data)
             return self._public(record)
 
+    def claim_ab_branch_dispatch(self, environment_id, operation_id, actor, intent,
+                                 expected_generation, expected_version):
+        """Claim one authorized dispatch under the manager's durable lock."""
+        try:
+            parsed = uuid.UUID(operation_id)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid AppBuilder operation") from None
+        if (str(parsed) != operation_id or not isinstance(actor, str) or not isinstance(intent, dict)
+                or type(expected_generation) is not int or expected_generation < 1
+                or type(expected_version) is not int or expected_version < 0):
+            raise ValueError("Invalid AppBuilder dispatch")
+        with self._locked():
+            data = self._read()
+            record = data["environments"].get(environment_id)
+            if record is None:
+                raise KeyError(environment_id)
+            attempt = record.get("branch_creation")
+            if (type(record.get("generation")) is not int
+                    or type(record.get("observation_version")) is not int
+                    or record["generation"] != expected_generation
+                    or record["observation_version"] != expected_version):
+                raise ObservationConflict("Observation is stale")
+            if (record.get("desired") != "running" or record.get("owner") != actor
+                    or not isinstance(attempt, dict) or attempt.get("backend") != "appbuilder"
+                    or attempt.get("id") != parsed.hex or attempt.get("intent") != intent
+                    or attempt.get("generation") != expected_generation):
+                raise BranchCreationConflict("AppBuilder dispatch does not match the stored intent")
+            if attempt.get("state") != "started":
+                raise BranchCreationConflict("AppBuilder dispatch already claimed")
+            attempt["state"] = "dispatching"
+            record.update(observation_version=expected_version + 1, updated_at=time.time())
+            self._write(data)
+            return self._public(record)
+
     def finish_ab_branch_creation(self, environment_id, operation_id, intent, status):
         """Record a verified AB result; IPC authentication belongs to the caller."""
         try:
@@ -302,14 +336,14 @@ class DevelopmentEnvironmentStore:
             if type(version) is not int or version < 0:
                 raise ValueError("Invalid stored observation version")
             if status in ("pending", "writing"):
-                if attempt.get("state") != "started":
+                if attempt.get("state") != "dispatching":
                     raise BranchCreationConflict("Branch creation outcome already recorded")
                 return self._public(record)
             outcome = {"created": "created", "conflict": "rejected",
                        "failed": "rejected", "unknown": "unknown"}[status]
             if attempt.get("state") == outcome:
                 return self._public(record)
-            if attempt.get("state") != "started":
+            if attempt.get("state") != "dispatching":
                 raise BranchCreationConflict("Branch creation outcome already recorded")
             attempt["state"] = outcome
             record.update(observation_version=version + 1, updated_at=time.time())
@@ -324,7 +358,7 @@ class DevelopmentEnvironmentStore:
             for record in data["environments"].values():
                 attempt = record.get("branch_creation")
                 if (isinstance(attempt, dict) and attempt.get("backend") == "appbuilder"
-                        and attempt.get("state") == "started"):
+                        and attempt.get("state") in ("started", "dispatching")):
                     version = record.get("observation_version")
                     if type(version) is not int or version < 0:
                         raise ValueError("Invalid stored observation version")

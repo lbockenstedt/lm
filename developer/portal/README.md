@@ -15,7 +15,8 @@ original intent, and never retries ambiguous writes. It is not connected to
 the manager, browser or AppBuilder service; PR creation remains disabled.
 The manager's unconnected AB branch journal stores the exact repository,
 branch, base SHA, generation and owner-bound intent before a single attempt.
-An unknown outcome is held rather than automatically retried or adopted.
+An atomic one-shot dispatch claim prevents concurrent calls from reusing that
+intent. An unknown outcome is held rather than automatically retried or adopted.
 Before accepting work after a restart, the future manager must exclusively own
 the store and call `recover_ab_branch_creations`; unfinished attempts become
 unknown. Recovery is not wired into the bootstrap service.
