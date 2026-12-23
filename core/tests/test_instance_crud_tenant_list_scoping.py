@@ -301,6 +301,23 @@ def test_shared_set_cannot_refer_to_private_vault_bucket():
         hub.state.system_state["global_config"]["nw_scan_credentials"][0])
 
 
+def test_admin_can_repair_invalid_shared_binding_without_granting_scan_use(monkeypatch):
+    """A revoked shared binding remains editable, but never selectable or usable."""
+    monkeypatch.setattr(nw.access, "_SHARED_TENANT_ID", "public")
+    monkeypatch.setattr(nw.access, "shared_tenant_id", lambda: "public")
+    c, hub = _build()
+    ref = {"bucket": "shared", "name": "old-login"}
+    record = {"id": "repair", "tenant_id": "public", "vault_credential": ref,
+              "password": "invalid-binding-canary"}
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [record]
+    legacy = c.get("/setup/nw-scan-credentials?tenant=public")
+    public = c.get("/api/nw/scan-credentials?tenant=public")
+    assert legacy.json()["instances"][0]["vault_credential"] == ref
+    assert _ids(public) == []
+    assert not nw._scan_credential_binding_allowed(record)
+    assert "canary" not in legacy.text + public.text
+
+
 def test_public_scan_credential_alias_requires_network_access():
     """The tenant-usable API alias is not an unrestricted credential directory."""
     c, hub = _build(is_admin=False, own_tenants=["tenant-admin"])

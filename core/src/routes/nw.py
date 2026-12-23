@@ -4810,7 +4810,9 @@ def register(app, hub, ctx):
                 except ValueError:
                     vault_error = vault_error or "Shared scan credentials are unavailable; contact a Global Admin"
                 instances = [row for row in instances if isinstance(row, dict)
-                             and _scan_credential_binding_allowed(row)]
+                             and ((request.url.path != "/api/nw/scan-credentials"
+                                   and _is_admin(sess))
+                                  or _scan_credential_binding_allowed(row))]
             # Each row also carries ``tenant_key`` (Managed Devices groups by it).
             instances = access.with_tenant_keys(instances)
             if present:
