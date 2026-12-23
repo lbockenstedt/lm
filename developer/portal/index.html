@@ -27,10 +27,13 @@
     </section>
     <section class="panel" id="enrollment" hidden aria-labelledby="enrollment-title">
       <h2 id="enrollment-title">Set the first administrator password</h2>
-      <p>A private, non-logging proof-delivery path is required. The proof expires after 15 minutes.</p>
-      <form id="enrollment-form">
-        <label for="proof">One-time enrollment proof</label>
-        <input id="proof" name="proof" type="password" required autocomplete="off">
+      <p id="enrollment-instructions">Initial setup is unavailable until private access and administrator approval are verified. Do not enter a proof or password.</p>
+      <p id="browser-fingerprint-container" hidden>Fingerprint to approve: <code id="browser-fingerprint"></code></p>
+      <form id="enrollment-form" hidden>
+        <div id="operator-proof">
+          <label for="proof">One-time enrollment proof</label>
+          <input id="proof" name="proof" type="password" required autocomplete="off">
+        </div>
         <label for="first-password">New password</label>
         <input id="first-password" name="password" type="password" minlength="14" maxlength="128" required autocomplete="new-password">
         <label for="confirm-password">Confirm password</label>
