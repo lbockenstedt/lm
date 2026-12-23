@@ -104,9 +104,9 @@ logout) and its cause: an HTTP status, an exception type, or the staging script'
 own reason. Response bodies and exception messages are left out because they can
 contain credentials.
 
-The `Royal PowerShell` workflow runs the synthetic document tests on Linux with a
+The `Royal PowerShell` workflow runs the synthetic document tests on macOS with a
 pinned RoyalDocument module when the sync scripts or their tests change, and
-fails if they are skipped. It does not test Windows, a Royal Server or its document
+fails if they are skipped. It does not test Linux, Windows, a Royal Server or its document
 store.
 
 **Not production-ready:** record reuse and active-session transfer fencing are

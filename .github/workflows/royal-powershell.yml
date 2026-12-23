@@ -31,7 +31,8 @@ concurrency:
 
 jobs:
   document-sync:
-    runs-on: ubuntu-latest
+    # Not Linux: there, New-RoyalStore needs an AppDocPath the scripts do not pass.
+    runs-on: macos-latest
     timeout-minutes: 15
     env:
       MODULE_VERSION: 7.3.50415.0
@@ -47,7 +48,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/royal.nupkg" \
             "https://www.powershellgallery.com/api/v2/package/RoyalDocument.PowerShell/$MODULE_VERSION"
-          echo "$MODULE_SHA256  $RUNNER_TEMP/royal.nupkg" | sha256sum --check
+          echo "$MODULE_SHA256  $RUNNER_TEMP/royal.nupkg" | shasum -a 256 --check
           mkdir -p "$RUNNER_TEMP/psmodules/RoyalDocument.PowerShell"
           unzip -q "$RUNNER_TEMP/royal.nupkg" \
             -d "$RUNNER_TEMP/psmodules/RoyalDocument.PowerShell/$MODULE_VERSION"
