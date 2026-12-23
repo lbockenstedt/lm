@@ -1,8 +1,9 @@
 :root {
   color-scheme: light;
-  --green: #01a982;
-  --green-dark: #007f62;
-  --ink: #1f2937;
+  --green: #068667;
+  --green-dark: #006750;
+  --brand: #01a982;
+  --ink: #263040;
   --muted: #64748b;
   --line: #d7dee5;
   --surface: #fff;
@@ -17,7 +18,7 @@ body {
   min-height: 100vh;
   background: var(--canvas);
   color: var(--ink);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 16px/1.5 "HPE Graphik", Arial, sans-serif;
 }
 
 .topbar {
@@ -26,8 +27,9 @@ body {
   gap: 1rem;
   min-height: 5.5rem;
   padding: 1rem max(1.25rem, calc((100vw - 70rem) / 2));
-  background: var(--surface);
-  border-bottom: 3px solid var(--green);
+  background: var(--ink);
+  color: white;
+  border-bottom: 3px solid var(--brand);
 }
 
 .brand-mark {
@@ -44,7 +46,7 @@ body {
 h1, h2, p { margin-top: 0; }
 h1 { margin-bottom: 0; font-size: 1.25rem; }
 h2 { font-size: 1.15rem; }
-.eyebrow { margin-bottom: .15rem; color: var(--muted); font-size: .75rem; text-transform: uppercase; }
+.eyebrow { margin-bottom: .15rem; color: #cbd5e1; font-size: .75rem; }
 .sign-in { margin-left: auto; color: var(--green-dark); font-weight: 650; }
 
 main { width: min(70rem, calc(100% - 2rem)); margin: 2rem auto; }
@@ -61,11 +63,13 @@ main { width: min(70rem, calc(100% - 2rem)); margin: 2rem auto; }
 }
 
 form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; max-width: 34rem; }
+fieldset { display: grid; gap: .55rem; padding: 0; margin: 0; border: 0; }
+.form-actions { display: flex; justify-content: flex-end; }
 label { margin-top: .25rem; font-weight: 650; }
 input, select, textarea, button {
   min-height: 2.65rem;
   border: 1px solid #94a3b8;
-  border-radius: .4rem;
+  border-radius: .5rem;
   font: inherit;
 }
 input, select, textarea { padding: .45rem .65rem; background: white; color: var(--ink); }
@@ -74,15 +78,17 @@ button {
   margin-top: .65rem;
   padding: .45rem 1rem;
   border: 0;
+  border-radius: 9999px;
   background: var(--green);
   color: white;
   cursor: pointer;
   font-weight: 700;
 }
 button:hover { background: var(--green-dark); }
-button:disabled { cursor: wait; opacity: .65; }
-button.secondary { margin: 0; border: 1px solid var(--green-dark); background: white; color: var(--green-dark); }
+button:disabled, fieldset:disabled button { cursor: not-allowed; background: #e2e8f0; color: #475569; }
+button.secondary { margin: 0 0 0 auto; border: 1px solid white; background: transparent; color: white; }
 button.danger { background: var(--danger); }
+:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 .section-heading h2 { margin: 0; }
 .muted { color: var(--muted); }

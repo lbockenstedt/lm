@@ -48,7 +48,7 @@ async function initialize() {
     const status = await api("/api/setup/status");
     if (status.setup_required) {
       document.querySelector("#enrollment").hidden = false;
-      showNotice("Use an enrollment proof issued from the VM console over SSH.");
+      showNotice("Use an enrollment proof issued from the trusted VM console.");
       return;
     }
     let session;
@@ -67,7 +67,7 @@ async function initialize() {
     document.querySelector("#azure-state").textContent = status.azure_config_saved
       ? "Configuration saved. Entra sign-in remains inactive until verified host integration."
       : "Save the nonsecret OIDC settings after provisioning the VM certificate and key.";
-    showNotice("Administrator setup session active through the loopback tunnel.");
+    showNotice("Private administrator setup session active.");
   } catch (error) {
     showNotice(error.message, true);
   }

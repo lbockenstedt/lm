@@ -18,11 +18,16 @@
     <button class="secondary" type="button" id="logout" hidden>Sign out</button>
   </header>
   <main>
-    <p class="lede">Configure secure administrator access and the Entra application used by this portal.</p>
+    <p class="lede">Sign in to manage development environments or configure the portal.</p>
     <p class="notice" id="notice" role="status" aria-live="polite">Checking secure access…</p>
+    <section class="panel" aria-labelledby="developer-title">
+      <h2 id="developer-title">Developer sign-in</h2>
+      <p class="muted">Microsoft sign-in is unavailable until the private Entra integration is verified.</p>
+      <button id="entra-login" type="button" disabled title="Entra integration is not active">Sign in with Microsoft</button>
+    </section>
     <section class="panel" id="enrollment" hidden aria-labelledby="enrollment-title">
       <h2 id="enrollment-title">Set the first administrator password</h2>
-      <p>Get a one-time enrollment proof from the VM operator console over SSH. It expires after 15 minutes.</p>
+      <p>Get a one-time enrollment proof from the trusted VM operator console. It expires after 15 minutes.</p>
       <form id="enrollment-form">
         <label for="proof">One-time enrollment proof</label>
         <input id="proof" name="proof" type="password" required autocomplete="off">
@@ -30,7 +35,7 @@
         <input id="first-password" name="password" type="password" minlength="14" maxlength="128" required autocomplete="new-password">
         <label for="confirm-password">Confirm password</label>
         <input id="confirm-password" name="password_confirm" type="password" minlength="14" maxlength="128" required autocomplete="new-password">
-        <button type="submit">Set password</button>
+        <div class="form-actions"><button type="submit">Set password</button></div>
       </form>
     </section>
     <section class="panel" id="login" hidden aria-labelledby="login-title">
@@ -38,13 +43,13 @@
       <form id="login-form">
         <label for="admin-password">Password</label>
         <input id="admin-password" name="password" type="password" required autocomplete="current-password">
-        <button type="submit">Sign in</button>
+        <div class="form-actions"><button type="submit">Sign in</button></div>
       </form>
     </section>
     <section id="admin-portal" hidden>
       <section class="panel" aria-labelledby="azure-title">
         <h2 id="azure-title">Azure / Entra application</h2>
-        <p class="muted">Enter nonsecret application and group IDs. Provision the private key and certificate on the VM over SSH; the portal never accepts key contents.</p>
+        <p class="muted">Enter nonsecret application and group IDs. Provision the private key and certificate on the VM through the trusted backend; the portal never accepts key contents.</p>
         <form id="azure-form">
           <label for="tenant-id">Entra tenant ID</label>
           <input id="tenant-id" name="tenant_id" autocomplete="off" required>
@@ -62,16 +67,35 @@
           <input id="key-path" name="key_path" autocomplete="off" required>
           <label for="cert-path">Operator-provisioned public certificate path</label>
           <input id="cert-path" name="cert_path" autocomplete="off" required>
-          <button type="submit">Save nonsecret configuration</button>
+          <div class="form-actions"><button type="submit">Save nonsecret configuration</button></div>
         </form>
         <p class="notice" id="azure-state">Entra sign-in is inactive until the host integration verifies this configuration.</p>
       </section>
-      <section class="panel" aria-labelledby="fleet-title">
-        <h2 id="fleet-title">Development environments</h2>
-        <p class="muted">Environment listing and provisioning stay unavailable until the private manager adapter and Entra authorization are integrated. No placeholder environments are shown.</p>
-      </section>
+    </section>
+    <section class="panel" aria-labelledby="fleet-title">
+      <h2 id="fleet-title">Development environments</h2>
+      <p class="muted">Environment listing and provisioning stay unavailable until the private manager adapter and Entra authorization are integrated. No placeholder environments are shown.</p>
+      <form aria-describedby="environment-unavailable">
+        <fieldset disabled>
+          <label for="environment-selection">Select an environment</label>
+          <select id="environment-selection"><option>Unavailable</option></select>
+          <div class="form-actions"><button id="connect-environment" type="button">Connect</button></div>
+          <h3>Create a development environment</h3>
+          <label for="branch-mode">Branch</label>
+          <select id="branch-mode">
+            <option>New branch</option>
+            <option>Existing branch</option>
+          </select>
+          <label for="branch-name">New branch name</label>
+          <input id="branch-name" autocomplete="off">
+          <label for="base-branch">Base branch</label>
+          <select id="base-branch"><option>Branch list unavailable</option></select>
+          <div class="form-actions"><button id="create-environment" type="button">Create environment</button></div>
+        </fieldset>
+      </form>
+      <p id="environment-unavailable" class="muted">Connection, branch selection, creation, feed status and pull requests are unavailable until their integrations are verified.</p>
     </section>
   </main>
-  <footer>Initial setup is restricted to an authenticated SSH tunnel on loopback. Azure configuration is saved, not activated.</footer>
+  <footer>Private setup only. Azure configuration is saved, not activated.</footer>
 </body>
 </html>

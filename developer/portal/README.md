@@ -5,8 +5,9 @@
 `setup_server.py` and `bootstrap.py` use only the Python 3.13 standard library.
 The setup server binds exclusively to `127.0.0.1`; do not bind it to a public
 address, proxy it from the internet, or expose the private operator socket. Keep
-the current private-network/AF_UNIX bootstrap service unchanged. Initial access
-is through an authenticated SSH tunnel:
+the current private-network/AF_UNIX bootstrap service unchanged. Follow the
+operator's current access policy; it may prohibit SSH. If SSH is explicitly
+permitted, an authenticated tunnel can be used:
 
 ```sh
 ssh -L 8765:127.0.0.1:8765 <operator>@<lm-dev-host>
@@ -85,4 +86,6 @@ neither an Entra token nor the setup password, cookie, or Azure key.
 Before that integration, there is no environment listing, request, stop, or
 delete action in this UI. Do not return sample environments or report an
 environment as provisioned unless a future manager adapter confirms durable
-acceptance and observed runtime state.
+acceptance and observed runtime state. The visible sign-in, selection and
+creation controls remain disabled until trusted authentication, branch-list
+and manager contracts are connected and verified.
