@@ -91,6 +91,10 @@ active stream closure. Its local unhealthy signal is not a revocation channel;
 future integrations must supervise the authority and close streams on failure.
 It must not be used as an integration boundary yet.
 
+The disabled offline decision binder depends on the manager's matching
+`developer/authority_channel.py` types. It provides no transport, execution
+authorization, revocation acknowledgment, or evidence of remote containment.
+
 The unmounted browser-session prototype keeps opaque browser and CSRF proofs
 separate from server-held LM tokens. Rotation accepts an already-acquired LM
 token and revokes the old local session; it does not implement OAuth refresh.

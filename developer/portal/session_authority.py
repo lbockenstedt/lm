@@ -373,6 +373,20 @@ class SessionAuthority:
         """Use the authority's loop-bound, drift-checked clock for session consumers."""
         return self._now()
 
+    def assert_current_decision(self, decision: StreamDecision) -> None:
+        """Reject a superseded, expired or locally revoked decision without awaiting."""
+        wall, monotonic = self._now()
+        if type(decision) is not StreamDecision or self._leases.get(decision.lease_id) is not decision:
+            raise SessionDenied("Lease unavailable")
+        session = self._active(decision.session_ref, wall, monotonic)
+        if (
+            decision.authority_epoch != self._epoch
+            or decision.session_epoch != session.session_epoch
+            or wall >= decision.expires_at
+            or monotonic >= decision.expires_monotonic
+        ):
+            raise SessionDenied("Lease unavailable")
+
     async def _issue(
         self, session_ref: str, fence: ResourceFence, connection_id: str,
         previous: StreamDecision | None,
