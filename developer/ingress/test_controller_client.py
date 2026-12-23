@@ -229,6 +229,24 @@ def test_extra_ancillary_closes_received_rights():
         peer.close()
 
 
+def test_fragmented_response_cannot_extend_total_deadline(monkeypatch):
+    """Bytes arriving before each socket timeout cannot extend the whole RPC."""
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+
+    class Trickle:
+        def settimeout(self, value):
+            assert value <= 1
+
+        def recvmsg(self, *_):
+            clock[0] += 0.3
+            return b"x", [], 0, None
+
+    with pytest.raises(TimeoutError):
+        module._receive(Trickle(), deadline=1)
+    assert clock[0] == pytest.approx(1.2)
+
+
 def test_peer_uid_is_checked(monkeypatch):
     """Simulate Linux peer credentials when tests run on another OS."""
     monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)

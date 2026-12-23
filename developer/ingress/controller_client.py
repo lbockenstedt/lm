@@ -12,6 +12,7 @@ import socket
 import ssl
 import stat
 import struct
+import time
 from pathlib import Path
 
 
@@ -63,13 +64,23 @@ def _verify_peer(control):
         raise ControllerUnavailable("Controller unavailable")
 
 
-def _receive(control):
+def _remaining(deadline):
+    """Return remaining monotonic time or fail once the total deadline expires."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Controller deadline expired")
+    return remaining
+
+
+def _receive(control, deadline=None):
     """Read one bounded response and own every received descriptor."""
     data = bytearray()
     descriptors = []
     control_messages = 0
     try:
         while True:
+            if deadline is not None:
+                control.settimeout(_remaining(deadline))
             chunk, ancdata, flags, _ = control.recvmsg(
                 _MAX_RESPONSE + 1 - len(data),
                 socket.CMSG_SPACE(16 * array.array("i").itemsize),
@@ -90,6 +101,8 @@ def _receive(control):
                 raise ControllerUnavailable("Controller unavailable")
             if flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
                 raise ControllerUnavailable("Controller unavailable")
+            if deadline is not None:
+                _remaining(deadline)
             data.extend(chunk)
             if len(data) > _MAX_RESPONSE:
                 raise ControllerUnavailable("Controller unavailable")
@@ -160,20 +173,21 @@ class ControllerClient:
         self.path = Path(path)
         self.timeout = timeout
 
-    def _rpc(self, request):
+    def _rpc(self, request, deadline):
         """Authenticate the controller and receive one bounded response."""
         uid = os.geteuid()
         if uid in (0, 65532):
             raise ControllerUnavailable("Controller unavailable")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
-            control.settimeout(self.timeout)
+            control.settimeout(_remaining(deadline))
             before = _verify_path(self.path, uid)
             control.connect(str(self.path))
             _verify_peer(control)
             if _verify_path(self.path, uid) != before:
                 raise ControllerUnavailable("Controller unavailable")
+            control.settimeout(_remaining(deadline))
             control.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
-            return _receive(control)
+            return _receive(control, deadline)
 
     def release(self, env_id, incarnation, generation, connection_id):
         """Ask the controller to revoke a previously acquired connection."""
@@ -184,7 +198,7 @@ class ControllerClient:
             response, descriptors = self._rpc({
                 "operation": "release", "env_id": env_id, "incarnation": incarnation,
                 "generation": generation, "connection_id": connection_id,
-            })
+            }, time.monotonic() + self.timeout)
             if descriptors or not isinstance(response, dict) or set(response) != {"ok", "result"} or response["ok"] is not True:
                 raise ControllerUnavailable("Controller unavailable")
             if not _valid_result(response["result"], env_id, incarnation, generation, False):
@@ -207,11 +221,12 @@ class ControllerClient:
         stream = None
         connection_id = None
         succeeded = False
+        deadline = time.monotonic() + self.timeout
         try:
             response, descriptors = self._rpc({
                 "operation": "connect", "env_id": env_id,
                 "incarnation": incarnation, "generation": generation,
-            })
+            }, deadline)
             if not isinstance(response, dict) or set(response) != {"ok", "result"} or response["ok"] is not True:
                 raise ControllerUnavailable("Controller unavailable")
             result = response["result"]
@@ -229,7 +244,7 @@ class ControllerClient:
                 raise ControllerUnavailable("Controller unavailable")
             stream = socket.socket(fileno=descriptors[-1])
             descriptors.pop()
-            stream.settimeout(self.timeout)
+            stream.settimeout(_remaining(deadline))
             endpoint = _ENDPOINT.fullmatch(result["endpoint"])
             if stream.family != socket.AF_INET or stream.type & socket.SOCK_STREAM != socket.SOCK_STREAM or stream.getpeername() != ("127.0.0.1", int(endpoint.group(1))):
                 raise ControllerUnavailable("Controller unavailable")
@@ -238,9 +253,11 @@ class ControllerClient:
                 raise ControllerUnavailable("Controller unavailable")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_verify_locations(cadata=result["tls_certificate"])
+            stream.settimeout(_remaining(deadline))
             stream = context.wrap_socket(stream, server_hostname="127.0.0.1")
             if not hmac.compare_digest(hashlib.sha256(stream.getpeercert(binary_form=True)).hexdigest(), result["tls_sha256"]):
                 raise ControllerUnavailable("Controller unavailable")
+            _remaining(deadline)
             owned = stream
             stream = None
             succeeded = True
