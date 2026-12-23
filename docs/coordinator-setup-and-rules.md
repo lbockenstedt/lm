@@ -34,7 +34,6 @@ bash ~/vscode/ab/setup/coordinator_env/setup_coordinator.sh
 # 3. Pull required Ollama models
 ollama pull gemma2:9b        # Tier 1 Scout
 ollama pull qwen2.5:32b      # Tier 2 Coding (or qwen3.5:35b-coding)
-ollama pull deepseek-r1:70b  # Tier 3 Frontier Reasoning
 
 # 4. Verify environment
 python3 ~/.gemini/config/registry/router.py status

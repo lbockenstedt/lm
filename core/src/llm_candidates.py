@@ -20,16 +20,6 @@ CANDIDATES = {
         "options": {"num_ctx": 65536, "num_predict": 8192, "temperature": 0.6, "top_p": 0.95,
                     "top_k": 20, "repeat_penalty": 1.0},
     },
-    "deepseek-r1-70b": {
-        "min_ram_bytes": 64 * 2**30,
-        "label": "DeepSeek R1 70B — reasoning and deep review",
-        "model": "deepseek-r1:70b",
-        "digest": "d37b54d01a76512a5adbaa9da4ee1c00833bf2dfefb0d4cc54351ba529e0f4da",
-        # AGY-era working baseline (Modelfile.deepseek-r1-70b): num_ctx 32768, temp 0.1,
-        # top_k 40, repeat_penalty 1.1. review_deep prompts measure ~22.8k tokens, which fit.
-        "options": {"num_ctx": 32768, "num_predict": 4096, "temperature": 0.1, "top_p": 0.95,
-                    "top_k": 40, "repeat_penalty": 1.1},
-    },
 }
 
 
@@ -42,9 +32,9 @@ DEFAULT_TASK_MODELS = {
     "pr_summary": ["gemma4-12b", "qwen4-coding"],  # submitted by LlmPool.ab_pr_summary
     "coding": ["qwen4-coding"],  # qwen4:35b-a3b is the best performer (26.44s avg, 100% success)
     "scout": ["qwen4-coding"],  # qwen4 replaces qwen3.8 for scouting
-    "reasoning": ["deepseek-r1-70b", "qwen4-coding"],
+    "reasoning": ["qwen4-coding"],
     "review": ["qwen4-coding"],  # review pass 1: Qwen 4 (reliable, detailed)
-    "review_deep": ["deepseek-r1-70b"],  # review pass 2: DeepSeek (third-party cross-check)
+    "review_deep": ["qwen4-coding"],  # review pass 2: Qwen 4 (zero-cost cross-check; deepseek removed 2026-12-23)
     "orchestrator": ["qwen4-coding"],  # coordinator work: triage, diagnose, dispatch decisions
 }
 
