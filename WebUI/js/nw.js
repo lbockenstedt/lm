@@ -462,7 +462,7 @@ function _renderNwOverview(devices, counts) {
 // discovery scans on THIS tenant's NW spoke(s), plus per-tenant poll jitter/caps
 // and a recurring scan schedule. All state is read/written via
 // /api/nw/tenant-config (tenant-scoped; never clobbers the global admin config);
-// scans run via /setup/nw-scan/run (also tenant-scoped). Poll knobs left on
+// scans run via /api/nw/scan (also tenant-scoped). Poll knobs left on
 // "Inherit global" clear the tenant override so the admin default applies.
 const _NW_JITTER_OPTS = [['', 'Inherit global'], ['0', 'Off'], ['0.05', '±5%'],
     ['0.15', '±15%'], ['0.3', '±30%'], ['0.5', '±50%']];
@@ -1491,7 +1491,7 @@ async function _renderNwScanTab() {
             setupFetch(`/api/nw/tenant-config${tenantQs}`),
             // Same tenant scope as the config — otherwise an admin sees every
             // tenant's credential sets listed under whichever tenant is selected.
-            setupFetch(`/setup/nw-scan-credentials${tenantQs}`),
+            setupFetch(`/api/nw/scan-credentials${tenantQs}`),
         ]);
         if (!cfgR.ok) throw new Error(`Configuration unavailable (${cfgR.status})`);
         cfg = await cfgR.json();
@@ -1534,7 +1534,7 @@ async function _renderNwScanTab() {
     const spokeRows = nwSpokes.length
         ? `<select id="nwt-spoke" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-green-500">
              ${nwSpokes.map(s => `<option value="${escapeHtml(s.spoke_id)}" ${String(scan.spoke_id || '') === s.spoke_id ? 'selected' : ''} ${s.connected ? '' : 'disabled'}>
-               ${escapeHtml(s.name)} — ${s.scope === 'shared' ? 'shared' : 'your tenant'}${s.connected ? '' : ' (offline)'}
+               ${escapeHtml(`${s.name && s.name !== s.spoke_id ? s.name : 'Unnamed agent'} — ${s.scope === 'shared' ? 'shared' : 'your tenant'}${s.connected ? '' : ' (offline)'}`.toUpperCase())}
              </option>`).join('')}
            </select>`
         : `<p class="text-xs text-amber-600 italic">No Network Devices agent is deployed in this tenant, and no shared agent is available. Deploy the nw module to scan.</p>`;
@@ -1556,7 +1556,7 @@ async function _renderNwScanTab() {
         <div class="mb-4">
           <p class="${lblCls}">Scan Credential Sets</p>
           <div id="nwt-creds" class="space-y-1.5">${credRows}</div>
-          ${vaultError ? '<p class="text-xs text-red-600 mt-1">No vault login is offered; saved ones are kept, though not shown. A scan is refused while a vault login is saved, or when no set is ticked and none is saved: <span id="nwt-vault-error"></span></p>' : ''}
+          ${vaultError ? '<p class="text-xs text-red-600 mt-1">Some vault logins cannot be offered; saved ones are kept, though not shown. A scan that needs them is refused: <span id="nwt-vault-error"></span></p>' : ''}
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
           <label class="flex items-center gap-2 text-sm text-slate-600" title="Unavailable when neighbors could cross tenant or exclusion boundaries"><input type="checkbox" id="nwt-crawl" class="rounded border-slate-300 text-primary-text" ${chk(scan.crawl && !scan.crawl_restricted)} ${scan.crawl_restricted ? 'disabled' : ''}> Crawl LLDP neighbors</label>
@@ -1955,7 +1955,7 @@ async function runNwTenantScan(btn, dryRun) {
     if (_sp && !(distribution ? body.distributed : window._nwScanCfg?.scan?.distributed)) body.spoke_id = _sp;
     if (currentTenant) body.tenant = currentTenant;
     try {
-        const r = await setupFetch('/setup/nw-scan/run', {
+        const r = await setupFetch('/api/nw/scan', {
             method: 'POST', body: JSON.stringify(body),
         });
         const d = await r.json().catch(() => ({}));

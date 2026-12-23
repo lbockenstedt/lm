@@ -85,7 +85,7 @@ async function setupFetch(url, opts = {}) {
         return { ok: true, json: async () => ({ status: 'ok' }) };
     }
     const body = url.startsWith('/api/nw/tenant-config') ? CFG
-        : url.startsWith('/setup/nw-scan-credentials') ? CREDS : {};
+        : url.startsWith('/api/nw/scan-credentials') ? CREDS : {};
     return { ok: true, json: async () => body };
 }
 %(code)s
@@ -100,7 +100,7 @@ async function setupFetch(url, opts = {}) {
 """
 
 
-def _run(saved_ids, listed_ids, vault_error="", script=""):
+def _run(saved_ids, listed_ids, vault_error="", script="", spokes=()):
     """Render the tab for tenant acme with ``saved_ids`` saved and
     ``listed_ids`` listed, run ``script``, then Save config and Scan & add.
     Returns the page markup, the vault error text and the two POSTs."""
@@ -108,12 +108,12 @@ def _run(saved_ids, listed_ids, vault_error="", script=""):
     if vault_error:
         creds["vault_error"] = vault_error
     harness = _HARNESS % {
-        "cfg": json.dumps({"scan": {"credential_ids": saved_ids}, "spokes": []}),
+        "cfg": json.dumps({"scan": {"credential_ids": saved_ids}, "spokes": list(spokes)}),
         "creds": json.dumps(creds), "code": _code(), "script": script}
     out = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     result = json.loads(out.stdout.strip().splitlines()[-1])
-    assert [p["url"] for p in result["posts"]] == ["/api/nw/tenant-config", "/setup/nw-scan/run"]
+    assert [p["url"] for p in result["posts"]] == ["/api/nw/tenant-config", "/api/nw/scan"]
     return result
 
 
@@ -143,6 +143,24 @@ def test_vault_conflict_preserves_saved_current_selection():
     """Hidden Current selections survive saving and scanning during a vault conflict."""
     out = _run(["current_password:acme"], [], vault_error=_WHY)
     assert _sent(out) == (["current_password:acme"], ["current_password:acme"])
+
+
+def test_scan_agent_labels_are_uppercase_without_changing_option_values():
+    """Render mixed-case, shared and offline labels while retaining routing IDs."""
+    spokes = [
+        {"spoke_id": "nw-cloud", "name": "Cloud-Scanner", "scope": "own", "connected": True},
+        {"spoke_id": "nw-shared", "name": "shared-Agent", "scope": "shared", "connected": False},
+        {"spoke_id": "nw-fallback", "scope": "own", "connected": True},
+        {"spoke_id": "00000000-0000-4000-8000-000000000000",
+         "name": "00000000-0000-4000-8000-000000000000", "scope": "own", "connected": True},
+    ]
+    html = _run([], [], spokes=spokes)["html"]
+    labels = ("CLOUD-SCANNER — YOUR TENANT", "SHARED-AGENT — SHARED (OFFLINE)",
+              "UNNAMED AGENT — YOUR TENANT", "UNNAMED AGENT — YOUR TENANT")
+    for spoke, label in zip(spokes, labels):
+        assert re.search(r'<option value="%s"[^>]*>\s*%s\s*</option>'
+                         % (spoke["spoke_id"], re.escape(label)), html), label
+    assert re.search(r'<option value="nw-shared"[^>]*disabled', html)
 
 
 def test_scan_exclusions_are_saved_not_sent_as_run_overrides():
@@ -243,5 +261,4 @@ def test_the_hint_says_what_a_scan_with_no_set_ticked_does():
     # With no set ticked a scan uses the saved selection; it is not refused outright.
     assert "with no credential set ticked, a scan uses the saved selection" in html
     assert "a scan with no set ticked or a vault login ticked is refused" not in html
-    assert ("A scan is refused while a vault login is saved, or when no set is ticked "
-            "and none is saved") in html
+    assert "A scan that needs them is refused" in html
