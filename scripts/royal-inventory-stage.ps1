@@ -60,7 +60,8 @@ try {
     if ($folders.Count -ne 1) { throw 'The target folder must exist exactly once.' }
     $folder = $folders[0]
     $existing = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-    $removed = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    # IDs to remove, with the name to report.
+    $removed = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $kept = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($connection in @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection)) {
         $kept.Add([string] $connection.ID) | Out-Null
@@ -73,7 +74,16 @@ try {
         }
         $existing.Add($id, $connection)
         if (-not $devices.ContainsKey($id) -and -not $unavailable.Contains($id)) {
-            $removed.Add($id, $connection)
+            $removed.Add($id, [string] $connection.Name)
+        }
+    }
+    # A connection an administrator already put in the document trashcan stays
+    # readable there, so it goes under the same rules.
+    foreach ($connection in @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection -IncludeTrashcan)) {
+        $id = [string] $connection.ExternalID
+        if ($id.StartsWith($prefix, [StringComparison]::Ordinal) -and -not $removed.ContainsKey($id) -and
+            -not $devices.ContainsKey($id) -and -not $unavailable.Contains($id)) {
+            $removed.Add($id, [string] $connection.Name)
         }
     }
     if ($removed.Count -gt 0) {
@@ -89,16 +99,13 @@ try {
         }
     }
     $changed = $removed.Count -gt 0
-    foreach ($connection in $removed.Values) {
-        Write-Warning "Removing connection '$($connection.Name)': its device is no longer in this tenant's LM inventory."
-        $kept.Remove([string] $connection.ID) | Out-Null
-    }
-    if ($removed.Count -gt 0) {
-        # -Force bypasses the document trashcan, where a connection stays readable;
-        # copies an administrator put there earlier go too.
+    foreach ($id in $removed.Keys) {
+        if ($existing.ContainsKey($id)) { $kept.Remove([string] $existing[$id].ID) | Out-Null }
+        # -Force bypasses the trashcan. Trashed copies with the same ID go too.
         @(Get-RoyalObject -Folder $document -Type RoyalSSHConnection -IncludeTrashcan) |
-            Where-Object { $removed.ContainsKey([string] $_.ExternalID) } |
+            Where-Object { $_.ExternalID -ceq $id } |
             ForEach-Object { Remove-RoyalObject -Object $_ -Force -Confirm:$false | Out-Null }
+        Write-Warning "Removed connection '$($removed[$id])' from the staged copy: its device is no longer in this tenant's LM inventory."
     }
     foreach ($id in $devices.Keys) {
         $device = $devices[$id]

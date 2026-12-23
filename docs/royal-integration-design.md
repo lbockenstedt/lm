@@ -87,7 +87,7 @@ damaged. Neither field names another tenant's devices.
 
 | Missing device | Sync result |
 | :--- | :--- |
-| Deleted from LM, moved to another tenant, left without a tenant or excluded from Royal | The connection is removed, bypassing the document trashcan, and its name is written as a warning |
+| Deleted from LM, moved to another tenant, left without a tenant or excluded from Royal | The connection is removed, along with any copy in the document trashcan, and its name is written as a warning |
 | Listed in `unavailable` | The connection is left as it is |
 | `complete` is false, or an older hub sends neither field | Staging stops; the document is not changed |
 | LM returns no exportable devices at all, and a connection would be removed | Staging stops; the document is not changed |

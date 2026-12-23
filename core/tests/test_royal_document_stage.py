@@ -139,8 +139,13 @@ $null = Add-Fixture $folder 'Gone2' 'lm:acme:gone2'
 $null = Add-Fixture $folder 'Unavailable' 'lm:acme:unavailable'
 $null = Add-Fixture $folder 'Manual' $null
 $null = Add-Fixture $other 'OtherTenant' 'lm:beta:gone1'
-# An older trashed copy must not survive, or block, the removal.
+# A trashed copy of a removed device goes, whether or not an active one exists.
 Remove-RoyalObject -Object (Add-Fixture $folder 'Trashed' 'lm:acme:gone1') -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashOnly' 'lm:acme:gone3') -Confirm:$false
+# Trashed connections that LM still has, or that the sync does not manage, stay.
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedHeld' 'lm:acme:unavailable') -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedManual' $null) -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedOther' 'lm:beta:gone3') -Confirm:$false
 Out-RoyalDocument -Document $doc -FileName $source
 Close-RoyalDocument -Document $doc -Force
 $keep = [pscustomobject]@{id='lm:acme:keep'; name='Keep'; address='192.0.2.1'}
@@ -160,7 +165,7 @@ $cases = @(
     @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $held 'true')},
     @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $null $true)},
     @{Message='no devices'; Inventory=(New-Inventory @() $held $true)},
-    @{Message='limit is 1'; Inventory=(New-Inventory @($keep) $held $true); Limit=1},
+    @{Message='limit is 2'; Inventory=(New-Inventory @($keep) $held $true); Limit=2},
     @{Message='limit is 0'; Inventory=(New-Inventory @($keep) $held $true); Limit=0},
     @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:beta:x') $true)},
     @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:acme:keep') $true)}
@@ -175,18 +180,23 @@ foreach ($case in $cases) {
         throw "Expected '$($case.Message)', got '$message'."
     }
 }
+# A trash-only connection needs the same confirmation as an active one.
+$trashOnly = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'lm:acme:gone2') $false
+$message = ''
+try { & $env:STAGE_SCRIPT @stageArgs -Inventory $trashOnly } catch { $message = $_.Exception.Message }
+if ($message -notlike '*did not confirm*') { throw "Unconfirmed trash removal: '$message'." }
 # Nothing to remove: an incomplete inventory still syncs when every absence is explained.
-$explained = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'lm:acme:gone2') $false
+$explained = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'lm:acme:gone2', 'lm:acme:gone3') $false
 if ($null -ne (& $env:STAGE_SCRIPT @stageArgs -Inventory $explained)) { throw 'Unexpected change.' }
 
 $copy = & $env:STAGE_SCRIPT @stageArgs -Inventory (New-Inventory @($keep) $held $true) `
-    -MaxRemovals 2 -WarningVariable warned -WarningAction SilentlyContinue
+    -MaxRemovals 3 -WarningVariable warned -WarningAction SilentlyContinue
 if ($copy -isnot [string]) { throw 'Expected one staged path.' }
-if ($warned.Count -ne 2 -or "$warned" -notlike "*'Gone1'*'Gone2'*") { throw "Removals not reported: $warned" }
+if ($warned.Count -ne 3 -or "$warned" -notlike "*'Gone1'*'Gone2'*'TrashOnly'*") { throw "Removals not reported: $warned" }
 $doc = Open-RoyalDocument -Store $store -FileName $copy -Password $password
 $names = @(Get-RoyalObject -Folder $doc -Type RoyalSSHConnection -IncludeTrashcan |
     ForEach-Object Name | Sort-Object) -join ','
-if ($names -ne 'Keep,Manual,OtherTenant,Unavailable') { throw "Wrong connections: $names" }
+if ($names -ne 'Keep,Manual,OtherTenant,TrashedHeld,TrashedManual,TrashedOther,Unavailable') { throw "Wrong connections: $names" }
 Close-RoyalDocument -Document $doc -Force
 """
     result = subprocess.run(
