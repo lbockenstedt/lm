@@ -91,6 +91,11 @@ active stream closure. Its local unhealthy signal is not a revocation channel;
 future integrations must supervise the authority and close streams on failure.
 It must not be used as an integration boundary yet.
 
+The unmounted browser-session prototype keeps opaque browser and CSRF proofs
+separate from server-held LM tokens. Rotation accepts an already-acquired LM
+token and revokes the old local session; it does not implement OAuth refresh.
+Expiry requires host-driven sweeps and authenticated stream supervision.
+
 The unmounted portal-only AB head gate checks the owner, current session, and
 manager snapshot before and after the read. Its result is not a write permit:
 the authenticated manager must atomically recheck the fence before journaling.
