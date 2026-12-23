@@ -9,6 +9,7 @@ import time
 import cred_vault
 import instance_vault
 import nw_exclusions
+import nw_ownership
 import nw_seen_hosts
 from hub_spoke_registry import CONFIG_FAILED, CONFIG_PENDING, spoke_config_state
 from api import (
@@ -685,6 +686,13 @@ def validate_nw_address(addr):
         raise HTTPException(
             status_code=400,
             detail=f"'{a}' is not a valid IPv4 address")
+
+
+def _shared_scan_agents(hub, tenant_id):
+    """Connected shared-tenant agents ``tenant_id`` may scan with right now."""
+    shared = access.shared_tenant_id()
+    return {c["spoke_id"] for c in nw_scan_spoke_choices(hub, tenant_id, shared)
+            if shared and c["connected"] and access.same_tenant(c["tenant_id"], shared)}
 
 
 def nw_scan_spoke_choices(hub, tenant_id, shared_tenant_id):
@@ -3222,8 +3230,47 @@ def register(app, hub, ctx):
         # tenants' VRFs; tenants of different groups can share one VRF).
         scan_owner = access.spoke_owner_tenant(hub, spoke_id)
         own_agent = bool(scan_owner) and access.tenant_in(scan_owner, tenant_id)
-        # Relocation is not authorization to contact a foreign address.
-        foreign = await nw_exclusions.excluded(hub, tenant_id, targets, spoke_id)
+        # A shared agent serves every tenant, so what it finds is filed under
+        # the tenant whose IPAM subnet holds the address, whoever started the
+        # scan. ``placement`` is None for a tenant's own agent, which keeps
+        # everything in that tenant.
+        placement, held, start_rules = None, set(), {}
+
+        def _refuse_placement(exc):
+            """Refuse the scan: without verified ownership a host could land in the wrong tenant."""
+            logger.warning("nw scan refused (tenant=%s): %s", tenant_id, exc)
+            reason = "Current IPAM ownership is unavailable; the shared scan did not finish. Retry later."
+            if system:
+                return {"status": "error", "reason": reason, "tenant": tenant_id,
+                        "added": [], "identified": []}
+            raise HTTPException(status_code=503, detail=reason)
+
+        def _exclusions_changed():
+            """True when the initiator's, or a scanned owner's, exclusions changed since the start."""
+            return (nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", [])
+                    or start_rules != nw_ownership.rules_of(hub, start_rules))
+
+        def _serves(owner):
+            """True when this shared agent may scan ``owner``'s hosts."""
+            return (access.tenant_in(owner, tenant_id)
+                    or access.same_tenant(owner, access.shared_tenant_id())
+                    or spoke_id in _shared_scan_agents(hub, owner))
+
+        if spoke_id not in _shared_scan_agents(hub, tenant_id):
+            # Relocation is not authorization to contact a foreign address.
+            foreign = await nw_exclusions.excluded(hub, tenant_id, targets, spoke_id)
+        else:
+            try:
+                placement = await nw_ownership.snapshot(hub)
+            except access.PrefixSnapshotUnavailable as e:
+                return _refuse_placement(e)
+            if placement.unmapped:
+                logger.warning("nw shared scan: tenants without a NetBox tenant, so unassigned "
+                               "addresses are held: %s", ", ".join(placement.unmapped))
+            denied, held = nw_ownership.denials(hub, placement, tenant_id, targets, _serves)
+            foreign = denied | held
+            start_rules = nw_ownership.rules_of(
+                hub, {o for o in map(placement.owner, targets) if o})
         if foreign:
             targets = [t for t in targets if t not in foreign]
             per_source["excluded"] = len(foreign)
@@ -3235,7 +3282,9 @@ def register(app, hub, ctx):
                     " ".join(sorted(str(t) for t in targets)))
         # No candidates: report that and stop.
         if not targets:
-            return {"status": "ok", "message": f"All {len(foreign)} candidates excluded." if foreign else
+            return {"status": "ok", "message": f"All {len(foreign)} candidates excluded." + (
+                        f" {len(held)} have no single verified owner in IPAM." if held else "")
+                    if foreign else
                     "No candidate IPs found for this tenant "
                     "(no DNS/DHCP/NAC rows and no NetBox prefixes tagged to it). Add "
                     "subnets or targets under Network Scan.",
@@ -3262,7 +3311,7 @@ def register(app, hub, ctx):
             "use_nmap": use_nmap,
             "concurrency": int(saved.get("concurrency") or 32),
             # Spoke-side neighbor expansion cannot enforce hub ownership rules.
-            "crawl": not saved.get("crawl_restricted", True) and not foreign
+            "crawl": placement is None and not saved.get("crawl_restricted", True) and not foreign
                      and bool(data.get("crawl", saved.get("crawl", False))),
             "max_targets": cap,
             "max_depth": int(data.get("max_depth") or 2),
@@ -3304,7 +3353,7 @@ def register(app, hub, ctx):
                     dispatched = False
                     try:
                         async with (agent_locks[sid] if distributed else asyncio.Lock()):
-                            if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                            if _exclusions_changed():
                                 raise RuntimeError("Exclusions changed; restart discovery")
                             # Recheck the allowlist before each relay, including retries.
                             def allowed(sid=sid):
@@ -3327,7 +3376,7 @@ def register(app, hub, ctx):
                                     batch_alive.update(got)
                                 if not allowed():
                                     raise RuntimeError("scan agent no longer available for this tenant")
-                            if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                            if _exclusions_changed():
                                 raise RuntimeError("Exclusions changed; restart discovery")
                             dispatched = True
                             result = access.unwrap_spoke(await hub.request_response(
@@ -3423,7 +3472,7 @@ def register(app, hub, ctx):
 
                     def validate_probe():
                         """Recheck authorization after loading probe credentials."""
-                        if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+                        if _exclusions_changed():
                             raise RuntimeError("Exclusions changed; restart discovery")
                         if distributed and not any(
                                 c["spoke_id"] == sid and c["connected"] and c["scope"] == primary_scope
@@ -3453,7 +3502,10 @@ def register(app, hub, ctx):
         candidates = set(targets)
         if options["crawl"]:
             candidates.update(d.get("address") for d in identified + reachable if d.get("address"))
-        allowed = candidates - await nw_exclusions.excluded(hub, tenant_id, candidates, spoke_id)
+        if placement is None:
+            allowed = candidates - await nw_exclusions.excluded(hub, tenant_id, candidates, spoke_id)
+        else:
+            allowed = candidates.difference(*nw_ownership.denials(hub, placement, tenant_id, candidates, _serves))
         identified = [d for d in identified if d.get("address") in allowed]
         reachable = [d for d in reachable if d.get("address") in allowed]
         # The current fleet.
@@ -3474,6 +3526,9 @@ def register(app, hub, ctx):
         _finder = getattr(hub, "nw_find_relocation", None)
         # Check each identified device for a record under another tenant that should move here.
         for dev in (identified if callable(_finder) else []):
+            # A shared scan only relocates into the initiator's own subnets.
+            if placement and not access.tenant_in(placement.owner(dev.get("address")), tenant_id):
+                continue
             found_sid = scan_agent_by_object.get(id(dev), spoke_id)
             hit = _finder(devices, tenant_id, found_sid, dev.get("address"),
                                          dev.get("hostname"), str(dev.get("object_type") or ""))
@@ -3493,17 +3548,36 @@ def register(app, hub, ctx):
         # Recheck ownership after a long running scan.
         pinged_hosts = (pinged.get("identified") or []) + (pinged.get("reachable") or [])
         pinged_hosts = [d for d in pinged_hosts if d.get("address") in allowed]
-        foreign = await access.foreign_tenant_ips(hub, tenant_id, {
-            str(d.get("address") or "").strip() for d in identified + reachable + pinged_hosts},
-            own_vrf_only=own_agent)
-        if nw_exclusions.rules(hub, tenant_id) != saved.get("exclusions", []):
+        found_ips = {str(d.get("address") or "").strip() for d in identified + reachable + pinged_hosts}
+        owner_of, blocked = {}, set()
+        if placement is None:
+            foreign = await access.foreign_tenant_ips(hub, tenant_id, found_ips, own_vrf_only=own_agent)
+        else:
+            # Subnets may have been reassigned while the scan ran, so read them
+            # again. Nothing awaits between this and the fleet update.
+            try:
+                placement = await nw_ownership.snapshot(hub, refresh=True)
+            except access.PrefixSnapshotUnavailable as e:
+                return _refuse_placement(e)
+            found_ips |= alive & allowed
+            owner_of = {ip: placement.owner(ip) for ip in found_ips}
+            denied, late_held = nw_ownership.denials(hub, placement, tenant_id, found_ips, _serves)
+            held |= late_held
+            blocked = denied | late_held
+            # Another tenant's host is placed below, never handled as the initiator's.
+            foreign = blocked | {ip for ip, owner in owner_of.items()
+                                 if not access.tenant_in(owner, tenant_id)
+                                 and not access.same_tenant(owner, access.shared_tenant_id())}
+            move_preview = [m for m in move_preview
+                            if access.tenant_in(owner_of.get(m["address"]), tenant_id)]
+        if _exclusions_changed():
             if system:
                 return {"status": "error", "reason": "exclusions changed; restart discovery",
                         "tenant": tenant_id, "added": [], "identified": []}
             raise HTTPException(status_code=503, detail="Exclusions changed; restart discovery.")
-        if distributed:
-            current = {c["spoke_id"] for c in nw_scan_spoke_choices(
-                hub, tenant_id, access.shared_tenant_id())
+        if distributed or placement:
+            current = _shared_scan_agents(hub, tenant_id) if placement else {
+                c["spoke_id"] for c in nw_scan_spoke_choices(hub, tenant_id, access.shared_tenant_id())
                 if c["connected"] and c["scope"] == primary_scope}
             if any(sid not in current for sid, _, _, _ in completed):
                 if system:
@@ -3511,7 +3585,7 @@ def register(app, hub, ctx):
                             "tenant": tenant_id, "added": [], "identified": []}
                 raise HTTPException(status_code=503, detail="Scan agent changed tenant or went offline.")
         for d, found_sid, evidence, cred, address in move_candidates:
-            if address in foreign:
+            if address in foreign or (placement and not access.tenant_in(owner_of.get(address), tenant_id)):
                 continue
             from_spokes.add(str(d.get("spoke_id") or ""))
             moved.append(hub.nw_relocate_device(d, tenant_id, found_sid, evidence, cred))
@@ -3520,6 +3594,11 @@ def register(app, hub, ctx):
             logger.info("nw scan tenant=%s relocated from other tenants: %s%s", tenant_id,
                         [(m["name"], m["address"], m["from_tenant"], "+".join(m["evidence"])) for m in moved],
                         f" (preview: {len(move_preview)})" if move_preview else "")
+        # Hosts in another tenant's subnets, kept apart so the initiator's
+        # evidence, logs and results never include them.
+        placed_identified, placed_reachable = (
+            [d for d in rows if placement and str(d.get("address") or "").strip() in foreign - blocked]
+            for rows in (identified, reachable))
         identified = [d for d in identified if str(d.get("address") or "").strip() not in foreign]
         reachable = [d for d in reachable if str(d.get("address") or "").strip() not in foreign]
         # Name the hosts that got no SNMP answer from any community, so "found
@@ -3551,6 +3630,36 @@ def register(app, hub, ctx):
         # device (same name rule as nw_hardware_primaries).
         by_name = {(str(d.get("object_type") or ""), nw_short_name(d.get("name"))): d
                    for d in mine if nw_short_name(d.get("name"))}
+        if placement:
+            # Match addresses against the whole fleet: a record under another
+            # tenant may be a manual choice, so it is neither moved nor doubled.
+            known = {str(a or "").strip() for d in devices if isinstance(d, dict)
+                     for a in [d.get("address")] + list(d.get("alt_addresses") or [])}
+
+        def _same_box(dev, owner):
+            """The existing record of this host at another address, or None.
+            Names are compared only within the owner's and the shared fleet."""
+            key = (str(dev.get("object_type") or ""), nw_short_name(dev.get("hostname")))
+            if placement is None:
+                return by_name.get(key)
+            if not key[1]:
+                return None
+            matches = [d for d in devices if isinstance(d, dict)
+                       and (str(d.get("object_type") or ""), nw_short_name(d.get("name"))) == key]
+            for tid in (owner, access.shared_tenant_id()):
+                for d in matches:
+                    if access.same_tenant(d.get("tenant_id"), tid):
+                        return d
+            return None
+
+        def _credential_for(owner, credential_id):
+            """The scan login a device of ``owner`` may keep a reference to. The
+            initiator's private login must not follow a host into another tenant."""
+            cred = by_cred.get(credential_id)
+            if placement is None or access.same_tenant(owner, tenant_id):
+                return cred or (chosen[0] if chosen else {})
+            return cred if cred and _scan_credential_scope_allowed(cred, owner) else {}
+
         # Whether any alternate address was recorded, and credential sets by id.
         alt_added = False
         # Retain original vault references; overlays provide only the resolved scan username.
@@ -3577,21 +3686,25 @@ def register(app, hub, ctx):
                         dev.get("address"), dev.get("open_ports") or dev.get("ports"),
                         {k: dev.get(k) for k in ("reason", "error", "banner", "ssh_error") if dev.get(k)})
         # Decide what to do with each identified device.
-        for dev in identified:
+        for dev in identified + placed_identified:
             # Skip addresses already in the fleet.
             addr = str(dev.get("address", "")).strip()
+            owner = owner_of.get(addr) if placement else tenant_id
             if not addr or addr in known:
-                logger.info("nw scan tenant=%s SKIP %s (%s): already in fleet", tenant_id, addr,
+                logger.info("nw scan tenant=%s SKIP %s (%s): already in fleet", owner, addr,
                             dev.get("hostname"))
                 continue
             # Same hostname and type as an existing device: record it as another address of that
             # device.
-            same = by_name.get((str(dev.get("object_type") or ""), nw_short_name(dev.get("hostname"))))
+            same = _same_box(dev, owner)
             if same is not None:
                 logger.info("nw scan tenant=%s SKIP %s (%s): another address of %s",
-                            tenant_id, addr, dev.get("hostname"), same.get("id"))
+                            owner, addr, dev.get("hostname"), same.get("id"))
                 known.add(addr)
-                if not dry_run:
+                # A shared scan changes only the initiator's own records, in its own subnets.
+                if not dry_run and (placement is None or (
+                        access.same_tenant(same.get("tenant_id"), tenant_id)
+                        and access.same_tenant(owner, tenant_id))):
                     old_primary = str(same.get("address") or "").strip()
                     alts = set(same.get("alt_addresses") or []) | {addr}
                     # The primary was scanned and is silent while this address
@@ -3607,7 +3720,7 @@ def register(app, hub, ctx):
                 continue
             # The credential set that worked (else the first chosen one), and a summary of the
             # device.
-            cred_set = by_cred.get(dev.get("credential_id")) or (chosen[0] if chosen else {})
+            cred_set = _credential_for(owner, dev.get("credential_id"))
             entry = {
                 "name": dev.get("hostname") or addr,
                 "object_type": dev.get("object_type"),
@@ -3619,7 +3732,7 @@ def register(app, hub, ctx):
             # Only manageable device types are added.
             if dev.get("object_type") not in _SCAN_OBJECT_TYPES:
                 logger.info("nw scan tenant=%s SKIP %s (%s): object_type %r not auto-addable",
-                            tenant_id, addr, dev.get("hostname"), dev.get("object_type"))
+                            owner, addr, dev.get("hostname"), dev.get("object_type"))
                 continue
             # Preview: report it without adding.
             if dry_run:
@@ -3636,7 +3749,7 @@ def register(app, hub, ctx):
                 # would resolve a gateway to REST and every poll would time out.
                 "transport": (dev.get("method") if dev.get("method") in ("ssh", "snmp") else "auto"),
                 "username": scan_users.get(cred_set.get("id")) or cred_set.get("username") or cred_set.get("user") or "",
-                "tenant_id": tenant_id,
+                "tenant_id": owner,
                 "spoke_id": scan_agent_by_object.get(id(dev), spoke_id),
                 "source": "scanned",
             }
@@ -3671,21 +3784,29 @@ def register(app, hub, ctx):
 
         # Hosts that answered SNMP but aren't an auto-addable platform (e.g. TOR
         # switches) are still monitorable: hand them to the monitoring sync.
-        snmp_only = [d for d in reachable if d.get("snmp_ok") and d.get("snmp_credential_id")
-                     and str(d.get("address") or "").strip() not in known]
-        if snmp_only:
+        snmp_only = {}
+        for d in reachable + placed_reachable:
+            addr = str(d.get("address") or "").strip()
+            owner = owner_of.get(addr) if placement else tenant_id
+            community = d.get("snmp_credential_id")
+            # The row names the community that worked, so its owner must be allowed to use it.
+            if d.get("snmp_ok") and community and addr not in known and (
+                    placement is None or access.same_tenant(owner, tenant_id)
+                    or _credential_for(owner, community)):
+                snmp_only.setdefault(owner, []).append(d)
+        for owner, hosts in snmp_only.items():
             # This tenant's monitor-only hosts by address (a named tenant's
             # rows in any case, fleet rule 6.1); add or update each SNMP host.
-            def _own_row(n):
-                """True for a monitor-only row of the scanned tenant."""
+            def _own_row(n, owner=owner):
+                """True for a monitor-only row of the owning tenant."""
                 return isinstance(n, dict) and (
-                    n.get("tenant_id") == tenant_id
-                    or access.tenant_among(n.get("tenant_id"), [tenant_id]))
+                    n.get("tenant_id") == owner
+                    or access.tenant_among(n.get("tenant_id"), [owner]))
             mine = {str(n.get("address")): n for n in (gc.get("nw_monitor_neighbors") or [])
                     if _own_row(n)}
-            for d in snmp_only:
+            for d in hosts:
                 addr = str(d["address"]).strip()
-                mine[addr] = {"tenant_id": tenant_id, "name": d.get("hostname") or addr,
+                mine[addr] = {"tenant_id": owner, "name": d.get("hostname") or addr,
                               "address": addr, "type": nw_seen_hosts.monitor_type(d, "switch", False),
                               "snmp_ok": True,
                               "snmp_secret": d["snmp_credential_id"]}
@@ -3694,15 +3815,24 @@ def register(app, hub, ctx):
                                           if not _own_row(n)] + list(mine.values())
             hub.state.system_state["global_config"] = gc
             hub.state._mark_dirty()
-            logger.info("nw scan tenant=%s monitor-only SNMP hosts: %s", tenant_id,
-                        [(d["address"], d.get("hostname")) for d in snmp_only])
+            logger.info("nw scan tenant=%s monitor-only SNMP hosts: %s", owner,
+                        [(d["address"], d.get("hostname")) for d in hosts])
 
         # Record every host that answered (not for preview scans).
         if not data.get("dry_run"):
-            await _nw_note_responders(
-                tenant_id, identified + reachable + [d for d in pinged_hosts if d.get("address") not in foreign]
-                + [{"address": ip} for ip in sorted((alive & allowed) - foreign)],
-                known)
+            unplaced = blocked if placement else foreign
+            responders = {tenant_id: []}
+            for d in (identified + placed_identified + reachable + placed_reachable
+                      + [d for d in pinged_hosts if d.get("address") not in unplaced]
+                      + [{"address": ip} for ip in sorted((alive & allowed) - unplaced)]):
+                owner = owner_of.get(str(d.get("address") or "").strip()) if placement else tenant_id
+                if placement and not access.same_tenant(owner, tenant_id):
+                    # The sighting names the logins that worked; drop the initiator's private ones.
+                    d = {k: v for k, v in d.items() if k not in ("credential_id", "snmp_credential_id")
+                         or _credential_for(owner, v)}
+                responders.setdefault(owner, []).append(d)
+            for owner, hosts in responders.items():
+                await _nw_note_responders(owner, hosts, known)
 
         # Also backfill any device on THIS spoke that was auto-added by a scan
         # before the hostname never got read (display name still == its raw
@@ -3720,13 +3850,18 @@ def register(app, hub, ctx):
                      and str(d.get("name") or "").strip()
                      == str(d.get("address") or "").strip()]
         # Poll the added, moved and unnamed devices in the background.
-        poll_ids = list(dict.fromkeys([d["id"] for d in added] + [m["id"] for m in moved] + stale_ids))
+        # A device placed without a login can't be polled until its tenant sets one.
+        poll_ids = list(dict.fromkeys(
+            [d["id"] for d in added if not placement or d.get("vault_credential")]
+            + [m["id"] for m in moved] + stale_ids))
         if poll_ids:
             _nw_spawn_refresh(f"discovery-poll:{poll_ids[0]}",
                               lambda: _nw_poll_discovered(hub, poll_ids))
 
         # Evidence may only be credited to the agent that actually made the observation.
-        evidence_targets = {ip for ip in targets if ip in allowed and ip not in foreign}
+        # A shared scan proves the initiator's password only on the initiator's own hosts.
+        evidence_targets = {ip for ip in targets if ip in allowed and ip not in foreign and (
+            placement is None or access.same_tenant(owner_of.get(ip), tenant_id))}
         evidence_spokes = {sid for sid, _, _, _ in completed}
         evidence_spokes.update(str(d["spoke_id"]) for d in devices
                                if isinstance(d, dict) and d.get("spoke_id")
@@ -3736,11 +3871,14 @@ def register(app, hub, ctx):
         evidence_error = None
         for evidence_sid in sorted(evidence_spokes):
             evidence_results = [d for d in identified + reachable
-                                if scan_agent_by_object.get(id(d), spoke_id) == evidence_sid]
+                                if scan_agent_by_object.get(id(d), spoke_id) == evidence_sid
+                                and (placement is None or d.get("address") in evidence_targets)]
             try:
                 warning = await _observe_scan_password(
                     hub, tenant_id, evidence_sid, evidence_results, overlaid, rotation_context,
-                    added_ids={device["id"] for device in added}, scanned_addresses=evidence_targets)
+                    added_ids={device["id"] for device in added
+                               if access.same_tenant(device["tenant_id"], tenant_id)},
+                    scanned_addresses=evidence_targets)
             except Exception as exc:
                 evidence_error = evidence_error or exc
                 continue
@@ -3749,10 +3887,23 @@ def register(app, hub, ctx):
         if evidence_error:
             raise evidence_error
         warning = "; ".join(warnings)
+        notices = [warning] if warning else []
+        if held:
+            notices.append(f"{len(held)} address(es) were not placed: IPAM has no single verified owner.")
+        if placement and not system and _is_admin(sess):
+            # Only a Global Admin sees what a shared scan placed in other tenants.
+            identified, reachable = identified + placed_identified, reachable + placed_reachable
+            if placement.unmapped and held:
+                notices.append("Tenants without a NetBox tenant: " + ", ".join(placement.unmapped) + ".")
+        elif placement:
+            added, preview = ([d for d in rows if str(d.get("address") or "").strip() not in foreign]
+                              for rows in (added, preview))
+            moved, move_preview = ([{k: v for k, v in m.items() if k != "from_tenant"} for m in rows]
+                                   for rows in (moved, move_preview))
         # The full scan result.
         return {
-            "status": "partial" if warning or (distributed and failed) else "ok",
-            "warnings": [warning] if warning else [],
+            "status": "partial" if notices or (distributed and failed) else "ok",
+            "warnings": notices,
             **({"credential_evidence": "unavailable"} if warning else {}),
             "reason": f"{len(failed)} scan batch(es) failed" if distributed and failed else "",
             "tenant": tenant_id,

@@ -855,6 +855,30 @@ def _scan_stubs(monkeypatch, hub):
         setattr(hub, name, lambda *_a, **_k: None)
 
 
+_REAL_FETCH_PREFIXES = access_mod.fetch_tenant_prefixes
+
+
+def _tenant_ipam(monkeypatch, hub, prefixes):
+    """Answer NetBox's own commands per tenant slug from ``prefixes`` (read on
+    every call, so a test can change it mid-scan). A shared-agent scan needs
+    each tenant's real answer, not one list for everybody."""
+    monkeypatch.setattr(access_mod, "fetch_tenant_prefixes", _REAL_FETCH_PREFIXES)
+    inner = hub.request_response
+
+    async def rr(spoke_id, cmd, data, timeout=30.0):
+        """Answer the two NetBox reads; pass the rest on."""
+        if cmd == "NETBOX_GET_TENANTS":
+            reply = {"status": "SUCCESS", "tenants": [{"slug": slug} for slug in prefixes]}
+        elif cmd == "NETBOX_GET_PREFIXES":
+            rows = prefixes.get(data.get("tenant"))
+            reply = ({"status": "ERROR", "message": "unavailable"} if rows is None else
+                     {"status": "SUCCESS", "prefixes": [{"prefix": p} for p in rows]})
+        else:
+            return await inner(spoke_id, cmd, data, timeout)
+        return {"payload": {"data": reply}}
+    hub.request_response = rr
+
+
 def _add_second_acme_scanner(hub):
     """Make a second approved scanner available to the same tenant."""
     hub.spoke_module_types["nw-acme-2"] = "nw"
@@ -1475,6 +1499,7 @@ def test_stored_set_uses_only_the_buckets_its_tenant_may(
         "nw_scan_credentials": [{"id": "set", "name": "Set", "tenant_id": tag,
                                  "vault_credential": {"bucket": bucket, "name": "login"}}]})
     _scan_stubs(monkeypatch, hub)
+    _tenant_ipam(monkeypatch, hub, {t: [] for t in ("acme", "othercorp", "beta", "shared")})
     reads = []
 
     async def secret(_hub, read_bucket, name):
@@ -1507,6 +1532,7 @@ def test_vault_snmp_communities_ride_along_with_every_scan(
     c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
         "cred_vault": {"secrets": {bucket: {"ro": {"mode": "hub", "type": "snmp"}}}}})
     _scan_stubs(monkeypatch, hub)
+    _tenant_ipam(monkeypatch, hub, {t: [] for t in ("acme", "othercorp", "beta", "shared")})
 
     async def secret(_hub, _bucket, _name):
         """Resolve a community."""

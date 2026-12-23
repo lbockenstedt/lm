@@ -1547,7 +1547,7 @@ async function _renderNwScanTab() {
     c.innerHTML = `<div class="space-y-5 max-w-4xl">
       <div class="${card}">
         <h3 class="text-sm font-bold text-slate-700 mb-1">Network Discovery Scan</h3>
-        <p class="text-xs text-slate-500 mb-4">Discover manageable devices on your network and add them to your fleet automatically. Scans run on your tenant's Network Devices spoke; with no credential set ticked, a scan uses the saved selection, or every set your tenant owns when none is saved.</p>
+        <p class="text-xs text-slate-500 mb-4">Discover manageable devices on your network and add them to your fleet automatically. Scans run on the agent below; a shared agent files each new device under the tenant that owns its subnet. With no credential set ticked, a scan uses the saved selection, or every set your tenant owns when none is saved.</p>
         <div class="mb-4">
           <p class="${lblCls}">Scan Agent</p>
           ${spokeRows}

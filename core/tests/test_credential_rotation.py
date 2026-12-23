@@ -574,6 +574,8 @@ async def test_normal_scan_executor_uses_real_vault_overlay_and_persists_evidenc
         return nw.build_scan_target_pool(explicit, subnets, cap)
 
     hub.request_response = relay
+    # No shared agent is registered, so "nw1" scans as the tenant's own.
+    hub.get_all_spokes_by_type = lambda kind: []
     monkeypatch.setattr(access, "foreign_tenant_ips", no_foreign)
     tree = ast.parse((Path(__file__).parents[1] / "src/routes/nw.py").read_text())
     executor = next(node for node in ast.walk(tree)
