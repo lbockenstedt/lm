@@ -31,6 +31,8 @@ _OBSERVED_BY_DESIRED = {
     "deleted": ("stopping", "deleted", "failed"),
 }
 _COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_AB_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}\Z")
+_AB_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z")
 _UNCHANGED = object()
 
 
@@ -220,11 +222,91 @@ class DevelopmentEnvironmentStore:
                 raise ValueError("Invalid stored observation version")
             if not isinstance(attempt, dict) or attempt.get("id") != attempt_id:
                 raise BranchCreationConflict("Branch creation attempt does not match")
+            if attempt.get("backend") == "appbuilder":
+                raise BranchCreationConflict("AppBuilder attempts require a bound result")
             base_sha = attempt.get("base_sha")
             if not isinstance(base_sha, str) or not _COMMIT_SHA.fullmatch(base_sha):
                 raise ValueError("Invalid stored branch creation intent")
             if (outcome == "created" and created_sha != base_sha) or (outcome != "created" and created_sha is not None):
                 raise ValueError("Invalid branch creation commit")
+            if attempt.get("state") == outcome:
+                return self._public(record)
+            if attempt.get("state") != "started":
+                raise BranchCreationConflict("Branch creation outcome already recorded")
+            attempt["state"] = outcome
+            record.update(observation_version=version + 1, updated_at=time.time())
+            self._write(data)
+            return self._public(record)
+
+    def begin_ab_branch_creation(self, environment_id, expected_generation, expected_version, repository, base_sha):
+        """Persist a single AB intent; the repository must come from trusted configuration."""
+        if (type(expected_generation) is not int or expected_generation < 1
+                or type(expected_version) is not int or expected_version < 0
+                or not isinstance(repository, str) or not _AB_REPOSITORY.fullmatch(repository)
+                or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)):
+            raise ValueError("Invalid AppBuilder branch creation intent")
+        with self._locked():
+            data = self._read()
+            record = data["environments"].get(environment_id)
+            if record is None:
+                raise KeyError(environment_id)
+            if (type(record.get("generation")) is not int
+                    or type(record.get("observation_version")) is not int
+                    or record["generation"] != expected_generation
+                    or record["observation_version"] != expected_version):
+                raise ObservationConflict("Observation is stale")
+            request = record.get("request")
+            if (record.get("desired") != "running" or not isinstance(request, dict)
+                    or request.get("mode") != "new" or request.get("base_branch") != "dev"
+                    or not isinstance(request.get("branch"), str)
+                    or not _AB_BRANCH.fullmatch(request["branch"])):
+                raise ValueError("AppBuilder branch creation requires a new branch from dev")
+            try:
+                tenant, actor = record["owner"].split(":")
+                if str(uuid.UUID(tenant)) != tenant or str(uuid.UUID(actor)) != actor:
+                    raise ValueError
+            except (KeyError, AttributeError, TypeError, ValueError):
+                raise ValueError("AppBuilder branch creation requires a canonical owner") from None
+            if record.get("branch_creation") is not None:
+                raise BranchCreationConflict("Branch creation already attempted")
+            intent = {
+                "action": "create_branch", "repository": repository, "branch": request["branch"],
+                "base": "dev", "base_sha": base_sha, "tenant": tenant, "actor": actor,
+            }
+            attempt = {"id": uuid.uuid4().hex, "backend": "appbuilder", "state": "started",
+                       "generation": expected_generation, "intent": intent, "base_sha": base_sha}
+            record.update(branch_creation=attempt, observation_version=expected_version + 1,
+                          updated_at=time.time())
+            self._write(data)
+            return self._public(record)
+
+    def finish_ab_branch_creation(self, environment_id, operation_id, intent, status):
+        """Record a verified AB result; IPC authentication belongs to the caller."""
+        try:
+            parsed = uuid.UUID(operation_id)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid AppBuilder operation") from None
+        if (str(parsed) != operation_id or not isinstance(intent, dict)
+                or status not in ("created", "conflict", "failed", "unknown", "pending", "writing")):
+            raise ValueError("Invalid AppBuilder operation")
+        with self._locked():
+            data = self._read()
+            record = data["environments"].get(environment_id)
+            if record is None:
+                raise KeyError(environment_id)
+            attempt = record.get("branch_creation")
+            version = record.get("observation_version")
+            if (not isinstance(attempt, dict) or attempt.get("backend") != "appbuilder"
+                    or attempt.get("id") != parsed.hex or attempt.get("intent") != intent):
+                raise BranchCreationConflict("AppBuilder result does not match the stored intent")
+            if type(version) is not int or version < 0:
+                raise ValueError("Invalid stored observation version")
+            if status in ("pending", "writing"):
+                if attempt.get("state") != "started":
+                    raise BranchCreationConflict("Branch creation outcome already recorded")
+                return self._public(record)
+            outcome = {"created": "created", "conflict": "rejected",
+                       "failed": "rejected", "unknown": "unknown"}[status]
             if attempt.get("state") == outcome:
                 return self._public(record)
             if attempt.get("state") != "started":

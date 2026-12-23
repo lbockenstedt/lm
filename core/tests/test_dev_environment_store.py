@@ -2,6 +2,7 @@
 
 import json
 import sys
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -15,6 +16,106 @@ from dev_environment_store import (
     RequestConflict,
     validate_branch,
 )
+
+AB_OWNER = "10000000-0000-0000-0000-000000000001:20000000-0000-0000-0000-000000000002"
+
+
+def test_ab_branch_intent_is_durable_actor_bound_and_cannot_use_legacy_finish(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    operation = str(uuid.UUID(hex=attempt["id"]))
+    expected = {"action": "create_branch", "repository": "owner/repo", "branch": "lrb",
+                "base": "dev", "base_sha": "a" * 40,
+                "tenant": AB_OWNER.split(":")[0], "actor": AB_OWNER.split(":")[1]}
+    assert attempt["intent"] == expected
+    assert DevelopmentEnvironmentStore(tmp_path).get(record["id"])["branch_creation"] == attempt
+    with pytest.raises(BranchCreationConflict):
+        store.finish_branch_creation(record["id"], attempt["id"], "created", created_sha="a" * 40)
+    with pytest.raises(BranchCreationConflict):
+        store.finish_ab_branch_creation(record["id"], operation, expected | {"actor": "other"}, "created")
+    result = store.finish_ab_branch_creation(record["id"], operation, expected, "created")
+    assert result["branch_creation"]["state"] == "created"
+    assert store.finish_ab_branch_creation(record["id"], operation, expected, "created") == result
+
+
+@pytest.mark.parametrize("status", ["pending", "writing", "unknown", "conflict", "failed"])
+def test_ab_non_success_never_becomes_created_or_retries(tmp_path, status):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    result = store.finish_ab_branch_creation(
+        record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], status)
+    assert result["branch_creation"]["state"] == {
+        "pending": "started", "writing": "started", "unknown": "unknown",
+        "conflict": "rejected", "failed": "rejected",
+    }[status]
+    with pytest.raises(BranchCreationConflict):
+        store.begin_ab_branch_creation(record["id"], 1, result["observation_version"], "owner/repo", "a" * 40)
+    if status == "unknown":
+        with pytest.raises(BranchCreationConflict):
+            store.finish_ab_branch_creation(
+                record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], "created")
+
+
+@pytest.mark.parametrize("field", ["action", "repository", "branch", "base", "base_sha", "tenant", "actor"])
+def test_ab_result_must_match_each_immutable_intent_field(tmp_path, field):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    with pytest.raises(BranchCreationConflict):
+        store.finish_ab_branch_creation(
+            record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"] | {field: "wrong"}, "created")
+    assert store.get(record["id"])["branch_creation"]["state"] == "started"
+
+
+def test_ab_result_does_not_reverse_a_concurrent_stop(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    store.set_desired(record["id"], "stopped", AB_OWNER)
+    result = store.finish_ab_branch_creation(
+        record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], "created")
+    assert result["desired"] == "stopped"
+    assert result["generation"] == 2
+    with pytest.raises(ObservationConflict):
+        store.record_observed(record["id"], 1, result["observation_version"], "ready", running_sha="a" * 40)
+
+
+def test_concurrent_ab_attempts_leave_one_durable_intent(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+
+    def begin(_):
+        try:
+            return DevelopmentEnvironmentStore(tmp_path).begin_ab_branch_creation(
+                record["id"], 1, 0, "owner/repo", "a" * 40)
+        except (BranchCreationConflict, ObservationConflict):
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(begin, range(4)))
+    assert sum(result is not None for result in results) == 1
+    assert store.get(record["id"])["branch_creation"]["state"] == "started"
+
+
+def test_ab_intent_rejects_stale_request_wrong_base_and_noncanonical_owner(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "one", "new", "lrb", "dev")
+    with pytest.raises(ObservationConflict):
+        store.begin_ab_branch_creation(record["id"], 2, 0, "owner/repo", "a" * 40)
+    with pytest.raises(ValueError):
+        store.begin_ab_branch_creation(record["id"], 1, 0, "Owner/Repo", "a" * 40)
+    wrong_base, _ = store.create(AB_OWNER, "two", "new", "lrb", "main")
+    with pytest.raises(ValueError):
+        store.begin_ab_branch_creation(wrong_base["id"], 1, 0, "owner/repo", "a" * 40)
+    wrong_owner, _ = store.create("alice", "three", "new", "lrb", "dev")
+    with pytest.raises(ValueError):
+        store.begin_ab_branch_creation(wrong_owner["id"], 1, 0, "owner/repo", "a" * 40)
 
 
 def test_idempotent_requests_persist_and_conflicts_are_rejected(tmp_path):

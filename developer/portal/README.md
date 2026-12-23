@@ -13,6 +13,9 @@ The unmounted portal-to-AppBuilder client keeps delegated tokens and its mTLS
 identity server-side, validates responses against the verified actor and
 original intent, and never retries ambiguous writes. It is not connected to
 the manager, browser or AppBuilder service; PR creation remains disabled.
+The manager's unconnected AB branch journal stores the exact repository,
+branch, base SHA, generation and owner-bound intent before a single attempt.
+An unknown outcome is held rather than automatically retried or adopted.
 
 The unmounted delegation prototype verifies an LM-audience access token and
 current Graph membership, and can request an AB-audience token via OBO. Its
