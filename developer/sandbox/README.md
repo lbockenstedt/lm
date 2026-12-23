@@ -64,12 +64,14 @@ verification. HTTP/API/WebSocket readiness is the manager's responsibility.
 Controller retains a duplicate to shutdown all streams before teardown or
 replacement. Manager calls `release` on closure, logout, group/approval
 revocation; the manager owns that authorization mapping, not the branch or this
-controller. Sixteen simultaneous streams maximum, each expires after five
-minutes; reauthorize/reconnect for longer sessions. Startup recovery kills old
-workers before post-crash service admission because passed FDs can outlive the
-controller. Idle/after-request reconciliation withdraws unverifiable workers and
-retries incomplete cleanup. Unit crashes, blocked commands and external
-root-policy changes still require live failure-injection validation.
+controller. Sixteen simultaneous streams maximum; streams become eligible for
+revocation after five minutes, but only when reconciliation runs. This is not a
+hard deadline: manager and ingress must enforce independent lease deadlines.
+Startup recovery kills old workers before post-crash service admission because
+passed FDs can outlive the controller. Idle/after-request reconciliation
+withdraws unverifiable workers and retries incomplete cleanup. Unit crashes,
+blocked commands and external root-policy changes still require live
+failure-injection validation.
 
 Failed socket shutdown retains the original descriptor and tracking for retry.
 Release, expiry or failed handoff then terminates the worker, verifying container
