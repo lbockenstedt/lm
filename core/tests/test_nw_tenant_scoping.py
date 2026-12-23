@@ -1447,6 +1447,81 @@ def test_only_the_picked_vault_scopes_can_refuse_a_scan(
     assert set(reads) == expected
 
 
+@pytest.mark.parametrize("scanned,tag,bucket,used", [
+    ("acme", "acme", "acme", True),
+    ("acme", "acme", "othercorp", False),       # another tenant's private bucket
+    ("acme", "shared", "othercorp", False),     # the shared tag grants no private bucket
+    ("acme", "shared", "shared", True),
+    ("acme", "acme", "shared", True),
+    ("acme", "acme", "group:west", True),       # acme is a member of the group
+    ("othercorp", "othercorp", "group:west", False),
+    ("group:west", "group:west", "acme", False),  # a group does not reach its members
+    ("acme", "acme", "__admin__", True),        # Setup's "Global Admin > login" choice
+    ("acme", "shared", "__admin__", True),
+    ("default", "default", "__admin__", True),
+    ("default", "", "__admin__", True),
+    ("default", "", "default", True),
+    ("default", "", "othercorp", False),
+    ("acme", "", "__admin__", False),           # unassigned sets are Admin's only
+    ("acme", "othercorp", "__admin__", False),
+])
+def test_stored_set_uses_only_the_buckets_its_tenant_may(
+        monkeypatch, tmp_path, scanned, tag, bucket, used):
+    """A stored set is listed and scanned with, picked or by default, only
+    for its own scope, and never with another tenant's private bucket."""
+    monkeypatch.setattr(access_mod, "_GROUP_MEMBERS", {"group:west": {"acme"}})
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "nw_tenant_cfg": {scanned: {"scan_schedule": {"enabled": True}}},
+        "nw_scan_credentials": [{"id": "set", "name": "Set", "tenant_id": tag,
+                                 "vault_credential": {"bucket": bucket, "name": "login"}}]})
+    _scan_stubs(monkeypatch, hub)
+    reads = []
+
+    async def secret(_hub, read_bucket, name):
+        """Record each vault read."""
+        reads.append(read_bucket)
+        return {"username": "u", "password": "p"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    cookies = {"lm_session": _mint(hub, "admin", tenants=[], admin=True)}
+    listed = c.get(f"/api/nw/scan-credentials?tenant={scanned}", cookies=cookies).json()
+    assert ("set" in [row["id"] for row in listed["instances"]]) is used
+    for picked in (["set"], []):
+        reads.clear()
+        r = c.post("/api/nw/scan", cookies=cookies, json={
+            "tenant": scanned, "credential_ids": picked, "dry_run": True,
+            "spoke_id": "nw-shared", "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
+        assert r.status_code == 200, r.text
+        assert reads == ([bucket] if used else [])
+
+
+@pytest.mark.parametrize("scanned,bucket,used", [
+    ("acme", "acme", True), ("acme", "group:west", True), ("default", "__admin__", True),
+    ("acme", "__admin__", False), ("othercorp", "group:west", False), ("group:west", "acme", False),
+])
+def test_vault_snmp_communities_ride_along_with_every_scan(
+        monkeypatch, tmp_path, scanned, bucket, used):
+    """A tenant group's communities reach its members' scans, and the Global
+    Admin slot's reach the Admin tenant's, as the supernet sweep uses them."""
+    monkeypatch.setattr(access_mod, "_GROUP_MEMBERS", {"group:west": {"acme"}})
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "cred_vault": {"secrets": {bucket: {"ro": {"mode": "hub", "type": "snmp"}}}}})
+    _scan_stubs(monkeypatch, hub)
+
+    async def secret(_hub, _bucket, _name):
+        """Resolve a community."""
+        return {"snmp_community": "public"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    r = c.post("/api/nw/scan", cookies={
+        "lm_session": _mint(hub, "admin", tenants=[], admin=True)}, json={
+        "tenant": scanned, "dry_run": True, "spoke_id": "nw-shared",
+        "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
+    assert r.status_code == 200, r.text
+    sent = next(d for _s, cmd, d in hub.calls if cmd == "NW_SCAN")["credentials"]
+    assert [x["id"] for x in sent] == ([f"snmp:{bucket}:ro"] if used else [])
+
+
 def test_scan_schedules_narrow_to_the_selected_tenant_in_any_case(monkeypatch, tmp_path):
     """A Global Admin's ?tenant= names a tenant in any case (fleet rule 6.1).
     A tenant admin's reaches the list only spelt as their tenants list has

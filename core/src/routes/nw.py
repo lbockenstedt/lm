@@ -6,6 +6,7 @@ import ipaddress
 import json
 import time
 
+import cred_vault
 import instance_vault
 import nw_exclusions
 import nw_seen_hosts
@@ -1255,11 +1256,22 @@ def _public_scan_credential(record, include_vault_reference=False):
 
 
 def _scan_credential_binding_allowed(record):
-    """A shared set cannot grant access to a private tenant's vault bucket."""
+    """Whether a set may use the vault bucket it refers to. Tagging a set never
+    grants another tenant's private bucket. Allowed buckets:
+    - the set's own tenant's (an unassigned set belongs to Admin);
+    - a tenant group's that tenant is a member of, never the reverse;
+    - the shared tenant's;
+    - the Global Admin slot: only a Global Admin can save a reference to it
+      (instance_vault.validate_ref), so the tag is that admin's grant."""
     ref = instance_vault._normalize_ref(record)
-    return (not ref or access.same_tenant(ref["bucket"], record.get("tenant_id"))
-            or (access.shared_tenant_id()
-                and access.same_tenant(ref["bucket"], access.shared_tenant_id())))
+    if not ref:
+        return True
+    bucket = ref["bucket"]
+    owner = access.raw_tenant_id(record.get("tenant_id")) or access.ADMIN_TENANT_ID
+    shared = access.shared_tenant_id()
+    return bool(bucket == cred_vault.ADMIN_BUCKET
+                or access.tenant_in(owner, bucket)
+                or (shared and access.same_tenant(bucket, shared)))
 
 
 def _scan_credential_scope_allowed(record, tenant_id):
@@ -3159,9 +3171,7 @@ def register(app, hub, ctx):
             from routes.monitoring import vault_snmp_scan_sets
             have = {c.get("id") for c in chosen}
             chosen = chosen + [c for c in vault_snmp_scan_sets(hub, tenant_id)
-                               if c["id"] not in have
-                               and _scan_credential_scope_allowed(c, tenant_id)
-                               and _scan_credential_binding_allowed(c)]
+                               if c["id"] not in have]
         if not chosen:
             # Credentials are OPTIONAL. With none selected the scan still runs
             # as a DISCOVERY-ONLY pass: every candidate IP is TCP-probed for
