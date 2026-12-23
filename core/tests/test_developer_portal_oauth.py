@@ -12,6 +12,8 @@ import httpx
 import jwt
 import pytest
 
+from developer.portal.ab_head_gate import ABHeadGate, HeadSnapshot, HeadUnavailable
+from developer.portal.authorization import VerifiedEntraIdentity
 from developer.portal.delegation import DelegationBroker, DelegationConfig
 from developer.portal.oauth import OAuthConfig, OAuthDenied, OAuthSessions, OAuthUnavailable
 from developer.portal.session_authority import SessionAuthority
@@ -171,6 +173,40 @@ async def login(provider, oauth):
     start, query = provider.start(oauth)
     credential = await oauth.callback(start.cookie, query["state"][0], "synthetic-code")
     return start, query, credential
+
+
+def test_refresh_during_head_read_revokes_old_session(signing_key):
+    """A real prototype OAuth refresh invalidates an in-flight owner-bound read."""
+    async def exercise():
+        provider = IdentityProvider(signing_key)
+        authority, oauth = provider.make()
+        _, _, credentials = await login(provider, oauth)
+        access = await oauth.authenticate(credentials.cookie, ORIGIN)
+        env_id = "a" * 32
+        snapshot = HeadSnapshot(
+            env_id, 1, 0, "running", f"{TENANT}:{USER}", "new",
+            "feature/name", "dev", "owner/repo", None,
+        )
+
+        async def get_snapshot(requested):
+            assert requested == env_id
+            return snapshot
+
+        rotated = []
+
+        class FakeAB:
+            async def dev_head(self, _token, repository):
+                assert repository == "owner/repo"
+                rotated.append(await oauth.refresh(credentials.cookie, ORIGIN, credentials.csrf))
+                return VerifiedEntraIdentity(TENANT, USER, frozenset({GROUP})), "b" * 40
+
+        gate = ABHeadGate(sessions=authority, get_snapshot=get_snapshot, ab=FakeAB())
+        with pytest.raises(HeadUnavailable):
+            await gate.dev_head(access.session_ref, env_id)
+        assert len(rotated) == 1
+        assert (await oauth.authenticate(rotated[0].cookie, ORIGIN)).session_ref != access.session_ref
+
+    asyncio.run(exercise())
 
 
 def test_callback_binds_pkce_nonce_tokens_and_server_refresh(signing_key):
