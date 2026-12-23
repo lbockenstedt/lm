@@ -36,6 +36,12 @@ The unmounted browser-session prototype separates opaque browser and CSRF
 proofs from server-held LM tokens. Rotation accepts an already-acquired LM
 token and revokes the old local session; it does not implement OAuth refresh.
 Expiry requires host-driven sweeps and authenticated stream supervision.
+The unmounted Entra OAuth prototype adds one-use browser-bound state, nonce
+and PKCE, checks both token identities and keeps refresh tokens in memory.
+Refresh rotates the browser session without extending its absolute lifetime.
+Ambiguous refreshes discard the local session; logout does not revoke the
+token at Entra. Activation also needs callback parameter uniqueness, rate
+limits, confidential HTTPS and scheduled cleanup.
 An unmounted read-only gate can bind an AB dev-head lookup to the current
 owner, session and manager snapshot; it does not create branches or expose a
 browser route.

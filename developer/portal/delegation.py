@@ -209,49 +209,16 @@ class DelegationBroker:
         client_id: str, scope: str,
     ) -> dict:
         """Verify an Entra v2 delegated access token, never an ID-token proxy."""
-        if not _is_token(token):
-            raise DelegationDenied("Invalid delegated access token")
-        try:
-            header = jwt.get_unverified_header(token)
-        except jwt.PyJWTError:
-            raise DelegationDenied("Invalid delegated access token") from None
-        kid = header.get("kid")
-        if header.get("alg") != "RS256" or not isinstance(kid, str) or not 1 <= len(kid) <= 256:
-            raise DelegationDenied("Invalid delegated access token")
         cfg = self._config
-        issuer = f"https://login.microsoftonline.com/{cfg.tenant_id}/v2.0"
-        metadata_url = f"{issuer}/.well-known/openid-configuration"
-        keys_url = f"https://login.microsoftonline.com/{cfg.tenant_id}/discovery/v2.0/keys"
-        metadata = _json_object(await _request(client, "GET", metadata_url))
-        if metadata.get("issuer") != issuer or metadata.get("jwks_uri") != keys_url:
-            raise DelegationUnavailable("Identity service metadata invalid")
-        jwks = _json_object(await _request(client, "GET", keys_url)).get("keys")
-        if not isinstance(jwks, list) or not jwks:
-            raise DelegationUnavailable("Signing keys unavailable")
-        matches = [
-            key for key in jwks if isinstance(key, dict) and key.get("kid") == kid
-            and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
-            and key.get("alg", "RS256") == "RS256"
-            and key.get("issuer", issuer) in (
-                issuer, "https://login.microsoftonline.com/{tenantid}/v2.0",
-            )
-        ]
-        if len(matches) != 1:
-            raise DelegationDenied("Invalid delegated access token")
+        claims = await _verify_entra_jwt(
+            client, token, tenant_id=cfg.tenant_id, audience=audience,
+            required=["exp", "iat", "nbf", "iss", "aud", "tid", "oid", "azp", "scp", "ver"],
+        )
         try:
-            key = jwt.PyJWK.from_dict(matches[0], algorithm="RS256").key
-            claims = jwt.decode(
-                token, key=key, algorithms=["RS256"], audience=audience,
-                issuer=issuer,
-                options={
-                    "require": ["exp", "iat", "nbf", "iss", "aud", "tid", "oid", "azp", "scp", "ver"],
-                    "strict_aud": True,
-                },
-            )
             tenant = _guid(claims.get("tid"), "tenant id")
             oid = _guid(claims.get("oid"), "object id")
             azp = _guid(claims.get("azp"), "client id")
-        except (jwt.PyJWTError, PortalAuthorizationError, TypeError, ValueError, OverflowError):
+        except (PortalAuthorizationError, TypeError, ValueError):
             raise DelegationDenied("Invalid delegated access token") from None
         scopes = claims.get("scp")
         expires_at = claims.get("exp")
@@ -298,6 +265,48 @@ def _is_token(value: object) -> bool:
         isinstance(value, str) and 0 < len(value) <= _MAX_TOKEN_LENGTH
         and all(33 <= ord(char) <= 126 for char in value)
     )
+
+
+async def _verify_entra_jwt(
+    client: httpx.AsyncClient, token: str, *, tenant_id: str, audience: str,
+    required: list[str],
+) -> dict:
+    """Verify one Entra v2 token with the fixed tenant metadata and signing key."""
+    if not _is_token(token):
+        raise DelegationDenied("Invalid identity token")
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError:
+        raise DelegationDenied("Invalid identity token") from None
+    kid = header.get("kid")
+    if header.get("alg") != "RS256" or not isinstance(kid, str) or not 1 <= len(kid) <= 256:
+        raise DelegationDenied("Invalid identity token")
+    issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
+    keys_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
+    metadata = _json_object(await _request(client, "GET", f"{issuer}/.well-known/openid-configuration"))
+    if metadata.get("issuer") != issuer or metadata.get("jwks_uri") != keys_url:
+        raise DelegationUnavailable("Identity service metadata invalid")
+    jwks = _json_object(await _request(client, "GET", keys_url)).get("keys")
+    if not isinstance(jwks, list) or not jwks:
+        raise DelegationUnavailable("Signing keys unavailable")
+    matches = [
+        key for key in jwks if isinstance(key, dict) and key.get("kid") == kid
+        and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
+        and key.get("alg", "RS256") == "RS256"
+        and key.get("issuer", issuer) in (
+            issuer, "https://login.microsoftonline.com/{tenantid}/v2.0",
+        )
+    ]
+    if len(matches) != 1:
+        raise DelegationDenied("Invalid identity token")
+    try:
+        key = jwt.PyJWK.from_dict(matches[0], algorithm="RS256").key
+        return jwt.decode(
+            token, key=key, algorithms=["RS256"], audience=audience, issuer=issuer,
+            options={"require": required, "strict_aud": True},
+        )
+    except (jwt.PyJWTError, TypeError, ValueError, OverflowError):
+        raise DelegationDenied("Invalid identity token") from None
 
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, **kwargs) -> httpx.Response:

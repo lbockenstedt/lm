@@ -8,7 +8,7 @@ All methods run on the authority's single event loop.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
 import math
@@ -16,6 +16,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+from .delegation import _is_token
 from .session_authority import SessionAuthority, SessionDenied, SessionUnavailable
 
 
@@ -73,6 +74,8 @@ class _Record:
     expires_monotonic: float
     hard_expires_at: float
     hard_expires_monotonic: float
+    refresh_token: str | None = field(default=None, repr=False)
+    refresh_id: str | None = field(default=None, repr=False)
 
 
 def _origin(origin: object) -> str:
@@ -204,6 +207,26 @@ class BrowserSessions:
 
     async def create(self, server_held_lm_token: str) -> BrowserCredentials:
         """Create a browser session after a separately authenticated code exchange."""
+        return await self._create(server_held_lm_token, None, None)
+
+    async def create_bound(
+        self, server_held_lm_token: str, expected_identity: tuple[str, str],
+        server_held_refresh_token: str,
+    ) -> BrowserCredentials:
+        """Bind verified OAuth identity and an in-memory refresh token to a session."""
+        if (
+            type(expected_identity) is not tuple or len(expected_identity) != 2
+            or not all(isinstance(value, str) for value in expected_identity)
+            or not _is_token(server_held_refresh_token)
+        ):
+            raise BrowserDenied("Browser session unavailable")
+        return await self._create(server_held_lm_token, expected_identity, server_held_refresh_token)
+
+    async def _create(
+        self, server_held_lm_token: str, expected_identity: tuple[str, str] | None,
+        refresh_token: str | None,
+    ) -> BrowserCredentials:
+        """Create a bounded mapping only after verifying the authority identity."""
         self.expire_due()
         if len(self._records) >= _MAX_BROWSER_SESSIONS:
             raise BrowserUnavailable("Browser sessions unavailable")
@@ -213,6 +236,8 @@ class BrowserSessions:
             new_ref = await self._authority.open_session(server_held_lm_token)
             info = await self._authority.verify_session_info(new_ref)
             wall, monotonic = self._now()
+            if expected_identity is not None and info.identity_key != expected_identity:
+                raise BrowserDenied("Browser session unavailable")
             if (
                 len(self._records) >= _MAX_BROWSER_SESSIONS
                 or sum(r.identity_key == info.identity_key for r in self._records.values()) >= _MAX_PER_IDENTITY
@@ -223,7 +248,7 @@ class BrowserSessions:
             record = _Record(
                 new_ref, info.identity_key, csrf_digest,
                 min(info.expires_at, hard_wall), min(info.expires_monotonic, hard_mono),
-                hard_wall, hard_mono,
+                hard_wall, hard_mono, refresh_token,
             )
             if wall >= record.expires_at or monotonic >= record.expires_monotonic:
                 raise BrowserDenied("Browser session unavailable")
@@ -256,9 +281,19 @@ class BrowserSessions:
 
     async def refresh(
         self, cookie: str, origin: str, csrf: str, server_held_lm_token: str,
+        *, _refresh_id: str | None = None, _replacement_refresh_token: str | None = None,
     ) -> BrowserCredentials:
         """Rotate after trusted reauthentication; this does not perform OAuth refresh."""
         key, record = self._lookup(cookie, origin, csrf, True)
+        if (
+            (record.refresh_id is not None and (
+                _refresh_id != record.refresh_id or not _is_token(_replacement_refresh_token)
+            ))
+            or (record.refresh_id is None and (
+                _refresh_id is not None or _replacement_refresh_token is not None
+            ))
+        ):
+            raise BrowserDenied("Browser session unavailable")
         await self._verified(key, record)
         new_ref = None
         published = False
@@ -278,6 +313,7 @@ class BrowserSessions:
                 min(info.expires_at, record.hard_expires_at),
                 min(info.expires_monotonic, record.hard_expires_monotonic),
                 record.hard_expires_at, record.hard_expires_monotonic,
+                _replacement_refresh_token,
             )
             if wall >= new_record.expires_at or monotonic >= new_record.expires_monotonic:
                 raise BrowserDenied("Browser session unavailable")
@@ -308,3 +344,24 @@ class BrowserSessions:
         """Invalidate the browser mapping and locally revoke existing leases."""
         key, record = self._lookup(cookie, origin, csrf, True)
         self._remove(key, record)
+
+    async def _take_refresh(
+        self, cookie: str, origin: str, csrf: str,
+    ) -> tuple[str, str, tuple[str, str]]:
+        """Atomically consume one stored refresh token before any provider call."""
+        key, record = self._lookup(cookie, origin, csrf, True)
+        await self._verified(key, record)
+        if record.refresh_id is not None or not _is_token(record.refresh_token):
+            raise BrowserDenied("Browser session unavailable")
+        refresh_id = secrets.token_urlsafe(32)
+        self._records[key] = replace(record, refresh_token=None, refresh_id=refresh_id)
+        return record.refresh_token, refresh_id, record.identity_key
+
+    def _abort_refresh(self, cookie: str, origin: str, csrf: str, refresh_id: str) -> None:
+        """Revoke only the still-current ambiguous refresh attempt."""
+        try:
+            key, record = self._lookup(cookie, origin, csrf, True)
+        except BrowserDenied:
+            return
+        if record.refresh_id == refresh_id:
+            self._remove(key, record)
