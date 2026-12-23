@@ -20,6 +20,10 @@ intent. An unknown outcome is held rather than automatically retried or adopted.
 Before accepting work after a restart, the future manager must exclusively own
 the store and call `recover_ab_branch_creations`; unfinished attempts become
 unknown. Recovery is not wired into the bootstrap service.
+The separate manager IPC prototype checks Linux peer UIDs and protected socket
+ownership, but is not installed or started. User sessions, disconnect
+supervision, exclusive manager ownership and end-to-end authorization are
+still required before it can carry workflow operations.
 
 The unmounted delegation prototype verifies an LM-audience access token and
 current Graph membership, and can request an AB-audience token via OBO. Its
