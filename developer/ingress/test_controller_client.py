@@ -28,6 +28,11 @@ CONNECTION = "c" * 32
 @pytest.fixture
 def certificate(tmp_path):
     """Generate an ephemeral certificate for the synthetic loopback server."""
+    return _certificate(tmp_path)
+
+
+def _certificate(tmp_path):
+    """Create independent test-only TLS credentials."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic")])
     now = datetime.now(timezone.utc)
@@ -59,9 +64,11 @@ def _result(port, pem):
     }
 
 
-def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1):
+def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, server_certificate=None):
     """Run a local controller and TLS server, simulating only peer validation."""
     pem, cert_file, key_file = certificate
+    if server_certificate is not None:
+        _, cert_file, key_file = server_certificate
     temporary = tempfile.TemporaryDirectory(prefix="lm-ingress-", dir="/tmp")
     unix_path = os.path.join(temporary.name, "sock")
     server_errors = []
@@ -96,7 +103,8 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1):
                                 assert secure.recv(1) == b"x"
                                 secure.sendall(b"y")
         except (OSError, ssl.SSLError, AssertionError) as exc:
-            server_errors.append(exc)
+            if server_certificate is None:
+                server_errors.append(exc)
         finally:
             tcp.close()
             control.close()
@@ -110,7 +118,7 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1):
     released = []
     monkeypatch.setattr(client, "release", lambda *args: released.append(args))
     try:
-        if change is None and fd_count == 1:
+        if change is None and fd_count == 1 and server_certificate is None:
             connection, stream = client.connect(ENV, INC, 1)
             assert connection == CONNECTION
             with stream:
@@ -143,6 +151,14 @@ def test_missing_or_multiple_fds_are_rejected(tmp_path, monkeypatch, certificate
 def test_wrong_pin_is_rejected_and_released(tmp_path, monkeypatch, certificate):
     """A controller certificate and pin mismatch never becomes a stream."""
     released = _exercise(tmp_path, monkeypatch, certificate, change=lambda result: result.update(tls_sha256="0" * 64))
+    assert released == [(ENV, INC, 1, CONNECTION)]
+
+
+def test_untrusted_tls_certificate_is_rejected(tmp_path, monkeypatch, certificate):
+    """A different server certificate cannot use the trusted descriptor."""
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    released = _exercise(tmp_path, monkeypatch, certificate, server_certificate=_certificate(other_dir))
     assert released == [(ENV, INC, 1, CONNECTION)]
 
 
