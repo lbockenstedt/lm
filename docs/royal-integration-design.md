@@ -93,6 +93,9 @@ damaged. Neither field names another tenant's devices.
 | LM returns no exportable devices at all, and a connection would be removed | Staging stops; the document is not changed |
 | More removals than `-MaxRemovals` (default 10, counting trashed copies; 0 never removes) | Staging stops; the document is not changed |
 
+These stops apply only when a connection would be removed. Otherwise, an older hub or
+an incomplete inventory still adds and updates the devices it does list.
+
 **Last device.** When a tenant's last exportable device is deleted, its connection
 stays and every sync stops with `LM returned no devices`. This is deliberate: an
 empty answer never deletes anything (fleet rule 4.5), even when `complete` is true.
