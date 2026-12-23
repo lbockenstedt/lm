@@ -17,8 +17,8 @@ from .authorization import VerifiedEntraIdentity
 from .session_authority import SessionAuthority, SessionDenied, SessionUnavailable
 
 _OPAQUE_ID = re.compile(r"[0-9a-f]{32}")
-_REPOSITORY = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
-_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}")
+_SHA = re.compile(r"[0-9a-f]{40}")
 _MANAGER_TIMEOUT_SECONDS = 10.0
 
 

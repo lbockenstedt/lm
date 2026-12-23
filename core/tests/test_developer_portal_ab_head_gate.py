@@ -86,6 +86,7 @@ def test_head_result_is_bound_to_owner_and_exact_manager_snapshot():
     {"generation": True}, {"generation": 0}, {"observation_version": False},
     {"observation_version": -1}, {"desired": "stopped"}, {"mode": "existing"},
     {"base_branch": "main"}, {"repository": "Owner/repo"},
+    {"repository": "-owner/repo"},
     {"branch": "feature\nname"}, {"branch_creation": {"state": "started"}},
 ])
 def test_invalid_or_nonowner_manager_intent_never_calls_ab(changes):
@@ -153,6 +154,9 @@ def test_rejects_mismatched_ab_actor_and_malformed_head():
             await gate.dev_head(ref, ENV)
         deps.response_actor = deps.identity
         deps.sha = HEAD + "\n"
+        with pytest.raises(HeadUnavailable):
+            await gate.dev_head(ref, ENV)
+        deps.sha = "b" * 64
         with pytest.raises(HeadUnavailable):
             await gate.dev_head(ref, ENV)
 
