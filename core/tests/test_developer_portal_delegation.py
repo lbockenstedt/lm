@@ -95,13 +95,13 @@ class _IdentityServices:
         """Return synthetic JWKS, current Graph membership and OBO responses."""
         self.calls.append(request)
         if request.url.path.endswith("/.well-known/openid-configuration"):
-            return httpx.Response(200, json=self.metadata)
+            return _json_response(200, self.metadata)
         if request.url.path.endswith("/discovery/v2.0/keys"):
-            return httpx.Response(200, json=self.jwks)
+            return _json_response(200, self.jwks)
         if request.url.host == "graph.microsoft.com":
-            return httpx.Response(self.graph_status, json={"value": self.groups})
+            return _json_response(self.graph_status, {"value": self.groups})
         if request.url.path.endswith("/oauth2/v2.0/token"):
-            return httpx.Response(self.token_status, json=self.token_body)
+            return _json_response(self.token_status, self.token_body)
         raise AssertionError(f"unexpected synthetic service path: {request.url.path}")
 
     def broker(self):
@@ -118,6 +118,45 @@ class _IdentityServices:
             client_assertion_provider=client_assertion,
             transport=httpx.MockTransport(self.handle),
         )
+
+
+def _json_response(status, payload):
+    """Return a streamed test response like the network transport."""
+    return httpx.Response(status, stream=httpx.ByteStream(json.dumps(payload).encode()))
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+def test_identity_response_stream_is_bounded_and_always_closed(encoding):
+    """Oversized chunked and compressed responses are rejected without buffering."""
+    class TrackedStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.reads = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for _ in range(5):
+                self.reads += 1
+                yield b"x" * 100000
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = TrackedStream()
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, headers={"Content-Encoding": encoding}, stream=stream,
+                )
+            )
+        ) as client:
+            with pytest.raises(DelegationUnavailable):
+                await delegation._request(client, "GET", "https://identity.example.test")
+
+    asyncio.run(exercise())
+    assert stream.closed
+    assert stream.reads == (3 if encoding == "identity" else 0)
 
 
 def test_verified_access_token_current_groups_and_certificate_obo(signing_key):

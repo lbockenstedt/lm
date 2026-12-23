@@ -303,13 +303,23 @@ def _is_token(value: object) -> bool:
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, **kwargs) -> httpx.Response:
     """Make one bounded HTTPS call without revealing upstream responses or tokens."""
+    headers = dict(kwargs.pop("headers", {}))
+    headers["Accept-Encoding"] = "identity"
     try:
-        response = await client.request(method, url, **kwargs)
+        async with client.stream(method, url, headers=headers, **kwargs) as response:
+            if (
+                response.status_code != 200
+                or response.headers.get("content-encoding", "identity").lower() != "identity"
+            ):
+                raise DelegationUnavailable("Identity service unavailable")
+            content = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(content) + len(chunk) > _MAX_RESPONSE_BYTES:
+                    raise DelegationUnavailable("Identity service unavailable")
+                content.extend(chunk)
+            return httpx.Response(response.status_code, content=bytes(content))
     except httpx.HTTPError:
         raise DelegationUnavailable("Identity service unavailable") from None
-    if response.status_code != 200 or len(response.content) > _MAX_RESPONSE_BYTES:
-        raise DelegationUnavailable("Identity service unavailable")
-    return response
 
 
 def _json_object(response: httpx.Response) -> dict:
