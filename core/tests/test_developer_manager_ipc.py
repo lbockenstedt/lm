@@ -1,10 +1,12 @@
 """Offline tests for the unmounted manager IPC boundary."""
 
+import asyncio
 import json
 import socket
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,11 @@ import pytest
 
 from core.src.dev_environment_store import DevelopmentEnvironmentStore
 from developer import manager_ipc as module
+from developer.portal.ab_head_gate import ABHeadGate
+from developer.portal.authorization import VerifiedEntraIdentity
+from developer.portal.delegation import VerifiedUserAccess
+from developer.portal.manager_head_provider import ManagerHeadProvider
+from developer.portal.session_authority import SessionAuthority
 
 OWNER = "10000000-0000-0000-0000-000000000001:20000000-0000-0000-0000-000000000002"
 SHA = "a" * 40
@@ -115,9 +122,9 @@ def test_local_socket_roundtrip_rejects_bad_uid(tmp_path, monkeypatch):
     denied = [False]
 
     def peer_uid(_):
-        if threading.current_thread() is threading.main_thread():
-            return 1234
-        return 9999 if denied[0] else 4321
+        if threading.current_thread() is thread:
+            return 9999 if denied[0] else 4321
+        return 1234
 
     monkeypatch.setattr(module, "_peer_uid", peer_uid)
     monkeypatch.setattr(module.os, "geteuid", lambda: 4321)
@@ -129,6 +136,33 @@ def test_local_socket_roundtrip_rejects_bad_uid(tmp_path, monkeypatch):
         result = client.call(_request("snapshot", record["id"]))
         assert result["environment"]["owner"] == OWNER
         assert result["repository"] == "owner/repo"
+
+        async def head_roundtrip():
+            tenant, user = OWNER.split(":")
+            group = "30000000-0000-0000-0000-000000000003"
+            identity = VerifiedEntraIdentity(tenant, user, frozenset({group}))
+
+            async def resolve(token):
+                assert token == "local-token"
+                return VerifiedUserAccess(identity, int(time.time()) + 300)
+
+            async def resource(_):
+                raise AssertionError("head lookup must not authorize streams")
+
+            class AB:
+                async def dev_head(self, token, repository):
+                    assert (token, repository) == ("local-token", "owner/repo")
+                    return identity, SHA
+
+            sessions = SessionAuthority(
+                resolve_user=resolve, get_resource=resource, notify_revocation=lambda _: None,
+                tenant_id=tenant, developer_group_id=group, max_lease_seconds=10)
+            gate = ABHeadGate(sessions=sessions, get_snapshot=ManagerHeadProvider(client).get_snapshot, ab=AB())
+            session = await sessions.open_session("local-token")
+            return await gate.dev_head(session, record["id"])
+
+        head = asyncio.run(head_roundtrip())
+        assert (head.environment_id, head.sha, head.actor) == (record["id"], SHA, OWNER)
         started = client.call(_request(
             "begin", record["id"], actor=OWNER, generation=1, version=0, base_sha=SHA))
         attempt = started["branch_creation"]

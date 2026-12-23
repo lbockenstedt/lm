@@ -32,6 +32,9 @@ or authenticated transport; do not activate it until those are implemented.
 The separate in-process session authority can issue short, fenced connection
 decisions and signal local revocation; it has no browser login, authenticated
 manager channel, revocation delivery, expiry scheduler or stream closure.
+An unmounted read-only gate can bind an AB dev-head lookup to the current
+owner, session and manager snapshot; it does not create branches or expose a
+browser route.
 Initial setup is unavailable until private browser access and administrator
 approval are verified.
 
