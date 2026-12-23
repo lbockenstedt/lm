@@ -138,8 +138,11 @@ decision must bind a verified server-owned Entra session and current Developer
 entitlement to a server-selected environment, exact runtime generation,
 stream ID, permission and bounded deadline. The private manager channel must
 authenticate its peer independently; caller-supplied actor or headers and
-branch claims cannot authenticate the user. Cross-owner connect policy and
-lease duration remain undecided.
+branch claims cannot authenticate the user. The coordinator selected
+owner/admin-only connect as a temporary conservative default, while all
+verified Developers may list environments; this is not a confirmed user
+requirement and must be revisited before enabling access. Lease duration
+remains undecided.
 
 Ingress must validate session, authorization and browser origin/CSRF on each
 request or WebSocket handshake, independently authenticate the manager and
