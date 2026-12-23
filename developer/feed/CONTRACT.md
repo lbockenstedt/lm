@@ -5,18 +5,19 @@ approved production-data design. Both interfaces deny access when their
 trusted callback is absent. Only trusted manager or relay code may supply
 callbacks; branch-controlled callers cannot be trusted to enforce them.
 
-* `resolve_route(identity_context, environment_id, authorize_and_resolve=...)`
+* `inspect_route_metadata(identity_context, environment_id, query_manager=...)`
   accepts a server-established identity context and a 32-character lowercase
   hexadecimal opaque ID. The callback must authenticate
   the context, authorize the requested environment and check readiness in one
   trusted operation. It returns `None` or a mapping with `environment_id`,
   positive integer `generation`, literal `127.0.0.1` host and integer port
-  from 1 through 65535. The helper validates these fields and returns an
-  immutable `RouteTarget`; it re-resolves on every invocation. It does not
-  authenticate the caller or manager, verify readiness itself, proxy, strip
-  headers, isolate cookies, or implement WebSockets. The future gateway must
-  invoke it on every request and WebSocket handshake over an authenticated
-  private manager channel, never using browser-supplied URLs or identity.
+  from 1 through 65535. The helper checks syntax and returns an immutable
+  `UnfencedRouteMetadata`; this is **not a capability to connect**. A callback
+  is not proof of identity, authorization, readiness, or endpoint ownership.
+  A valid loopback address and generation cannot prevent port reuse between
+  inspection and connection. The helper does not open or authorize streams.
+  It does not authenticate the caller or manager, verify readiness itself,
+  proxy, strip headers, isolate cookies, or implement WebSockets.
 * `read_snapshot(environment_id, snapshot_name, is_approved=...)` uses the
   same ID syntax. The trusted relay callback must make an explicit `True`
   approval decision for that environment and snapshot; all other responses
@@ -35,3 +36,28 @@ scrubbing is not approval for branch runtimes. Real source data must not be
 connected until those contracts and the infrastructure boundaries receive
 security review and explicit activation. A synthetic fixture is not evidence
 that any production-derived snapshot is safe.
+
+## Required ingress integration contract (not implemented)
+
+* Authenticate the user through a trusted verified Entra session, authorize
+  Developer access, and authenticate the gateway-to-manager private channel
+  using OS-level peer identity. Neither browser-supplied identity headers nor
+  branch-runtime claims establish either identity.
+* The trusted manager must bind the authorization and current healthy
+  environment generation to the **actual connection**, not just return a
+  host and port. The design must establish peer ownership outside branch
+  control, prevent endpoint substitution or port reuse between authorization
+  and connection, and define cleanup and revocation on stop, restart, update
+  and session/group removal. A manager-mediated stream or a supervisor-held
+  listener may be candidates, not approved implementations.
+* Apply those checks on every HTTP request and WebSocket handshake. Strip
+  untrusted forwarded identity/security headers and manager/portal credentials;
+  enforce per-environment cookie and origin isolation. Define what happens to
+  existing streams when the generation or authorization changes.
+* Integration tests must force stop/restart and port reuse between lookup and
+  connect, a generation change during connection setup, a stale or unhealthy
+  runtime, unauthorized identities, spoofed headers, cross-environment
+  cookies, and authorization removal during HTTP and WebSocket use. Tests
+  must exercise the actual manager, trusted transport and gateway; fake
+  callbacks cannot establish those guarantees. Until the design and tests are
+  security reviewed, no route may forward traffic.
