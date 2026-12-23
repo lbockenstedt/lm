@@ -4459,6 +4459,17 @@ function pxmxCloseAllConsoles() {
     if (modal) modal.remove();
 }
 
+// Badge for a clustered node's reboot readiness, with the reason beside it unless it is ready.
+// The last check, evacuation state and limits are in the tooltip.
+function pxmxReadinessHtml(n, escAttr) {
+    const r = pxmxRebootReadiness(n);
+    if (r.state === 'standalone') return '';
+    const [text, cls] = { ready: ['Ready', 'bg-emerald-50 text-emerald-700'], not_ready: ['Not ready', 'bg-amber-50 text-amber-800'] }[r.state]
+        || ['Readiness unknown', 'bg-slate-100 text-slate-500'];
+    const why = r.state === 'ready' ? '' : ` <span class="text-xs text-slate-500">${escAttr(r.reason)}</span>`;
+    return ` <span title="${escAttr(`${r.title} ${pxmxEvacObservation(n)}`)}" class="px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${cls}">${text}</span>${why}`;
+}
+
 // Render the clickable Nodes table; the selected row is highlighted.
 // Short Proxmox version for table display: 'pve-manager/9.2.3/abc123' -> '9.2.3'.
 // Falls back to the raw string if no N.N.N group is found, or '' when absent.
@@ -4488,13 +4499,48 @@ function pxmxMaintBadge(n) {
     return `<span data-pxmx-maint-icon title="In HA maintenance mode" class="inline-flex align-text-bottom text-amber-600 ml-1"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-label="In maintenance mode"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M21.75 6.75a4.5 4.5 0 01-4.884 4.484c-1.076-.091-2.264.071-2.95.904l-7.152 8.684a2.548 2.548 0 11-3.586-3.586l8.684-7.152c.833-.686.995-1.874.904-2.95a4.5 4.5 0 016.336-4.486l-3.276 3.276a3.004 3.004 0 002.25 2.25l3.276-3.276c.256.565.398 1.192.398 1.852z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M4.867 19.125h.008v.008h-.008v-.008z"></path></svg></span>`;
 }
 
+// A missing, malformed or expired hub assessment never enables reboot. A host the hub verified as
+// standalone has no cluster to assess: 'standalone' allows reboot, and its agent checks the guests.
+function pxmxRebootReadiness(n) {
+    const r = n.reboot_readiness || {};
+    if (r.state === 'standalone' && n.status === 'online' && !n.offline) {
+        return { state: 'standalone', reason: '', last: 'never', title: '', allowed: true };
+    }
+    const now = Date.now() / 1000;
+    const checked = typeof r.checked_at === 'number' && Number.isFinite(r.checked_at)
+        && r.checked_at > 0 && r.checked_at <= now;
+    const fresh = checked && typeof r.expires_at === 'number' && Number.isFinite(r.expires_at)
+        && r.expires_at > now;
+    const state = fresh && n.status === 'online' && !n.offline && ['ready', 'not_ready'].includes(r.state)
+        ? r.state : 'unknown';
+    const last = checked ? new Date(r.checked_at * 1000).toLocaleString() : 'never';
+    const reason = !fresh ? 'Readiness evidence is missing or stale.'
+        : n.status !== 'online' || n.offline ? 'The node is not reachable.'
+        : typeof r.reason === 'string' && r.reason.trim() ? r.reason
+        : state === 'ready' ? 'Safety checks passed.' : 'Reboot safety is not verified.';
+    return { state, reason, last, allowed: state === 'ready', title: `${reason} Last checked: ${last}. LM-coordinated operations only; external actions cannot be prevented.` };
+}
+
+// Evacuation counts are unbound observations, not proof of movement or completion.
+function pxmxEvacObservation(n) {
+    const o = n.evacuation_observation || {};
+    if (o.state !== 'observed' || typeof o.expires_at !== 'number' || o.expires_at <= Date.now() / 1000) {
+        return 'Evacuation observation unavailable.';
+    }
+    const d = o.drain_failure_detail || {};
+    const failure = d.state === 'failed' && d.code === 'inventory_config_unreadable'
+        ? ' Previous drain could not read a guest configuration; check guest ownership and configuration access.'
+        : d.state === 'failed' ? ' A previous drain failed; reconcile it before retrying.' : '';
+    return `Evacuation movement and completion unknown; task association unverified.${failure}`;
+}
+
 // Render the clickable Nodes table; the selected row is highlighted.
 function renderPxmxNodes() {
     const wrap = document.getElementById('pxmx-nodes-wrap');
     if (!wrap) return;
     const sel = window._pxmxNodeSel;
     const cols = ['Cluster', 'Node', 'Status', 'CPU %', 'Cores', 'RAM Used', 'RAM Total', 'Version', ''];
-    const escAttr = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const escAttr = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
     const escJs   = s => String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     // Sort by Cluster then Node (numeric-aware so …svr-2/-3/-10 order
     // naturally, not lexically) — mirrors the VM Server fleet table's host
@@ -4514,7 +4560,7 @@ function renderPxmxNodes() {
         return `<tr data-node-key="${escAttr(key)}" onclick="openNodeVms('${escJs(key)}')" class="border-b border-slate-100 cursor-pointer ${selCls}">
             <td class="px-4 py-2 text-xs text-slate-500">${n.cluster ? String(n.cluster).toUpperCase() : '—'}</td>
             <td class="px-4 py-2 font-medium">${String(n.node || '').toUpperCase()}${pxmxClusterBadge(n)}${pxmxMaintBadge(n)}</td>
-            <td class="px-4 py-2"><span class="px-2 py-0.5 rounded-full text-xs font-medium ${statusCls}">${n.status}</span></td>
+            <td class="px-4 py-2"><span class="px-2 py-0.5 rounded-full text-xs font-medium ${statusCls}">${n.status}</span>${pxmxReadinessHtml(n, escAttr)}</td>
             <td class="px-4 py-2">${n.cpu_usage ?? '—'}%</td>
             <td class="px-4 py-2">${n.cpu_cores ?? '—'}</td>
             <td class="px-4 py-2">${ramUsedGb} GB</td>
@@ -4544,6 +4590,7 @@ function renderPxmxNodes() {
 const _pxmxNodeOps = new Map();
 const _PXMX_NODE_OP_TIMEOUT = { enter: 300000, exit: 300000, reboot: 1200000 };
 let _pxmxNodeOpsTimer = null;
+let _pxmxNodeOpsDelay = 0;
 
 // The Maintenance ON/OFF switch (the sync-sources pill switch) and, once the
 // agent reports the node in maintenance, the Reboot button. While a change
@@ -4569,10 +4616,11 @@ function pxmxNodeControlsHtml(n, escAttr) {
                 class="relative inline-flex h-5 w-10 items-center rounded-full transition-colors ${on ? 'bg-primary' : 'bg-slate-300'} ${pend ? 'opacity-50 cursor-wait' : ''}"><span class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${on ? 'translate-x-5' : 'translate-x-1'}"></span></button>
             <span data-pxmx-maint-state class="text-xs font-semibold ${on ? 'text-amber-700' : 'text-slate-500'}">${label}</span>
         </span>`;
+    const ready = pxmxRebootReadiness(n);
     const reboot = (on && !pend)
-        ? `<button data-pxmx-reboot="${escAttr(n.node)}" ${nodeAttrs}
-                class="text-xs text-blue-700 hover:text-blue-900 font-medium mr-3"
-                title="Reboot this node (it is in maintenance mode)">Reboot</button>`
+        ? `<button data-pxmx-reboot="${escAttr(n.node)}" ${nodeAttrs} ${ready.allowed ? '' : 'disabled'}
+                class="text-xs text-blue-700 hover:text-blue-900 font-medium mr-3 disabled:opacity-50 disabled:cursor-not-allowed"
+                title="${ready.allowed ? 'Reboot this node (it is in maintenance mode)' : escAttr(ready.reason)}">Reboot</button>`
         : '';
     return sw + reboot;
 }
@@ -4614,16 +4662,28 @@ function pxmxExpireNodeOps() {
     }
 }
 
-// While node operations are pending and the Nodes table is shown, re-read the
-// node list every 10 s, settle the pending entries and redraw the table.
+// How soon the Nodes table needs its next read: 10 s while an operation is pending, 30 s while
+// clustered nodes show a readiness badge (its evidence expires after a few minutes), else 0 (never).
+function pxmxNodePollDelay() {
+    if (_pxmxNodeOps.size) return 10000;
+    return (window._pxmxNodes || []).some(n => n && n.reboot_readiness
+        && n.reboot_readiness.state !== 'standalone') ? 30000 : 0;
+}
+
+// While the Nodes table is shown and needs it (pxmxNodePollDelay), re-read the
+// node list, settle the pending operations and redraw the table.
 function pxmxScheduleNodeOpsPoll() {
-    if (_pxmxNodeOpsTimer || !_pxmxNodeOps.size) return;
+    const delay = pxmxNodePollDelay();
+    // A pending operation replaces a slower readiness timer.
+    if (!delay || (_pxmxNodeOpsTimer && _pxmxNodeOpsDelay <= delay)) return;
+    clearTimeout(_pxmxNodeOpsTimer);
+    _pxmxNodeOpsDelay = delay;
     _pxmxNodeOpsTimer = setTimeout(async () => {
         _pxmxNodeOpsTimer = null;
-        // Only while the Nodes table is shown and an operation still waits.
+        // Only while the Nodes table is shown and still needs it.
         if (!document.getElementById('pxmx-nodes-wrap')) return;
         pxmxExpireNodeOps();
-        if (!_pxmxNodeOps.size) { renderPxmxNodes(); return; }
+        if (!pxmxNodePollDelay()) { renderPxmxNodes(); return; }
         try {
             // Read the node list for the tenant shown now.
             const tenant = currentTenant;   // the tenant this read is for
@@ -4637,12 +4697,13 @@ function pxmxScheduleNodeOpsPoll() {
             if (currentTenant === tenant && pxmxNodeListIsLive(d) && Array.isArray(window._pxmxNodes)) {
                 window._pxmxNodes.splice(0, window._pxmxNodes.length, ...d.nodes);
                 pxmxReconcileNodeOps(d.nodes);
-                renderPxmxNodes();
             }
         } catch (e) { console.warn('node state poll failed', e); }
-        // Poll again either way, until no operation waits.
+        // Redraw after a failed read too, so expired readiness evidence reads unknown.
+        renderPxmxNodes();
+        // Poll again either way, while the table still needs it.
         pxmxScheduleNodeOpsPoll();
-    }, 10000);
+    }, delay);
 }
 
 // The pending operation shown on a node row: matched by cluster and name, or
@@ -4676,7 +4737,18 @@ function pxmxStartNodeOp(node, cluster, op) {
 // message shows as an error toast.
 async function pxmxRebootNode(node, cluster) {
     if (!node) return;
+    const row = (window._pxmxNodes || []).find(n => pxmxNodeKey(n.cluster, n.node) === pxmxNodeKey(cluster, node));
+    const before = row && pxmxRebootReadiness(row);
+    if (!before || !before.allowed) {
+        showToast(`Reboot readiness is not verified. ${before ? before.reason : ''}`.trim(), 'error');
+        return;
+    }
     if (!await showConfirmToast(`Reboot ${node}? It is in maintenance mode.`)) return;
+    const latest = (window._pxmxNodes || []).find(n => pxmxNodeKey(n.cluster, n.node) === pxmxNodeKey(cluster, node));
+    if (!latest || !pxmxRebootReadiness(latest).allowed) {
+        showToast('Reboot readiness is no longer verified.', 'error');
+        return;
+    }
     try {
         const res = await fetch('/api/pxmx/server/reboot?tenant=' + encodeURIComponent(currentTenant || ''), {
             method: 'POST', credentials: 'same-origin',

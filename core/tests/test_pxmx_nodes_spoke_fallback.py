@@ -31,6 +31,87 @@ from routes import pxmx
 from warm_cache import STALE_AFTER_S, WarmCacheMixin
 
 
+def test_readiness_attachment_is_unique_scoped_and_never_mutates_cached_rows():
+    node = {"kind": "agent", "id": "ag-1", "agent_id": "ag-1", "spoke_id": "sp",
+            "pve_cluster": {"node": "pve1", "name": "lab", "nodes": 2}}
+    hub = SimpleNamespace(
+        osu_snapshot=lambda: {"nodes": [node]},
+        _osu_node_tenant_id=lambda n: "acme",
+        _osu_cluster_readiness=lambda n, mode: {"state": "not_ready", "reason": "busy"},
+        _osu_cluster_observation=lambda n: {"state": "observed", "progress": "unknown"},
+    )
+    row = {"node": "pve1", "cluster": "lab", "agent_id": "ag-1", "spoke_id": "sp", "status": "online"}
+    source = {"nodes": [row]}
+    result = pxmx._pxmx_attach_readiness(hub, source, "acme")
+    assert result["nodes"][0]["reboot_readiness"]["state"] == "not_ready"
+    assert result["nodes"][0]["evacuation_observation"]["progress"] == "unknown"
+    assert "reboot_readiness" not in row
+    # No tenant is the Global Admin's all-tenants view, whose rows are already scoped.
+    assert pxmx._pxmx_attach_readiness(hub, source, None)["nodes"][0]["reboot_readiness"]["state"] == "not_ready"
+    for data, tenant in ((source, "other"), ({**source, "stale": True}, "acme")):
+        got = pxmx._pxmx_attach_readiness(hub, data, tenant)["nodes"][0]
+        assert got["reboot_readiness"]["state"] == got["evacuation_observation"]["state"] == "unknown"
+    hub.osu_snapshot = lambda: {"nodes": [node, {**node}]}
+    assert pxmx._pxmx_attach_readiness(hub, source, "acme")["nodes"][0]["reboot_readiness"]["state"] == "unknown"
+
+
+def _attached(nodes, **row):
+    """The readiness a pve1 row gets when the hub knows ``nodes``; echoes the assessed node and mode."""
+    hub = SimpleNamespace(
+        osu_snapshot=lambda: {"nodes": nodes}, _osu_node_tenant_id=lambda n: "acme",
+        _osu_cluster_readiness=lambda n, mode: {"state": "ready", "node": n["id"], "mode": mode},
+        _osu_cluster_observation=lambda n: {"state": "unknown"})
+    row = {"node": "pve1", "cluster": "lab", "agent_id": "ag-1", "spoke_id": "sp", "status": "online", **row}
+    return pxmx._pxmx_attach_readiness(hub, {"nodes": [row]}, "acme")["nodes"][0]["reboot_readiness"]
+
+
+def test_a_row_reported_by_a_peers_agent_is_assessed_as_its_own_node():
+    """Any member can report a clustered node, so the row's agent_id may be another node's."""
+    nodes = [{"kind": "agent", "id": f"ag-{i}", "agent_id": f"ag-{i}", "spoke_id": "sp",
+              "pve_cluster": {"node": f"pve{i}", "name": "lab", "nodes": 2}} for i in (1, 2)]
+    assert _attached(nodes, agent_id="ag-2") == {"state": "ready", "node": "ag-1", "mode": "drain"}
+    assert _attached(nodes, agent_id="ag-2", maintenance=True)["mode"] == "reboot"
+    assert _attached(nodes, cluster="other")["state"] == "unknown"
+    assert _attached(nodes, spoke_id="sp-2")["state"] == "unknown"
+
+
+def test_telemetry_of_a_peer_in_maintenance_overrides_an_older_ready():
+    nodes = [{"kind": "agent", "id": f"ag-{i}", "agent_id": f"ag-{i}", "spoke_id": "sp",
+              "pve_cluster": {"node": f"pve{i}", "name": "lab", "nodes": 2}} for i in (1, 2)]
+    hub = SimpleNamespace(
+        osu_snapshot=lambda: {"nodes": nodes}, _osu_node_tenant_id=lambda n: "acme",
+        _osu_cluster_readiness=lambda n, mode: {"state": "ready", "reason": "Safety checks passed."},
+        _osu_cluster_observation=lambda n: {"state": "unknown"})
+    common = {"cluster": "lab", "agent_id": "ag-1", "spoke_id": "sp", "status": "online"}
+
+    def states(**peer):
+        """Readiness of pve1 and of its peer pve2."""
+        rows = [{**common, "node": "pve1"}, {**common, "node": "pve2", **peer}]
+        return [r["reboot_readiness"] for r in pxmx._pxmx_attach_readiness(hub, {"nodes": rows}, "acme")["nodes"]]
+
+    assert [r["state"] for r in states()] == ["ready", "ready"]
+    first, second = states(maintenance=True)
+    assert first == {"state": "not_ready", "reason": "PVE2 is in maintenance mode."}
+    assert second["state"] == "ready"
+    assert states(maintenance=True, cluster="other")[0]["state"] == "ready"
+
+
+def test_only_a_verified_standalone_host_skips_the_cluster_assessment():
+    node = {"kind": "agent", "id": "ag-1", "agent_id": "ag-1", "spoke_id": "sp", "eligible": True,
+            "features": ["reboot", "maintenance", "maintenance-safety-v2"], "pve_cluster": {}}
+    row = {"cluster": "pve1"}
+    assert _attached([node], **row) == {"state": "standalone"}
+    # A failed or missing check, an agent too old to report a cluster or to tell "no cluster" from a
+    # failed read, a malformed report, and a known cluster member.
+    for change in ({"eligible": None}, {"features": ["reboot"]}, {"features": ["reboot", "maintenance"]},
+                   {"pve_cluster": None}, {"pve_cluster": {"nodes": 2}},
+                   {"pve_cluster": {"node": "pve1", "name": "lab", "nodes": 2}}):
+        assert _attached([{**node, **change}], **row) == {"state": "unknown"}
+    assert _attached([node], cluster="lab") == {"state": "unknown"}
+    assert _attached([node], cluster=None) == {"state": "unknown"}
+    assert _attached([node, {**node}], **row) == {"state": "unknown"}
+
+
 class _State:
     def __init__(self):
         self.system_state = {}
