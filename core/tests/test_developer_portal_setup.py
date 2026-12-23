@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from developer.portal import setup_server
 from developer.portal.setup_server import (
     LoopbackSetupServer,
     SetupError,
@@ -77,6 +78,65 @@ def test_enrollment_rejects_expired_proof_and_short_password(tmp_path):
             state_path, proof, "correct horse battery staple 123", now=1000 + 15 * 60
         )
     assert get_setup_status(state_path)["setup_required"] is True
+
+
+def test_fresh_state_paths_do_not_share_default_sessions(tmp_path):
+    """Missing and incomplete state files must get independent session maps."""
+    first = setup_server._read_state(tmp_path / "first.json")
+    first["sessions"]["other-session"] = {"expires_at": 2000}
+    second = setup_server._read_state(tmp_path / "second.json")
+    partial_path = tmp_path / "partial.json"
+    partial_path.write_text('{"version":1}')
+    partial_path.chmod(0o600)
+    partial = setup_server._read_state(partial_path)
+    assert second["sessions"] == {}
+    assert partial["sessions"] == {}
+    second["sessions"]["second-session"] = {"expires_at": 2000}
+    assert "second-session" not in partial["sessions"]
+
+
+def test_enrollment_checks_expiry_after_lock_acquired(tmp_path, monkeypatch):
+    """A proof expiring while queued for the state lock cannot enroll."""
+    state_path = _state_path(tmp_path)
+    proof = issue_enrollment_proof(state_path, now=1000)
+    lock = setup_server._lock_for(Path(state_path))
+    waiting = threading.Event()
+    clock = [1899]
+    original_lock_for = setup_server._lock_for
+
+    def signal_lock_request(path):
+        """Signal that the enrollment thread is about to wait for the lock."""
+        waiting.set()
+        return original_lock_for(path)
+
+    monkeypatch.setattr(setup_server, "_lock_for", signal_lock_request)
+    monkeypatch.setattr(setup_server.time, "time", lambda: clock[0])
+    results = []
+
+    def enroll():
+        """Capture the enrollment result without losing thread exceptions."""
+        try:
+            complete_enrollment(state_path, proof, "correct horse battery staple 123")
+            results.append("accepted")
+        except Exception as exc:
+            results.append(exc)
+
+    with lock:
+        worker = threading.Thread(target=enroll, daemon=True)
+        worker.start()
+        assert waiting.wait(timeout=5)
+        clock[0] = 1900
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(results) == 1
+    assert isinstance(results[0], SetupError)
+    assert "expired" in str(results[0])
+    assert get_setup_status(state_path)["setup_required"] is True
+
+    session, _ = complete_enrollment(
+        state_path, proof, "correct horse battery staple 123", now=1899
+    )
+    assert validate_session(state_path, session, now=1900)
 
 
 def test_password_login_lockout_persists_and_recovers(tmp_path):

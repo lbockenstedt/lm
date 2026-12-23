@@ -7,6 +7,7 @@ the production identity integration.
 
 from __future__ import annotations
 
+import copy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import fcntl
@@ -99,7 +100,7 @@ def _read_state(path: Path) -> dict:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return dict(_DEFAULT_STATE)
+        return copy.deepcopy(_DEFAULT_STATE)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
@@ -114,7 +115,7 @@ def _read_state(path: Path) -> dict:
             os.close(fd)
     if not isinstance(data, dict) or data.get("version") != 1:
         raise SetupError("unsupported setup state format")
-    state = dict(_DEFAULT_STATE)
+    state = copy.deepcopy(_DEFAULT_STATE)
     state.update(data)
     return state
 
@@ -259,12 +260,12 @@ def complete_enrollment(
         raise SetupError("enrollment proof is invalid, expired, or already used")
     if not _valid_password(password):
         raise SetupError("password must be 14–128 characters without control characters")
-    current_time = time.time() if now is None else now
     session_token = secrets.token_urlsafe(32)
     csrf_token = secrets.token_urlsafe(32)
 
     def consume(state):
         """Check and consume the one-time proof under the state lock."""
+        current_time = time.time() if now is None else now
         enrollment = state.get("enrollment") or {}
         submitted_hash = _token_hash(proof)
         stored_hash = enrollment.get("token_hash", "")
