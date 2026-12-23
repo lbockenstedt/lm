@@ -87,6 +87,15 @@ class StreamDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionInfo:
+    """Verified identity and deadlines without exposing the server-held token."""
+
+    identity_key: tuple[str, str]
+    expires_at: float
+    expires_monotonic: float
+
+
+@dataclass(frozen=True, slots=True)
 class Revocation:
     """In-process notification; a real authenticated distributor is still required."""
 
@@ -351,6 +360,21 @@ class SessionAuthority:
             self._invalidate(session_ref, "identity_changed")
             raise SessionDenied("Session authorization denied")
         return session, user
+
+    async def verify_session_info(self, session_ref: str) -> SessionInfo:
+        """Return current verified session metadata to trusted in-process callers."""
+        session, user = await self._verified_session(session_ref)
+        return SessionInfo(user.identity.key, session.expires_at, session.expires_monotonic)
+
+    def session_info(self, session_ref: str) -> SessionInfo:
+        """Check local liveness without claiming to refresh group membership."""
+        wall, monotonic = self._now()
+        session = self._active(session_ref, wall, monotonic)
+        return SessionInfo(session.identity_key, session.expires_at, session.expires_monotonic)
+
+    def clock_snapshot(self) -> tuple[float, float]:
+        """Use the authority's loop-bound, drift-checked clock for session consumers."""
+        return self._now()
 
     async def _issue(
         self, session_ref: str, fence: ResourceFence, connection_id: str,

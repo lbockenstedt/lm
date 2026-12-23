@@ -32,6 +32,10 @@ or authenticated transport; do not activate it until those are implemented.
 The separate in-process session authority can issue short, fenced connection
 decisions and signal local revocation; it has no browser login, authenticated
 manager channel, revocation delivery, expiry scheduler or stream closure.
+The unmounted browser-session prototype separates opaque browser and CSRF
+proofs from server-held LM tokens. Rotation accepts an already-acquired LM
+token and revokes the old local session; it does not implement OAuth refresh.
+Expiry requires host-driven sweeps and authenticated stream supervision.
 An unmounted read-only gate can bind an AB dev-head lookup to the current
 owner, session and manager snapshot; it does not create branches or expose a
 browser route.
