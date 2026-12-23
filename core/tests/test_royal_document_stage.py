@@ -110,6 +110,229 @@ if (-not $rejected) { throw 'Unprotected source document was accepted.' }
 
 
 @pytest.mark.skipif(not PWSH or not MODULES, reason="RoyalDocument PowerShell module unavailable")
+def test_staging_removes_only_confirmed_removals(tmp_path):
+    """Remove a connection only when LM confirms it, within the limit, and keep the rest."""
+    env = {
+        **os.environ,
+        "PSModulePath": MODULES + os.pathsep + os.environ.get("PSModulePath", ""),
+        "TEST_DIR": str(tmp_path),
+        "STAGE_SCRIPT": str(SCRIPT),
+    }
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Import-Module RoyalDocument.PowerShell
+$password = ConvertTo-SecureString 'fixture-only-password' -AsPlainText -Force
+$source = Join-Path $env:TEST_DIR 'source.rtsz'
+$store = New-RoyalStore -UserName 'fixture'
+$doc = New-RoyalDocument -Store $store -Name 'fixture' -FileName $source -Password $password
+$folder = New-RoyalObject -Folder $doc -Type RoyalFolder -Name 'LM inventory'
+$other = New-RoyalObject -Folder $doc -Type RoyalFolder -Name 'Other'
+function Add-Fixture($Parent, $Name, $Id) {
+    $item = New-RoyalObject -Folder $Parent -Type RoyalSSHConnection -Name $Name
+    Set-RoyalObjectValue -Object $item -Property URI -Value '192.0.2.1' | Out-Null
+    if ($Id) { Set-RoyalObjectValue -Object $item -Property ExternalID -Value $Id | Out-Null }
+    return $item
+}
+$null = Add-Fixture $folder 'Keep' 'lm:acme:keep'
+$null = Add-Fixture $folder 'Gone1' 'lm:acme:gone1'
+$null = Add-Fixture $folder 'Gone2' 'lm:acme:gone2'
+$null = Add-Fixture $folder 'Unavailable' 'lm:acme:unavailable'
+$null = Add-Fixture $folder 'Manual' $null
+$null = Add-Fixture $other 'OtherTenant' 'lm:beta:gone1'
+# A trashed copy of a removed device goes, whether or not an active one exists.
+Remove-RoyalObject -Object (Add-Fixture $folder 'Trashed' 'lm:acme:gone1') -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashOnly' 'lm:acme:gone3') -Confirm:$false
+# Trashed connections that LM still has, or that the sync does not manage, stay.
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedHeld' 'lm:acme:unavailable') -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedManual' $null) -Confirm:$false
+Remove-RoyalObject -Object (Add-Fixture $folder 'TrashedOther' 'lm:beta:gone3') -Confirm:$false
+Out-RoyalDocument -Document $doc -FileName $source
+Close-RoyalDocument -Document $doc -Force
+$keep = [pscustomobject]@{id='lm:acme:keep'; name='Keep'; address='192.0.2.1'}
+$stageArgs = @{
+    Tenant='acme'; DocumentPath=$source; FolderName='LM inventory';
+    StagingDirectory=$env:TEST_DIR; DocumentPassword=$password
+}
+function New-Inventory($Devices, $Unavailable, $Complete) {
+    [pscustomobject]@{ tenant='acme'; inventory_enabled=$true; devices=$Devices;
+        unavailable=$Unavailable; complete=$Complete }
+}
+$held = @('lm:acme:unavailable')
+$cases = @(
+    @{Message='did not confirm'; Inventory=[pscustomobject]@{
+        tenant='acme'; inventory_enabled=$true; devices=@($keep)}},
+    @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $held $false)},
+    @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $held 'true')},
+    @{Message='did not confirm'; Inventory=(New-Inventory @($keep) $null $true)},
+    @{Message='no devices'; Inventory=(New-Inventory @() $held $true)},
+    @{Message='limit is 3'; Inventory=(New-Inventory @($keep) $held $true); Limit=3},
+    @{Message='limit is 0'; Inventory=(New-Inventory @($keep) $held $true); Limit=0},
+    @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:beta:x') $true)},
+    @{Message='invalid unavailable'; Inventory=(New-Inventory @($keep) @('lm:acme:keep') $true)}
+)
+foreach ($case in $cases) {
+    $limit = if ($case.ContainsKey('Limit')) { $case.Limit } else { 10 }
+    $message = ''
+    try { & $env:STAGE_SCRIPT @stageArgs -Inventory $case.Inventory -MaxRemovals $limit }
+    catch { $message = $_.Exception.Message }
+    if ($message -notlike "*$($case.Message)*" -or
+        @(Get-ChildItem -LiteralPath $env:TEST_DIR -Filter 'royal-inventory-*.rtsz').Count) {
+        throw "Expected '$($case.Message)', got '$message'."
+    }
+}
+# A trash-only connection needs the same confirmation as an active one.
+$trashOnly = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'lm:acme:gone2') $false
+$message = ''
+try { & $env:STAGE_SCRIPT @stageArgs -Inventory $trashOnly } catch { $message = $_.Exception.Message }
+if ($message -notlike '*did not confirm*') { throw "Unconfirmed trash removal: '$message'." }
+# Nothing to remove: an incomplete inventory still syncs when every absence is explained.
+$explained = New-Inventory @($keep) @('lm:acme:unavailable', 'lm:acme:gone1', 'lm:acme:gone2', 'lm:acme:gone3') $false
+if ($null -ne (& $env:STAGE_SCRIPT @stageArgs -Inventory $explained)) { throw 'Unexpected change.' }
+
+$copy = & $env:STAGE_SCRIPT @stageArgs -Inventory (New-Inventory @($keep) $held $true) `
+    -MaxRemovals 4 -WarningVariable warned -WarningAction SilentlyContinue
+if ($copy -isnot [string]) { throw 'Expected one staged path.' }
+if ($warned.Count -ne 3 -or "$warned" -notlike "*'Gone1'*'Gone2'*'TrashOnly'*") { throw "Removals not reported: $warned" }
+$doc = Open-RoyalDocument -Store $store -FileName $copy -Password $password
+$names = @(Get-RoyalObject -Folder $doc -Type RoyalSSHConnection -IncludeTrashcan |
+    ForEach-Object Name | Sort-Object) -join ','
+if ($names -ne 'Keep,Manual,OtherTenant,TrashedHeld,TrashedManual,TrashedOther,Unavailable') { throw "Wrong connections: $names" }
+Close-RoyalDocument -Document $doc -Force
+"""
+    result = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, env=env, timeout=90, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not PWSH or not MODULES, reason="RoyalDocument PowerShell module unavailable")
+def test_staging_emits_only_the_path_with_a_noisy_module(tmp_path):
+    """A Royal module that writes to the pipeline must not corrupt the staged path."""
+    env = {
+        **os.environ,
+        "PSModulePath": MODULES + os.pathsep + os.environ.get("PSModulePath", ""),
+        "TEST_DIR": str(tmp_path),
+        "STAGE_SCRIPT": str(SCRIPT),
+    }
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Import-Module RoyalDocument.PowerShell
+$password = ConvertTo-SecureString 'fixture-only-password' -AsPlainText -Force
+$source = Join-Path $env:TEST_DIR 'source.rtsz'
+$store = New-RoyalStore -UserName 'fixture'
+$doc = New-RoyalDocument -Store $store -Name 'fixture' -FileName $source -Password $password
+$folder = New-RoyalObject -Folder $doc -Type RoyalFolder -Name 'LM inventory'
+$gone = New-RoyalObject -Folder $folder -Type RoyalSSHConnection -Name 'Gone'
+Set-RoyalObjectValue -Object $gone -Property ExternalID -Value 'lm:acme:gone' | Out-Null
+Out-RoyalDocument -Document $doc -FileName $source
+Close-RoyalDocument -Document $doc -Force
+$global:noisyCalls = @()
+# Functions take precedence over the module's cmdlets.
+function Out-RoyalDocument {
+    param($Document, $FileName)
+    $global:noisyCalls += 'Out'
+    RoyalDocument.PowerShell\Out-RoyalDocument -Document $Document -FileName $FileName
+    'noise'
+}
+function Close-RoyalDocument {
+    param($Document, [switch] $Force)
+    $global:noisyCalls += 'Close'
+    RoyalDocument.PowerShell\Close-RoyalDocument -Document $Document -Force:$Force
+    'noise'
+}
+function Remove-RoyalObject {
+    param($Object, [switch] $Force, [switch] $Confirm)
+    $global:noisyCalls += 'Remove'
+    RoyalDocument.PowerShell\Remove-RoyalObject -Object $Object -Force:$Force -Confirm:$Confirm
+    'noise'
+}
+$inventory = [pscustomobject]@{ tenant='acme'; inventory_enabled=$true; complete=$true;
+    unavailable=@(); devices=@([pscustomobject]@{id='lm:acme:new'; name='New'; address='192.0.2.3'}) }
+$output = @(& $env:STAGE_SCRIPT -Tenant acme -DocumentPath $source -FolderName 'LM inventory' `
+    -StagingDirectory $env:TEST_DIR -Inventory $inventory -DocumentPassword $password)
+if (($global:noisyCalls -join ',') -ne 'Remove,Out,Close,Close') { throw "Calls: $global:noisyCalls" }
+if ($output.Count -ne 1 -or -not (Test-Path -LiteralPath $output[0])) { throw "Output: $output" }
+"""
+    result = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, env=env, timeout=90, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not PWSH, reason="PowerShell unavailable")
+def test_fetch_reports_safe_failure_reasons(tmp_path):
+    """Name the phase and cause of a failure without its message or response body."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy(SCRIPT.with_name("royal-inventory-fetch.ps1"), scripts)
+    # A stand-in staging script keeps this test free of the Royal module.
+    (scripts / "royal-inventory-stage.ps1").write_text(r"""
+param($Tenant, $Inventory, $DocumentPath, $FolderName, $StagingDirectory, $DocumentPassword, $MaxRemovals)
+if ($global:stageMode -eq 'throw') { throw "Fixed staging reason, limit $MaxRemovals." }
+if ($global:stageMode -eq 'module') { throwing-module }
+if ($global:stageMode -eq 'error') { [int]::Parse('secret-marker') }
+'staged-path'
+""", encoding="ascii")
+    env = {**os.environ, "FETCH_SCRIPT": str(scripts / "royal-inventory-fetch.ps1")}
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$null = New-Module -Name Fixture -ScriptBlock {
+    function throwing-module { throw 'secret-marker from another script' }
+} | Import-Module
+Add-Type -TypeDefinition @'
+public class FixtureResponse { public int StatusCode = 403; public string Body = "secret-marker"; }
+public class FixtureHttpException : System.Exception {
+    public FixtureResponse Response = new FixtureResponse();
+    public FixtureHttpException() : base("secret-marker body") {}
+}
+'@
+$password = ConvertTo-SecureString 'secret-marker' -AsPlainText -Force
+$credential = [pscredential]::new('fixture-user', $password)
+function Invoke-RestMethod {
+    param($Uri, $Method, $Body, $ContentType, $SessionVariable, $WebSession, $MaximumRedirection, $TimeoutSec)
+    if ($Uri -like "*/$($global:failAt)*") {
+        if ($global:failWith -eq 'http') { throw [FixtureHttpException]::new() }
+        throw [System.Exception]::new('secret-marker', [System.Security.Authentication.AuthenticationException]::new('secret-marker'))
+    }
+    if ($SessionVariable) { Set-Variable -Name $SessionVariable -Scope 1 -Value 'fixture-session' }
+    return @{}
+}
+$cases = @(
+    @{At='auth/login'; With='http'; Expect=@('LM sign-in failed', 'HTTP status 403')},
+    @{At='auth/login'; With='tls'; Expect=@('LM sign-in failed', 'Exception, AuthenticationException')},
+    @{At='document-inventory'; With='http'; Expect=@('LM inventory retrieval failed', 'HTTP status 403')},
+    @{At='auth/logout'; With='http'; Expect=@('LM logout failed', 'HTTP status 403')},
+    @{Stage='throw'; Expect=@('document staging failed', 'Fixed staging reason, limit 7.')},
+    @{Stage='module'; Expect=@('document staging failed', 'Error type: RuntimeException')},
+    @{Stage='error'; Expect=@('document staging failed', 'FormatException')},
+    @{Stage='throw'; At='auth/logout'; With='http'; Expect=@('Fixed staging reason', 'LM logout failed')}
+)
+foreach ($case in $cases) {
+    $global:failAt = if ($case.At) { $case.At } else { 'nowhere' }
+    $global:failWith = $case.With
+    $global:stageMode = $case.Stage
+    $message = ''
+    $output = @(try {
+        & $env:FETCH_SCRIPT -Hub 'https://hub.example' -Tenant acme -DocumentPath 'unused' `
+            -FolderName 'LM inventory' -StagingDirectory 'unused' -LmCredential $credential `
+            -DocumentPassword $password -MaxRemovals 7
+    } catch { $message = $_.Exception.Message })
+    foreach ($text in $case.Expect) {
+        if ($message -notlike "*$text*") { throw "Expected '$text' in '$message'." }
+    }
+    if ($message -like '*secret-marker*' -or $output.Count) { throw "Unsafe failure: '$message' '$output'" }
+}
+"""
+    result = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, env=env, timeout=90, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not PWSH or not MODULES, reason="RoyalDocument PowerShell module unavailable")
 def test_fetch_uses_https_session_and_fails_closed(tmp_path):
     """Fetch one tenant over an authenticated session and never publish the source."""
     env = {
