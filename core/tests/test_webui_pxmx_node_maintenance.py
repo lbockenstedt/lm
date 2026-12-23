@@ -8,6 +8,7 @@ reported in maintenance; after a confirmed reboot request the row reads
 show as a toast."""
 import json
 import os
+import re
 
 import pytest
 
@@ -34,6 +35,72 @@ TELEMETRY = """([name, patch]) => {
     pxmxReconcileNodeOps(window._pxmxNodes);
     renderPxmxNodes();
 }"""
+
+
+def test_cluster_reboot_is_disabled_without_readiness_evidence(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("""nodes => {
+                const w = document.createElement('div'); w.id = 'pxmx-nodes-wrap';
+                document.body.prepend(w);
+                window._pxmxNodes = nodes;
+                renderPxmxNodes();
+            }""", [NODES[0], {**NODES[0], "node": "pve5", "cluster": "pve5"}])
+            rows = page.locator("#pxmx-nodes-wrap tbody tr")
+            for i in range(2):
+                row = rows.nth(i)
+                assert row.get_by_text(re.compile("unknown", re.I)).count() > 0
+                tip = row.get_by_text("Readiness unknown", exact=True).get_attribute("title")
+                assert "LM-coordinated operations only; external actions cannot be prevented." in tip
+                assert row.get_by_role("button", name="Reboot").is_disabled()
+            page.evaluate("""() => {
+                window._pxmxNodes[0].reboot_readiness = {
+                    state: 'ready', checked_at: Date.now() / 1000 - 20,
+                    expires_at: Date.now() / 1000 - 1
+                };
+                window._pxmxNodes[0].evacuation_observation = {
+                    state: 'observed', expires_at: Date.now() / 1000 + 60,
+                    running_guest_count: 1, observed_migration_count: 2,
+                    drain_failure_detail: {state: 'failed', code: 'inventory_config_unreadable',
+                                           guest_kind: 'qemu', owner_scope: 'remote'}
+                };
+                renderPxmxNodes();
+            }""")
+            assert rows.first.get_by_text(re.compile("unknown", re.I)).count() > 0
+            assert rows.first.get_by_text("Readiness evidence is missing or stale.", exact=True).is_visible()
+            tip = rows.first.get_by_text("Readiness unknown", exact=True).get_attribute("title")
+            assert "Evacuation movement and completion unknown" in tip
+            assert "Previous drain could not read a guest configuration" in tip
+            button = rows.first.get_by_role("button", name="Reboot")
+            assert button.is_disabled()
+            assert button.get_attribute("title") == "Readiness evidence is missing or stale."
+            # A blocker's reason is shown as text, never as markup; a verified standalone host has
+            # no cluster to assess, so it shows no readiness and may reboot.
+            page.evaluate("""() => {
+                const now = Date.now() / 1000;
+                window._pxmxNodes[0].reboot_readiness = {state: 'not_ready', reason: '<img src=x> is busy',
+                    checked_at: now - 1, expires_at: now + 60};
+                window._pxmxNodes[1].reboot_readiness = {state: 'standalone'};
+                renderPxmxNodes();
+            }""")
+            assert rows.first.get_by_text("<img src=x> is busy", exact=True).is_visible()
+            assert rows.first.locator("img").count() == 0
+            assert rows.first.get_by_role("button", name="Reboot").is_disabled()
+            assert rows.nth(1).get_by_text(re.compile("ready|readiness", re.I)).count() == 0
+            assert rows.nth(1).get_by_role("button", name="Reboot").is_enabled()
+            assert page.evaluate("""() => pxmxRebootReadiness({
+                status: 'offline', reboot_readiness: {state: 'ready',
+                    checked_at: Date.now() / 1000 - 1, expires_at: Date.now() / 1000 + 60}
+            }).state""") == "unknown"
+        finally:
+            browser.close()
 
 
 def test_maintenance_switch_and_reboot(hub_url_and_session):  # noqa: F811
@@ -72,7 +139,9 @@ def test_maintenance_switch_and_reboot(hub_url_and_session):  # noqa: F811
             page.evaluate("""nodes => {
                 const w = document.createElement('div'); w.id = 'pxmx-nodes-wrap';
                 document.body.prepend(w);
-                window._pxmxNodes = nodes;
+                window._pxmxNodes = nodes.map(n => ({...n, reboot_readiness: {
+                    state: 'ready', checked_at: Date.now() / 1000 - 1, expires_at: Date.now() / 1000 + 3600
+                }}));
                 renderPxmxNodes();
             }""", NODES)
             toasts = page.locator("#lm-toast-region")
@@ -141,7 +210,9 @@ def test_maintenance_switch_and_reboot(hub_url_and_session):  # noqa: F811
             page.evaluate("""() => {
                 const i = window._pxmxNodes.findIndex(x => x.node === 'pve1');
                 window._pxmxNodes.splice(i, 1, {node: 'pve1', cluster: 'lab', status: 'online',
-                                                agent_id: 'ag-1', maintenance: true, uptime: 900030});
+                    agent_id: 'ag-1', maintenance: true, uptime: 900030, reboot_readiness: {
+                        state: 'ready', checked_at: Date.now() / 1000 - 1, expires_at: Date.now() / 1000 + 3600
+                    }});
             }""")
             # Back online but with the old uptime (a read that missed the node, or
             # the reboot not started yet): still rebooting.

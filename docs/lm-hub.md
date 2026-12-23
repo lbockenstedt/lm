@@ -151,6 +151,8 @@ A Proxmox host agent can dial two agent-hosting spokes at once and sit pending o
 
 PXMX agents also scan for updates in the background when the agent starts and report the result after reconnecting, even when hub automatic checks are off. OS Updates refreshes cached node data while the page is open and shows scanning or a check failure until the hub verifies the current-boot result. After an apply, the rolling reboot check uses separately verified live boot and reboot status with a recent same-boot inventory; this does not make failed or unknown package-refresh results fresh. This scan does not install packages or reboot a node, and its result is not proof of guest recovery.
 
+A clustered Proxmox node also shows a **Ready**, **Not ready** or **Readiness unknown** badge, and its Reboot button works only when Ready. See "Reboot readiness of a clustered node" in the [Proxmox docs](pxmx.md).
+
 When a hosted role and its generic agent are connected under the same assigned tenant, patch the parent agent once. Check the parent's auto-patch setting: LM does not transfer a role's approval to its parent.
 
 ## Test Data Feed

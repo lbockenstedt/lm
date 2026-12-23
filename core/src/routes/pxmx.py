@@ -5,6 +5,7 @@ import asyncio
 import copy
 # USB/IP endpoints are constrained to private IPv4 management addresses.
 import ipaddress
+import math
 # Regex check of Proxmox node names sent by the WebUI.
 import re
 # Type hints used by the pure validation helpers.
@@ -83,6 +84,72 @@ _FANOUT_SEM = asyncio.Semaphore(8)
 # (warm_cache.cache_read; see pxmx_nodes_job / pxmx_vms_job). Drive health keeps
 # its own short TTL memo + 6h background feed (run_pxmx_drive_health_loop).
 _DRIVE_HEALTH_CACHE: dict = {}
+
+
+def _pxmx_readiness_nodes(row: dict, nodes: list) -> "tuple[list, bool]":
+    """The hub nodes a Nodes-table row can stand for, and whether the row is a standalone host.
+
+    A clustered node's row comes from whichever member reported last, so its ``agent_id`` may be a
+    peer's: match those on spoke, cluster and node name. A row is standalone only when its own agent
+    completed a check that reported no cluster; ``cluster == node`` alone doesn't prove it, because a
+    failed cluster read and a cluster named after its node look the same."""
+    agents = [n for n in nodes if isinstance(n, dict) and n.get("kind") == "agent"
+              and (not row.get("spoke_id") or n.get("spoke_id") == row.get("spoke_id"))]
+    name, cluster = row.get("node"), row.get("cluster")
+    if not name or not cluster:
+        return [], False
+    clustered = [n for n in agents if (n.get("pve_cluster") or {}).get("node") == name
+                 and n["pve_cluster"].get("name") == cluster]
+    if clustered or cluster != name or not row.get("agent_id"):
+        return clustered, False
+    own = [n for n in agents if (n.get("agent_id") or n.get("id")) == row["agent_id"]]
+    standalone = (len(own) == 1 and own[0].get("eligible") is True and own[0].get("pve_cluster") == {}
+                  and "maintenance" in (own[0].get("features") or []))
+    return (own, True) if standalone else ([], False)
+
+
+def _pxmx_attach_readiness(hub, data: Any, tenant: Any) -> Any:
+    """Attach scoped assessments only to uniquely matched agent-owned nodes. A node in maintenance
+    is assessed for its reboot, any other for entering maintenance and rebooting. A verified
+    standalone host has no cluster to assess and reads ``standalone``. ``tenant`` is empty only in
+    the Global Admin's all-tenants view, whose rows are already scoped."""
+    if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
+        return data
+    snapshot = getattr(hub, "osu_snapshot", None)
+    owner = getattr(hub, "_osu_node_tenant_id", None)
+    readiness = getattr(hub, "_osu_cluster_readiness", None)
+    observation = getattr(hub, "_osu_cluster_observation", None)
+    nodes = []
+    if all(callable(fn) for fn in (snapshot, owner, readiness, observation)):
+        nodes = snapshot().get("nodes", [])
+    output = dict(data)
+    output["nodes"] = []
+    for row in data["nodes"]:
+        if not isinstance(row, dict):
+            output["nodes"].append(row)
+            continue
+        copied = {**row, "reboot_readiness": {"state": "unknown"},
+                  "evacuation_observation": {"state": "unknown"}}
+        matches, standalone = _pxmx_readiness_nodes(row, nodes)
+        if (len(matches) == 1 and (not tenant or same_tenant(owner(matches[0]), tenant))
+                and row.get("status") == "online" and not data.get("stale")
+                and not row.get("stale") and not row.get("offline")):
+            if standalone:
+                copied["reboot_readiness"] = {"state": "standalone"}
+            else:
+                verdict = readiness(matches[0], "reboot" if row.get("maintenance") is True else "drain")
+                # Telemetry can show a peer in maintenance before the evidence is read again.
+                peer = next((other for other in data["nodes"] if isinstance(other, dict)
+                             and other.get("maintenance") is True and other.get("node") != row["node"]
+                             and other.get("cluster") == row["cluster"]
+                             and other.get("spoke_id") == row.get("spoke_id")), None)
+                if peer and verdict.get("state") == "ready":
+                    verdict = {**verdict, "state": "not_ready",
+                               "reason": f"{str(peer.get('node') or '').upper()} is in maintenance mode."}
+                copied["reboot_readiness"] = verdict
+                copied["evacuation_observation"] = observation(matches[0])
+        output["nodes"].append(copied)
+    return output
 
 
 def _remote_usb_private_ipv4(value: Any) -> str:
@@ -3121,6 +3188,12 @@ def register(app, hub, ctx):
             raise HTTPException(status_code=502, detail=msg)
         return res
 
+    def _pxmx_readiness_changed(spoke, row: dict) -> None:
+        """Drop the cluster's readiness evidence: LM is changing one of its nodes."""
+        changed = getattr(app.state.hub, "osu_cluster_safety_changed", None)
+        if callable(changed):
+            changed(spoke, row.get("cluster"))
+
     def _pxmx_nodes_refresh_soon(delay: float = 20.0) -> None:
         """Refresh the cached node lists shortly after a node write, once the
         agent has had time to act, so the Nodes table confirms it sooner."""
@@ -3151,9 +3224,14 @@ def register(app, hub, ctx):
         enable = body.get("enable")
         if not isinstance(enable, bool):
             raise HTTPException(status_code=400, detail="'enable' must be true or false")
-        node, _row, spoke, agent_id = await _pxmx_node_target(request, tenant, body)
-        await _pxmx_node_relay(spoke, agent_id, "PXMX_NODE_MAINTENANCE",
-                               {"node": node, "enable": enable}, "Maintenance mode", 45.0)
+        node, row, spoke, agent_id = await _pxmx_node_target(request, tenant, body)
+        # Before and after: a failed or timed-out request may still have changed the node.
+        _pxmx_readiness_changed(spoke, row)
+        try:
+            await _pxmx_node_relay(spoke, agent_id, "PXMX_NODE_MAINTENANCE",
+                                   {"node": node, "enable": enable}, "Maintenance mode", 45.0)
+        finally:
+            _pxmx_readiness_changed(spoke, row)
         _pxmx_nodes_refresh_soon()
         logger.warning("Hypervisor node %s: HA maintenance %s requested by %s", node,
                        "enable" if enable else "disable",
@@ -3175,8 +3253,36 @@ def register(app, hub, ctx):
         if row.get("maintenance") is not True:
             raise HTTPException(status_code=409,
                                 detail=f"{node} is not in maintenance mode; enable it first")
-        res = await _pxmx_node_relay(spoke, agent_id, "PXMX_NODE_REBOOT",
-                                     {"node": node}, "Reboot", 90.0)
+        # Decide on evidence read now, not on what the badge last showed.
+        refresh = getattr(app.state.hub, "_osu_refresh_cluster_safety", None)
+        if callable(refresh) and row.get("cluster"):
+            await refresh(only=(str(spoke), str(row["cluster"])))
+        scoped = _pxmx_attach_readiness(app.state.hub, {"nodes": [{**row, "spoke_id": spoke}]},
+                                        _resolve_tenant(request, tenant))
+        evidence = scoped["nodes"][0]["reboot_readiness"]
+        checked, expires = evidence.get("checked_at"), evidence.get("expires_at")
+        now = time.time()
+        if evidence.get("state") == "standalone":
+            # No peers to check, but the stored classification may be old: ask the agent now. The
+            # agent itself still refuses while guests run.
+            own, _ = _pxmx_readiness_nodes({**row, "spoke_id": spoke}, app.state.hub.osu_snapshot().get("nodes", []))
+            doubt = (await app.state.hub.osu_standalone_doubt(own[0]) if len(own) == 1
+                     else "The host changed while it was being checked; try again.")
+            if doubt:
+                raise HTTPException(status_code=409, detail=f"Reboot safety is not verified. {doubt}")
+        elif (evidence.get("state") != "ready"
+                or type(checked) not in (int, float) or not 0 < checked <= now
+                or type(expires) not in (int, float) or not now < expires < 1e12
+                or not math.isfinite(checked) or not math.isfinite(expires)):
+            why = evidence.get("reason") if evidence.get("state") != "ready" else ""
+            raise HTTPException(status_code=409,
+                                detail=f"Reboot safety is not verified. {why or ''}".strip())
+        _pxmx_readiness_changed(spoke, row)
+        try:
+            res = await _pxmx_node_relay(spoke, agent_id, "PXMX_NODE_REBOOT",
+                                         {"node": node}, "Reboot", 90.0)
+        finally:
+            _pxmx_readiness_changed(spoke, row)
         _pxmx_nodes_refresh_soon(60.0)
         logger.warning("Hypervisor node %s: reboot requested by %s", node,
                        ((_session_user(request) or {}).get("user") or {}).get("username") or "admin")
@@ -3502,12 +3608,13 @@ def register(app, hub, ctx):
             if isinstance(merged, dict) and merged.get("nodes"):
                 merged = dict(merged)
                 merged["stale"] = True
-            return _filter_pxmx_inventory(hub, merged, tid,
-                                          pxmx_node_spokes(tid, _is_admin(sess)))
+            return _pxmx_attach_readiness(hub, _filter_pxmx_inventory(
+                hub, merged, tid, pxmx_node_spokes(tid, _is_admin(sess))), tid)
         # Mark cache status, remove hidden nodes, and add offline hosts.
         out = _filter_pxmx_inventory(hub, await _merge_offline_hosts(_apply_hidden(data)), tid,
                                      pxmx_node_spokes(tid, _is_admin(sess)))
-        return hub.cache_annotate(_pxmx_visible_stale(out, ("nodes",)), job.ns, job.key)
+        annotated = hub.cache_annotate(_pxmx_visible_stale(out, ("nodes",)), job.ns, job.key)
+        return _pxmx_attach_readiness(hub, annotated, tid)
 
     def _normalize_drive_summary(raw_summary: dict, drives: list) -> dict:
         """Return a drive summary (counts by health) from the agent's summary, else computed from

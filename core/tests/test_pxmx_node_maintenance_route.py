@@ -6,6 +6,7 @@ errors (HA not configured, an agent too old for the command) come back as a
 non-2xx with the message for the UI toast."""
 
 import tempfile
+import time
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -75,6 +76,17 @@ def _client(hub, admin=True):
 
 def _relays(hub):
     return [c for c in hub.calls if c[1] == "SPOKE_RELAY"]
+
+
+def _ready_for_reboot(hub):
+    """Provide a uniquely scoped advisory assessment for relay-path tests."""
+    n = {"kind": "agent", "id": "ag-1", "agent_id": "ag-1", "spoke_id": "pxmx-1",
+         "pve_cluster": {"node": "pve1", "name": "lab", "nodes": 2}}
+    hub.osu_snapshot = lambda: {"nodes": [n]}
+    hub._osu_node_tenant_id = lambda _node: "acme"
+    hub._osu_cluster_readiness = lambda _node, _mode: {
+        "state": "ready", "checked_at": time.time() - 1, "expires_at": time.time() + 60}
+    hub._osu_cluster_observation = lambda _node: {"state": "unknown"}
 
 
 def test_admin_enable_relays_to_the_nodes_agent():
@@ -172,6 +184,7 @@ def test_maintenance_request_does_not_fake_the_reported_state():
 
 def test_admin_reboot_of_node_in_maintenance_relays_reboot():
     hub = _Hub(reply={"status": "SUCCESS", "message": "pve1: reboot requested"})
+    _ready_for_reboot(hub)
     r = _client(hub).post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"})
     assert r.status_code == 200, r.text
     assert r.json()["message"] == "pve1: reboot requested"
@@ -201,5 +214,106 @@ def test_reboot_is_admin_only_and_scoped():
 def test_reboot_refusal_from_agent_is_returned():
     hub = _Hub(reply={"status": "ERROR",
                       "message": "refusing to reboot: 2 guest(s) still running on pve1 (qemu:101, qemu:102)"})
+    _ready_for_reboot(hub)
     r = _client(hub).post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"})
     assert r.status_code == 502 and "2 guest(s) still running" in r.json()["detail"]
+
+
+def test_cluster_reboot_refuses_missing_or_unsafe_readiness():
+    hub = _Hub()
+    client = _client(hub)
+    assert client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 409
+    _ready_for_reboot(hub)
+    hub._osu_cluster_readiness = lambda _node, _mode: {"state": "not_ready"}
+    assert client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 409
+    hub._osu_cluster_readiness = lambda _node, _mode: {"state": "ready", "checked_at": 1, "expires_at": 1}
+    assert client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 409
+    assert _relays(hub) == []
+
+
+def test_reboot_refuses_missing_cluster_classification():
+    hub = _Hub()
+
+    async def request(sid, cmd, payload, timeout=30.0, signing_secret=None):
+        hub.calls.append((sid, cmd, payload))
+        return {"payload": {"data": {"nodes": [
+            {"node": "pve1", "status": "online", "agent_id": "ag-1", "maintenance": True}]}}}
+
+    hub.request_response = request
+    r = _client(hub).post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"})
+    assert r.status_code == 409 and _relays(hub) == []
+
+
+def test_reboot_decides_on_evidence_read_for_this_request():
+    """The gate re-reads the cluster first: a badge that turned unsafe since is refused with its
+    reason, and one that turned safe is allowed."""
+    hub = _Hub()
+    _ready_for_reboot(hub)
+    ready = hub._osu_cluster_readiness
+    refreshed, changed = [], []
+    hub.osu_cluster_safety_changed = lambda spoke, cluster: changed.append((spoke, cluster))
+
+    async def turn_unsafe(only=None):
+        refreshed.append(only)
+        hub._osu_cluster_readiness = lambda _n, _m: {"state": "not_ready", "reason": "PVE2 is in maintenance mode."}
+
+    hub._osu_refresh_cluster_safety = turn_unsafe
+    r = _client(hub).post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"})
+    assert r.status_code == 409
+    assert r.json()["detail"] == "Reboot safety is not verified. PVE2 is in maintenance mode."
+    assert refreshed == [("pxmx-1", "lab")] and _relays(hub) == [] and changed == []
+
+    async def turn_safe(only=None):
+        hub._osu_cluster_readiness = ready
+
+    hub._osu_refresh_cluster_safety = turn_safe
+    assert _client(hub).post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 200
+    assert changed == [("pxmx-1", "lab")] * 2
+
+
+def test_maintenance_change_drops_the_clusters_evidence_even_when_it_fails():
+    hub = _Hub(reply={"status": "ERROR", "message": "drain refused"})
+    changed = []
+    hub.osu_cluster_safety_changed = lambda spoke, cluster: changed.append(len(_relays(hub)))
+    r = _client(hub).post("/api/pxmx/server/maintenance?tenant=acme", json={"node": "pve2", "enable": True})
+    assert r.status_code == 502
+    assert changed == [0, 1]
+
+
+def test_verified_standalone_host_reboots_without_cluster_evidence():
+    hub = _Hub()
+    _ready_for_reboot(hub)
+    hub._osu_cluster_readiness = lambda _n, _m: {"state": "unknown"}
+    node = {"kind": "agent", "id": "ag-1", "agent_id": "ag-1", "spoke_id": "pxmx-1", "eligible": True,
+            "features": ["reboot", "maintenance"], "pve_cluster": {}}
+    hub.osu_snapshot = lambda: {"nodes": [node]}
+
+    async def request(sid, cmd, payload, timeout=30.0, signing_secret=None):
+        hub.calls.append((sid, cmd, payload))
+        if cmd == "GET_NODE_STATS":
+            return {"payload": {"data": {"nodes": [
+                {"node": "pve1", "cluster": "pve1", "status": "online", "agent_id": "ag-1",
+                 "maintenance": True}]}}}
+        return {"payload": {"data": {"status": "SUCCESS"}}}
+
+    hub.request_response = request
+    doubt = [""]
+
+    async def standalone_doubt(n):
+        assert n is node
+        return doubt[0]
+
+    hub.osu_standalone_doubt = standalone_doubt
+    client = _client(hub)
+    node["eligible"] = None  # its cluster membership could not be read
+    assert client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 409
+    assert _relays(hub) == []
+    node["eligible"] = True
+    # The stored classification is old: the host has joined a cluster named after it.
+    doubt[0] = "The host has joined a cluster."
+    r = client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"})
+    assert r.status_code == 409 and r.json()["detail"].endswith("The host has joined a cluster.")
+    assert _relays(hub) == []
+    doubt[0] = ""
+    assert client.post("/api/pxmx/server/reboot?tenant=acme", json={"node": "pve1"}).status_code == 200
+    assert [c[2]["command"] for c in _relays(hub)] == ["PXMX_NODE_REBOOT"]

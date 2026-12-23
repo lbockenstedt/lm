@@ -6,6 +6,8 @@ a state is picked. Guards the React-lite migration of this pilot view
 (docs/webui-react-lite-plan.md)."""
 import json
 import os
+import re
+import time
 
 import pytest
 
@@ -43,6 +45,137 @@ CVES = {
     "unknown": [{"label": EVIL, "reason": EVIL}],
 }
 FLEET = [{"cve": "CVE-2026-1", "nodes": 1, "urgency": "high", "description": EVIL}]
+
+
+def test_cluster_reboot_is_disabled_without_readiness_evidence(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    data = {
+        "totals": {"with_updates": 0, "packages": 0},
+        "nodes": [{"kind": "agent", "id": "pve1", "label": "pve1", "eligible": True,
+                   "checked": True, "count": 0, "reboot_required": True,
+                   "features": ["reboot", "maintenance"],
+                   "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 2}}],
+    }
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            page.route("**/api/os-updates", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/check", lambda r: r.fulfill(
+                content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            row = page.locator("#osu-node-agent\\:pve1")
+            row.wait_for()
+            assert row.get_by_text(re.compile("unknown", re.I)).count() > 0
+            tip = row.get_by_text("Readiness unknown", exact=True).get_attribute("title")
+            assert "LM-coordinated operations only; external actions cannot be prevented." in tip
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+            data["nodes"][0]["reboot_readiness"] = {
+                "state": "ready", "checked_at": time.time() - 2, "expires_at": time.time() + 60,
+            }
+            data["nodes"][0]["maintenance_status"] = {"status": "SUCCESS", "maintenance": True}
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Ready", exact=True).wait_for()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_enabled()
+            # Readiness lost while the confirm dialog is open: nothing is sent.
+            posts = []
+            page.route("**/api/os-updates/reboot", lambda r: (posts.append(1), r.fulfill(
+                content_type="application/json", body="{}")))
+            page.evaluate("""() => {
+                const now = Date.now;
+                window.confirm = () => { Date.now = () => now() + 3600000; return true; };
+                window._restoreNow = () => { Date.now = now; };
+            }""")
+            row.get_by_role("button", name=re.compile("reboot", re.I)).click()
+            page.get_by_text("Reboot readiness is no longer verified.").first.wait_for()
+            page.evaluate("window._restoreNow()")
+            assert not posts
+            data["nodes"][0]["unreachable"] = True
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Readiness unknown", exact=True).wait_for()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+            data["nodes"][0]["unreachable"] = False
+            data["nodes"][0]["reboot_readiness"].update(state="not_ready", reason=EVIL)
+            data["nodes"][0]["evacuation_observation"] = {
+                "state": "observed", "expires_at": time.time() + 60,
+                "running_guest_count": 1, "observed_migration_count": 2,
+                "drain_failure_detail": {"state": "failed", "code": "inventory_config_unreadable",
+                                         "guest_kind": "qemu", "owner_scope": "remote"},
+            }
+            page.get_by_role("button", name="Check for updates").click()
+            badge = row.get_by_text("Not ready", exact=True)
+            badge.wait_for()
+            assert EVIL in badge.get_attribute("title") and row.locator("img").count() == 0
+            assert row.get_by_text(EVIL, exact=True).is_visible()
+            assert "Evacuation movement and completion unknown" in badge.get_attribute("title")
+            assert "Previous drain could not read a guest configuration" in badge.get_attribute("title")
+            button = row.get_by_role("button", name=re.compile("reboot", re.I))
+            assert button.is_disabled() and button.get_attribute("title") == EVIL
+            data["nodes"][0]["reboot_readiness"].update(state="ready", expires_at=time.time() - 1)
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Readiness unknown", exact=True).wait_for()
+            assert row.get_by_text("Readiness evidence is missing or stale.", exact=True).is_visible()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+            data["run"] = {"status": "running", "items": [], "done": 0, "total": 1}
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Not ready", exact=True).wait_for()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+        finally:
+            browser.close()
+
+
+def test_cluster_peer_maintenance_warns_until_rechecked(hub_url_and_session):  # noqa: F811
+    base, token = hub_url_and_session
+    common = {"kind": "agent", "eligible": True, "checked": True, "count": 0,
+              "tenant": "Acme", "tenant_key": "acme", "spoke_id": "spoke",
+              "features": ["reboot", "maintenance"]}
+    data = {"totals": {}, "nodes": [
+        {**common, "id": "pve1", "label": "pve1", "reboot_required": True,
+         "reboot_readiness": {"state": "ready", "checked_at": time.time() - 1,
+                              "expires_at": time.time() + 60},
+         "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 2}},
+        {**common, "id": "pve2", "label": "pve2", "maintenance_observed_at": time.time() + 30,
+         "pve_cluster": {"name": "lab", "node": "pve2", "nodes": 2},
+         "maintenance_status": {"status": "SUCCESS", "maintenance": True}},
+    ]}
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.add_cookies([{"name": "lm_session", "value": token, "url": base}])
+            page = context.new_page()
+            for url in ("**/api/os-updates", "**/api/os-updates/check"):
+                page.route(url, lambda r: r.fulfill(
+                    content_type="application/json", body=json.dumps(data)))
+            page.route("**/api/os-updates/cves/fleet", lambda r: r.fulfill(
+                content_type="application/json", body="[]"))
+            page.goto(base + "/")
+            page.wait_for_function(APP_READY)
+            page.evaluate("setView('osupdates')")
+            page.locator('#osu-body [data-action="pickState"][data-pick="attention"]').click()
+            row = page.locator("#osu-node-agent\\:pve1")
+            badge = row.get_by_text("Not ready", exact=True)
+            assert "PVE2 reported maintenance" in badge.get_attribute("title")
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+            # Safety evidence read after that observation takes over from it.
+            data["nodes"][1]["maintenance_observed_at"] = time.time() - 600
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Ready", exact=True).wait_for()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_enabled()
+            data["nodes"][1]["maintenance_status"]["maintenance"] = False
+            data["nodes"][0]["reboot_readiness"]["state"] = "unknown"
+            page.get_by_role("button", name="Check for updates").click()
+            row.get_by_text("Readiness unknown", exact=True).wait_for()
+            assert row.get_by_role("button", name=re.compile("reboot", re.I)).is_disabled()
+        finally:
+            browser.close()
 
 
 def test_os_updates_list_survives_polling(hub_url_and_session):  # noqa: F811

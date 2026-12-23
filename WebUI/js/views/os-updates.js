@@ -686,12 +686,31 @@ async function osuCancel() {
     catch (e) { showToast('Cancel failed: ' + (e.message || e), 'error'); }
 }
 
+// Why this node may not reboot now, or '' when it may.
+function _osuRebootBlocked(n) {
+    if (_osuBusy()) return 'An OS update run is in progress.';
+    const r = n.pve_cluster && n.pve_cluster.name ? _osuClusterReadiness(n) : null;
+    return r && r.state !== 'ready' ? r.reason : '';
+}
+
+// Reboot one node after a confirm; the hub checks its safety again before acting.
 async function osuReboot(key) {
     const n = _osuNode(key);
     if (!n) return;
+    const blocked = _osuRebootBlocked(n);
+    if (blocked) {
+        showToast(`Reboot readiness is not verified. ${blocked}`, 'error');
+        return;
+    }
     const warn = n.kind === 'hub' ? '\n\nThis is the HUB — the WebUI and every spoke connection drop until it is back.'
         : (n.flavor === 'proxmox' ? '\n\nThis is a Proxmox host — every VM on it goes down with it.' : '');
     if (!confirm(`Reboot ${_osuName(n.label, n.kind)} in 1 minute?${warn}\n\n(Cancel on the host with: shutdown -c)`)) return;
+    // The evidence can expire while the dialog is open.
+    const latest = _osuNode(key);
+    if (!latest || _osuRebootBlocked(latest)) {
+        showToast('Reboot readiness is no longer verified.', 'error');
+        return;
+    }
     try {
         const r = await apiJson('/api/os-updates/reboot', { method: 'POST', body: JSON.stringify({ node: key }) });
         showToast(`${_osuName(n.label, n.kind)}: ${r.message || 'reboot scheduled'}`, 'success');
@@ -735,6 +754,52 @@ const _OSU_BADGE_CLS = {
     slate: 'text-slate-500 bg-slate-100 border-slate-300',
 };
 const _osuBadge = (text, color, title) => safeHtml`<span class="text-xs font-bold ${_OSU_BADGE_CLS[color]} border rounded-full px-2 py-0.5" title="${title || ''}">${text}</span>`;
+
+// Only a fresh hub assessment can enable a clustered reboot. A maintenance state seen on any member
+// blocks it until newer safety evidence has been read.
+function _osuClusterReadiness(n) {
+    const r = n.reboot_readiness || {};
+    const now = Date.now() / 1000;
+    const checked = typeof r.checked_at === 'number' && Number.isFinite(r.checked_at)
+        && r.checked_at > 0 && r.checked_at <= now;
+    const fresh = checked && typeof r.expires_at === 'number' && Number.isFinite(r.expires_at)
+        && r.expires_at > now;
+    const observed = (_osuView.state.data.nodes || []).find(p => {
+        const sameCluster = p === n || (n.tenant_key && n.tenant_key === p.tenant_key && n.spoke_id
+            && n.spoke_id === p.spoke_id && n.pve_cluster && n.pve_cluster.name
+            && n.pve_cluster.name === (p.pve_cluster || {}).name);
+        const ms = p.maintenance_status || {};
+        const superseded = fresh && p.maintenance_observed_at < r.checked_at;
+        return sameCluster && !superseded && ms.status === 'SUCCESS'
+            && ((p !== n && ms.maintenance === true)
+                || ['draining', 'busy', 'maintenance_intent_pending'].some(k => ms[k] === true));
+    });
+    const state = _osuBusy() || observed ? 'not_ready'
+        : n.eligible === true && !n.unreachable && n.checked !== false && fresh
+            && ['ready', 'not_ready'].includes(r.state) ? r.state : 'unknown';
+    const last = observed && observed.maintenance_observed_at ? new Date(observed.maintenance_observed_at * 1000).toLocaleString()
+        : checked ? new Date(r.checked_at * 1000).toLocaleString() : 'never';
+    const reason = _osuBusy() ? 'An OS update run is in progress; wait for it to finish.'
+        : observed ? `${String((observed.pve_cluster || {}).node || observed.label || 'A cluster node').toUpperCase()} reported maintenance or an operation in progress; verify its recovery.`
+        : !fresh ? 'Readiness evidence is missing or stale.'
+        : n.eligible !== true || n.unreachable || n.checked === false ? 'The node is not reachable or managed.'
+        : typeof r.reason === 'string' && r.reason.trim() ? r.reason
+        : state === 'ready' ? 'Safety checks passed.' : 'Reboot safety is not verified.';
+    return { state, reason, last, title: `${reason} Last checked: ${last}. LM-coordinated operations only; external actions cannot be prevented.` };
+}
+
+// Evacuation counts are unbound observations, not proof of movement or completion.
+function _osuEvacObservation(n) {
+    const o = n.evacuation_observation || {};
+    if (o.state !== 'observed' || typeof o.expires_at !== 'number' || o.expires_at <= Date.now() / 1000) {
+        return 'Evacuation observation unavailable.';
+    }
+    const d = o.drain_failure_detail || {};
+    const failure = d.state === 'failed' && d.code === 'inventory_config_unreadable'
+        ? ' Previous drain could not read a guest configuration; check guest ownership and configuration access.'
+        : d.state === 'failed' ? ' A previous drain failed; reconcile it before retrying.' : '';
+    return `Evacuation movement and completion unknown; task association unverified.${failure}`;
+}
 
 function _osuVmLabel(n) {
     if (n.vm) return safeHtml` · <span title="Snapshotted before patching">VM ${n.vm.name} (${n.vm.vmid}@${n.vm.node})</span>`;
@@ -1097,8 +1162,12 @@ function _osuRowHtml(c, busy) {
     const scheduled = _osuRebootScheduled(n);
     const reboot = scheduled ? _osuBadge('reboot scheduled', 'blue')
         : (n.reboot_required ? _osuBadge('reboot required', 'amber', 'A kernel/PVE update needs a reboot. Nothing reboots automatically — do it deliberately.') : '');
-    const canReboot = n.eligible && n.reboot_required && !scheduled && feats.includes('reboot') && !busy;
-    const rebootBtn = canReboot ? safeHtml`<button data-action="reboot" data-node="${key}" class="text-xs font-bold text-amber-800 border border-amber-300 rounded-full px-2 py-0.5 hover:bg-amber-100">Reboot…</button>` : '';
+    const canReboot = n.eligible && n.reboot_required && !scheduled && feats.includes('reboot');
+    const assessment = n.pve_cluster && n.pve_cluster.name ? _osuClusterReadiness(n) : null;
+    const [readyText, readyColor] = { ready: ['Ready', 'emerald'], not_ready: ['Not ready', 'amber'] }[(assessment || {}).state] || ['Readiness unknown', 'slate'];
+    const readiness = assessment ? safeHtml`${_osuBadge(readyText, readyColor, `${assessment.title} ${_osuEvacObservation(n)}`)}${assessment.state === 'ready' ? '' : safeHtml` <span class="text-xs text-slate-500">${assessment.reason}</span>`}` : '';
+    const rebootBlocked = canReboot ? _osuRebootBlocked(n) : '';
+    const rebootBtn = canReboot ? safeHtml`<button data-action="reboot" data-node="${key}" ${rebootBlocked ? 'disabled' : ''} title="${rebootBlocked}" class="text-xs font-bold text-amber-800 border border-amber-300 rounded-full px-2 py-0.5 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed">Reboot…</button>` : '';
     const selectable = _osuSelectable(n, busy);
     const nodeBox = selectable
         ? safeHtml`<input type="checkbox" class="w-4 h-4 rounded" ${_osuSel.nodes.has(key) ? 'checked' : ''} data-action="toggleNode" data-node="${key}" title="Upgrade everything pending on this node">`
@@ -1139,7 +1208,7 @@ function _osuRowHtml(c, busy) {
             <div class="text-xs text-slate-500">${meta}${_osuVmLabel(n)}</div>
             ${detail}${blocker}${msg}
         </div>
-        <div class="flex flex-wrap items-center justify-end gap-1.5">${state}${reboot}${rebootBtn}</div>
+        <div class="flex flex-wrap items-center justify-end gap-1.5">${state}${readiness}${reboot}${rebootBtn}</div>
         <div class="flex flex-col gap-1 w-28">${autoBox}${rebootBox}</div>
     </div>`;
 }

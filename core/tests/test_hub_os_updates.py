@@ -1010,7 +1010,7 @@ async def test_run_starts_no_node_after_the_window_closes():
 
 # ── auto-reboot of a clustered Proxmox node ─────────────────────────────────
 
-def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
+def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True, *, ready=False):
     """Two clustered pxmx agents. ``guests_polls`` is what successive
     maintenance status calls report as HA guests still on the node; the node
     answers a check without a pending reboot after ``back_after`` polls."""
@@ -1021,6 +1021,8 @@ def _cluster_hub(monkeypatch, guests_polls, back_after=1, reboot_required=True):
     nodes = [{**_node("agent", a, features=feats), "spoke_id": "sp", "agent_id": a,
               "pve_cluster": {"name": "lab", "node": a, "nodes": 2}} for a in ("pve1", "pve2")]
     hub, events = _autoreboot_hub({"pve1": 1, "pve2": 1})
+    if ready:
+        hub._osu_cluster_readiness = lambda _node, _mode: {"state": "ready"}
     hub.state.system_state["module_metadata"]["sp"] = {"tenant_id": "tenant-a"}
     hub.osu_snapshot = lambda: {"nodes": nodes}
     hub._osu_targets = lambda: [{**n, "spoke_module_type": "hypervisor"} for n in nodes]
@@ -1222,6 +1224,25 @@ async def test_clustered_pending_state_waits_then_reboots_once(monkeypatch, patc
     assert text == "rebooted (cluster maintenance mode)" and stop is False and state == "ok"
 
 
+@pytest.mark.asyncio
+async def test_cluster_drain_status_does_not_claim_unverified_movement(monkeypatch):
+    """Guest presence alone cannot establish that evacuation is progressing."""
+    held, release = asyncio.Event(), asyncio.Event()
+    waiting = _maint_reply(guests=["vm:100"])
+    hub, _events = _cluster_reboot_hub(monkeypatch, waiting, [waiting, _maint_reply()],
+                                       gate=(held, release))
+    run = {"current": "", "reboot_after": ["agent:pve1"]}
+    node = {"kind": "agent", "id": "pve1", "label": "pve1", "pve_cluster": {"name": "lab"},
+            "features": ["reboot", "maintenance"]}
+    task = asyncio.create_task(hub._osu_cluster_reboot_steps(node, run, "auto-reboot", {"reboot": False}))
+    try:
+        await asyncio.wait_for(held.wait(), 5)
+        assert run["current"] == "pve1 — waiting for evacuation (1 guest(s) remaining; movement unverified)"
+    finally:
+        release.set()
+        await task
+
+
 def _many_preflight_nodes(hub, count):
     """Make one dedicated cluster large enough to exercise queued requests."""
     nodes = [{**_node("agent", f"pve{i}", features=("maintenance-preflight-v1", "maintenance-safety-v2")),
@@ -1231,6 +1252,274 @@ def _many_preflight_nodes(hub, count):
     hub.osu_snapshot = lambda: {"nodes": nodes}
     hub._osu_targets = lambda: [{**n, "spoke_module_type": "hypervisor"} for n in nodes]
     return nodes
+
+
+@pytest.mark.asyncio
+async def test_cluster_safety_fanout_is_read_only_scoped_and_expires(monkeypatch):
+    """Safety evidence is read from each owner and never survives stale scope."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+    calls = []
+
+    async def request(spoke, command, data, timeout):
+        calls.append((spoke, command, data, timeout))
+        if data["command"] == "PXMX_EVAC_OBSERVATION":
+            return {"status": "SUCCESS", "schema": "pxmx-evac-observation-v1",
+                    "node": data["target_agent_id"], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+                    "running_guest_count": 1, "observed_migration_count": 1,
+                    "task_binding": "unbound", "progress": "unknown", "terminal": "unknown",
+                    "drain_failure_detail": {"state": "failed", "code": "inventory_config_unreadable",
+                                             "provenance": "historical", "observed_at": 1.0,
+                                             "guest_kind": "qemu", "owner_scope": "remote"},
+                    "reboot_authorized": False}
+        return {"payload": {"data": {
+            "status": "SUCCESS", "schema": "pxmx-safety-evidence-v1", "node": data["target_agent_id"],
+            "clustered": True, "cluster_members": ["pve0", "pve1"],
+            "ha_states": {"pve0": "online", "pve1": "online"},
+            "maintenance_intent_pending": False, "startup_recovery_verified": True,
+            "maintenance_busy": data["target_agent_id"] == "pve1", "draining": False,
+            "drain_failed": False, "shutdown_pending": False, "preflight_active": False,
+            "running_guests": [], "blockers": [], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+        }}}
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert {call[2]["target_agent_id"] for call in calls} == {"pve0", "pve1"}
+    assert {call[2]["command"] for call in calls} == {"PXMX_SAFETY_EVIDENCE", "PXMX_EVAC_OBSERVATION"}
+    assert all(call[1] == "SPOKE_RELAY"
+               and call[2]["data"] == {} and call[3] == 15.0 for call in calls)
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "not_ready"
+    observation = hub._osu_cluster_observation(nodes[0])
+    assert observation["progress"] == "unknown"
+    assert "running_guest_count" not in observation and "observed_migration_count" not in observation
+    assert observation["drain_failure_detail"] == {
+        "state": "failed", "code": "inventory_config_unreadable", "provenance": "historical"}
+    entry = next(iter(hub._osu_safety_cache.values()))
+    entry["expires_mono"] = 0
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    assert hub._osu_cluster_observation(nodes[0])["state"] == "unknown"
+    await hub._osu_refresh_cluster_safety()
+    hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-b"
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    assert hub._osu_cluster_observation(nodes[0])["state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_cluster_safety_transport_error_does_not_log_untrusted_details(monkeypatch, caplog):
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+
+    async def request(*args, **kwargs):
+        raise RuntimeError("sensitive exception detail")
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    assert "sensitive exception detail" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cluster_safety_discards_tenant_change_during_probe(monkeypatch):
+    """An in-flight reassignment cannot publish evidence in the old tenant scope."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+
+    async def request(*args, **kwargs):
+        hub.state.system_state["module_metadata"]["sp"]["tenant_id"] = "tenant-b"
+        return {"status": "ERROR", "message": "offline"}
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    assert not hub._osu_safety_cache
+
+
+@pytest.mark.asyncio
+async def test_cluster_safety_refuses_duplicate_agent_ownership(monkeypatch):
+    """Two reported cluster members must not be sampled from one owner."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+    nodes[1]["agent_id"] = nodes[0]["agent_id"]
+    calls = []
+
+    async def request(*args, **kwargs):
+        calls.append(args)
+        return {}
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert not calls
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    {"status": "ERROR", "message": "Unknown command"},
+    {"status": "SUCCESS", "schema": "pxmx-safety-evidence-v1"},
+    None,
+])
+async def test_cluster_safety_missing_or_old_agent_is_unknown(monkeypatch, reply):
+    """Unsupported and incomplete evidence never becomes a readiness approval."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+
+    async def request(*args, **kwargs):
+        return reply
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_cluster_safety_discards_membership_change_during_probe(monkeypatch):
+    """A changed cluster member cannot inherit an earlier safety sample."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+
+    async def request(*args, **kwargs):
+        nodes[1]["pve_cluster"]["node"] = "replacement"
+        return {"status": "ERROR", "message": "offline"}
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert not hub._osu_safety_cache
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+
+
+def _safety_hub(monkeypatch):
+    """A two-node cluster whose agents answer the evidence commands with clean samples. Returns
+    the hub, its nodes, per-node overrides (evidence, observation) and the list of commands sent."""
+    hub, _ = _cluster_hub(monkeypatch, [[]])
+    delattr(hub, "_osu_preflight_cluster")
+    nodes = _many_preflight_nodes(hub, 2)
+    evidence, movement, sent = {"pve0": {}, "pve1": {}}, {"pve0": {}, "pve1": {}}, []
+
+    async def request(_spoke, _command, data, timeout):
+        node = data["target_agent_id"]
+        sent.append((data["command"], node))
+        if data["command"] == "PXMX_EVAC_OBSERVATION":
+            return {"status": "SUCCESS", "schema": "pxmx-evac-observation-v1", "node": node,
+                    "sampled_at": 1.0, "elapsed_seconds": 0.1, "running_guest_count": 0,
+                    "observed_migration_count": 0, "task_binding": "unbound", "progress": "unknown",
+                    "terminal": "unknown", "drain_failure_detail": {"state": "unknown"},
+                    "reboot_authorized": False, **movement[node]}
+        return {"status": "SUCCESS", "schema": "pxmx-safety-evidence-v1", "node": node,
+                "clustered": True, "cluster_members": ["pve0", "pve1"],
+                "ha_states": {"pve0": "online", "pve1": "online"},
+                "maintenance_intent_pending": False, "startup_recovery_verified": True,
+                "maintenance_busy": False, "draining": False, "drain_failed": False,
+                "shutdown_pending": False, "shutdown_unresolved": False, "preflight_active": False,
+                "running_guests": [], "blockers": [], "sampled_at": 1.0, "elapsed_seconds": 0.1,
+                **evidence[node]}
+
+    hub.request_response = request
+    return hub, nodes, evidence, movement, sent
+
+
+@pytest.mark.asyncio
+async def test_cluster_readiness_needs_every_member_and_every_observation(monkeypatch):
+    hub, nodes, evidence, movement, _ = _safety_hub(monkeypatch)
+    await hub._osu_refresh_cluster_safety()
+    ready = hub._osu_cluster_readiness(nodes[0], "drain")
+    assert ready["state"] == "ready" and ready["checked_at"] < ready["expires_at"]
+    movement["pve1"]["schema"] = "newer"
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["reason"] == \
+        "Guest movement could not be checked on every node."
+    movement["pve1"] = {"observed_migration_count": 1}
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["reason"] == \
+        "Guests are being moved on PVE1; wait for it to finish."
+    movement["pve1"] = {}
+    for node in evidence:
+        evidence[node]["ha_states"] = {"pve0": "maintenance", "pve1": "online"}
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "reboot")["state"] == "ready"
+    assert hub._osu_cluster_readiness(nodes[1], "drain")["reason"] == "PVE0 is in maintenance mode."
+
+
+@pytest.mark.asyncio
+async def test_badge_keeps_its_state_while_a_refresh_runs(monkeypatch):
+    hub, nodes, *_ = _safety_hub(monkeypatch)
+    await hub._osu_refresh_cluster_safety()
+    answer, seen = hub.request_response, []
+
+    async def request(*args, **kwargs):
+        seen.append(hub._osu_cluster_readiness(nodes[0], "drain")["state"])
+        return await answer(*args, **kwargs)
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert seen == ["ready"] * 4
+
+
+@pytest.mark.asyncio
+async def test_a_change_drops_evidence_and_voids_a_read_in_flight(monkeypatch):
+    hub, nodes, *_ = _safety_hub(monkeypatch)
+    await hub._osu_refresh_cluster_safety()
+    hub.osu_cluster_safety_changed("sp", "other")
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "ready"
+    hub.osu_cluster_safety_changed("sp", "lab")
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    answer = hub.request_response
+
+    async def request(*args, **kwargs):
+        hub.osu_cluster_safety_changed("sp", "lab")
+        return await answer(*args, **kwargs)
+
+    hub.request_response = request
+    await hub._osu_refresh_cluster_safety()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_safety_tick_reads_only_clusters_that_are_due(monkeypatch):
+    import hub_os_updates as hou
+    hub, nodes, evidence, _, sent = _safety_hub(monkeypatch)
+
+    async def reads():
+        """How many commands one tick sends."""
+        sent.clear()
+        await hub._osu_cluster_safety_tick()
+        return len(sent)
+
+    def age(seconds):
+        """Pretend the last read was ``seconds`` ago."""
+        hub._osu_safety_groups["tried"][("sp", "lab")] -= seconds
+
+    assert await reads() == 4
+    age(hou._PVE_SAFETY_ACTIVE_S)
+    assert await reads() == 0
+    age(hou._PVE_SAFETY_INTERVAL_S)
+    evidence["pve1"]["maintenance_busy"] = True
+    assert await reads() == 4
+    age(hou._PVE_SAFETY_ACTIVE_S)
+    assert await reads() == 4, "an active cluster is read more often"
+    hub.osu_cluster_safety_changed("sp", "lab")
+    assert await reads() == 4
+    hub.osu_snapshot = lambda: {"nodes": []}
+    assert await reads() == 0 and not hub._osu_safety_cache
+
+
+@pytest.mark.asyncio
+async def test_evidence_from_before_a_run_ended_is_not_used(monkeypatch):
+    hub, nodes, *_ = _safety_hub(monkeypatch)
+    await hub._osu_refresh_cluster_safety()
+    run = hub._osu_state()["run"] = {"status": "running"}
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["reason"] == "An OS update run is in progress."
+    run.update(status="finished", finished_at=time.time())
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "unknown"
+    await asyncio.sleep(0.01)
+    await hub._osu_cluster_safety_tick()
+    assert hub._osu_cluster_readiness(nodes[0], "drain")["state"] == "ready"
 
 
 @pytest.mark.asyncio
@@ -1369,7 +1658,7 @@ def _pin_shared_cluster(hub):
 @pytest.mark.parametrize("manual_reboot", [False, True])
 async def test_shared_spoke_same_tenant_cluster_uses_guarded_rolling_path(monkeypatch, manual_reboot):
     """Both manual entry points allow a fully pinned same-tenant shared cluster."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     _pin_shared_cluster(hub)
     if manual_reboot:
@@ -1444,7 +1733,7 @@ async def test_shared_scope_change_during_prepatch_snapshot_blocks_enable(monkey
 @pytest.mark.parametrize("manual_reboot", [False, True])
 async def test_shared_scope_change_after_approval_blocks_preflight(monkeypatch, manual_reboot):
     """Reassigning the whole cluster after approval cannot redirect the approved action."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     _pin_shared_cluster(hub)
     if manual_reboot:
@@ -1463,7 +1752,7 @@ async def test_shared_scope_change_after_approval_blocks_preflight(monkeypatch, 
 @pytest.mark.parametrize("manual_reboot", [False, True])
 async def test_dedicated_spoke_reassignment_after_approval_blocks_preflight(monkeypatch, manual_reboot):
     """A dedicated spoke reassigned after approval cannot redirect the approved action."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     if manual_reboot:
         await hub.osu_reboot_node("agent:pve1", actor="alice")
@@ -2187,7 +2476,7 @@ async def test_cluster_reboot_that_raises_fails_the_item_and_never_strands_the_r
     """An unexpected error inside the reboot cycle is a failed reboot (logged at
     ERROR, the rest of the run stops), not an exception that leaves the run
     "running" with a node stuck "rebooting"."""
-    hub, _events = _cluster_hub(monkeypatch, [[]])
+    hub, _events = _cluster_hub(monkeypatch, [[]], ready=True)
 
     async def _boom(n, actor):
         raise RuntimeError("proxmox exploded")
@@ -3223,8 +3512,47 @@ async def test_a_request_skipped_for_an_updating_spoke_reads_as_not_sent(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, "unknown", "not_ready"])
+async def test_manual_cluster_reboot_refuses_unverified_readiness(monkeypatch, state):
+    """A direct API caller cannot bypass an unknown or unsafe cluster badge."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    if state is not None:
+        hub._osu_cluster_readiness = lambda _node, _mode: {"state": state}
+    result = await hub.osu_reboot_node("agent:pve1", actor="alice")
+    assert result["status"] == "ERROR" and "not verified" in result["message"]
+    assert events == [] and hub._osu_state().get("run") is None
+
+
+@pytest.mark.asyncio
+async def test_manual_cluster_reboot_rereads_the_cluster_first(monkeypatch):
+    """The badge's older Ready doesn't start a reboot, nor may a run that began during the read
+    be overlapped."""
+    hub, nodes, evidence, *_ = _safety_hub(monkeypatch)
+    for node in nodes:
+        node["features"] = [*node["features"], "reboot", "maintenance"]
+    started = []
+    hub._osu_start_cluster_reboot = lambda n, actor: started.append(n["id"]) or {"status": "SUCCESS"}
+    await hub._osu_refresh_cluster_safety()
+    evidence["pve1"]["maintenance_busy"] = True
+    result = await hub.osu_reboot_node("agent:pve0", actor="alice")
+    assert result["status"] == "ERROR"
+    assert result["message"].endswith("not verified. A maintenance operation is running on PVE1.")
+    evidence["pve1"].clear()
+    assert (await hub.osu_reboot_node("agent:pve0", actor="alice"))["status"] == "SUCCESS"
+    answer = hub.request_response
+
+    async def request(*args, **kwargs):
+        hub._osu_state()["run"] = {"status": "running"}
+        return await answer(*args, **kwargs)
+
+    hub.request_response = request
+    assert (await hub.osu_reboot_node("agent:pve0", actor="alice"))["status"] == "ERROR"
+    assert started == ["pve0"]
+
+
+@pytest.mark.asyncio
 async def test_reboot_button_on_a_cluster_node_uses_maintenance_mode(monkeypatch):
-    hub, events = _cluster_hub(monkeypatch, [["vm:100"], []])
+    hub, events = _cluster_hub(monkeypatch, [["vm:100"], []], ready=True)
     hub._osu_state()["run"] = None
     res = await hub.osu_reboot_node("agent:pve1", actor="alice")
     assert res["status"] == "SUCCESS"
@@ -3303,7 +3631,7 @@ async def test_v1_only_cluster_peer_blocks_every_enable_before_any_mutation(monk
     request that mutates a node is sent. Its every reply is a complete SUCCESS with maintenance,
     draining and busy all clear, so only the missing v2 capability stops it. The patch roll and the
     Reboot button both refuse."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     peer = hub.osu_snapshot()["nodes"][1]
     peer["features"] = [f if f != "maintenance-safety-v2" else "maintenance-safety-v1"
@@ -3339,7 +3667,7 @@ async def test_peer_left_draining_by_an_earlier_run_blocks_every_enable(monkeypa
     """A peer whose preflight reports a drain left by an interrupted earlier run refuses the new run,
     whether it comes from a patch roll or the Reboot button: no node enters maintenance, is patched
     or is rebooted."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     maint = hub._osu_maintenance
 
@@ -3366,7 +3694,7 @@ async def test_peer_left_draining_by_an_earlier_run_blocks_every_enable(monkeypa
 @pytest.mark.asyncio
 async def test_manual_cluster_reboot_preflights_every_agent_before_maintenance(monkeypatch):
     """The Reboot button on a cluster node proves every peer clear through the preflight first."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     maint = hub._osu_maintenance
 
@@ -3397,7 +3725,7 @@ async def test_cached_v2_with_a_v1_only_live_preflight_refuses_before_any_mutati
     reply lacks a true maintenance_safety_v2 marker (a v1 agent, or a malformed value). The real
     preflight refuses before any enable, apply, reboot or disable, on both the patch roll and the
     Reboot button, even though every other field of the reply is a complete clear SUCCESS."""
-    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub, events = _cluster_hub(monkeypatch, [[]], ready=True)
     delattr(hub, "_osu_preflight_cluster")
     calls = []
 
@@ -3472,7 +3800,7 @@ async def test_standalone_manual_reboot_is_guarded_and_never_automatic(monkeypat
         if action == "disable":
             events.append(("maint", n["id"], "disable"))
             return disable
-        return await maint(n, action)
+        return {**await maint(n, action), "clustered": False}
     hub._osu_maintenance = _maint
     # Complete the explicit manual reboot without any cluster preflight.
     hub._osu_state()["run"] = None
@@ -3489,6 +3817,55 @@ async def test_standalone_manual_reboot_is_guarded_and_never_automatic(monkeypat
         assert item["reboot_state"] == "ok" and item["auto_reboot"] == "rebooted (cluster maintenance mode)"
     else:
         assert item["reboot_state"] == "drained" and "NOT cleared" in item["auto_reboot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply, starts", [
+    ({"status": "SUCCESS", "clustered": False}, True),
+    ({"status": "ERROR", "message": "the drain failed", "clustered": False}, True),
+    ({"status": "SUCCESS", "clustered": True}, False),   # joined a cluster since the last check
+    ({"status": "SUCCESS"}, False),                      # an agent too old to say
+    ({"status": "ERROR", "message": "pvesh failed"}, False),
+    ("run", False),                                      # a run started while the agent was asked
+])
+async def test_standalone_reboot_needs_the_agents_word_now(monkeypatch, reply, starts):
+    """The stored "no cluster" can be old, so the agent must confirm it before the reboot."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    hub._osu_state()["run"] = None
+    node = {**_node("agent", "pve1", features=_SAFETY_STANDALONE),
+            "spoke_id": "sp", "agent_id": "pve1", "pve_cluster": {}}
+    hub.osu_snapshot = lambda: {"nodes": [node]}
+    started, asked = [], []
+    hub._osu_start_cluster_reboot = lambda n, actor: started.append(n["id"]) or {"status": "SUCCESS"}
+
+    async def _maint(n, action):
+        asked.append(action)
+        if reply == "run":
+            hub._osu_state()["run"] = {"status": "running"}
+            return {"status": "SUCCESS", "clustered": False}
+        return reply
+    hub._osu_maintenance = _maint
+    result = await hub.osu_reboot_node("agent:pve1", actor="alice")
+    assert asked == ["status"]
+    assert (result["status"] == "SUCCESS") is starts and started == (["pve1"] if starts else [])
+
+
+@pytest.mark.asyncio
+async def test_clustered_host_without_maintenance_support_is_not_rebooted_directly(monkeypatch):
+    """A clustered host whose agent can't do maintenance has no way to prove its peers are safe."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+    hub._osu_state()["run"] = None
+    node = {**_node("agent", "pve1", features=("reboot",)), "spoke_id": "sp", "agent_id": "pve1",
+            "pve_cluster": {"name": "lab", "node": "pve1", "nodes": 2}}
+    hub.osu_snapshot = lambda: {"nodes": [node]}
+    sent = []
+
+    async def _reboot(n, actor):
+        sent.append(n["id"])
+        return {"status": "SUCCESS"}
+    hub._osu_reboot = _reboot
+    assert (await hub.osu_reboot_node("agent:pve1", actor="alice"))["status"] == "ERROR"
+    assert sent == [] and hub._osu_state().get("run") is None
 
 
 @pytest.mark.asyncio
