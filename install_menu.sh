@@ -146,16 +146,18 @@ top_menu() {
     echo "  2) ${C_BOLD}Agent${C_RESET}      — leaf spoke that calls home; pick the module role(s) to run (dns/ldap/cs/…)"
     echo "  3) ${C_BOLD}Proxmox Host Agent${C_RESET} — node-agent on a Proxmox host that reports to a pxmx/sim spoke"
     echo "  4) ${C_BOLD}${C_RED}Uninstall${C_RESET}  — remove LM components from this box"
+    echo "  5) ${C_BOLD}Developer bootstrap${C_RESET} — local request queue only; no portal or environments"
     echo "  q) Quit"
     while true; do
-        read -rp "Select [1/2/3/4/q]: " choice || choice=""
+        read -rp "Select [1/2/3/4/5/q]: " choice || choice=""
         case "$choice" in
             1|h|H|hub)       MODE="hub";       return 0 ;;
             2|g|G|generic)   MODE="generic";   return 0 ;;
             3|p|P|pxmx)      MODE="pxmx-agent"; return 0 ;;
             4|u|U|uninstall) MODE="uninstall"; return 0 ;;
+            5|d|D|developer) MODE="developer"; return 0 ;;
             q|Q|quit|exit)   echo "Aborted."; exit 0 ;;
-            *) echo "  (enter 1, 2, 3, 4, or q)" ;;
+            *) echo "  (enter 1, 2, 3, 4, 5, or q)" ;;
         esac
     done
 }
@@ -514,4 +516,5 @@ case "$MODE" in
     generic)    run_generic_install ;;
     pxmx-agent) run_pxmx_agent_install ;;
     uninstall)  run_uninstall "$@" ;;
+    developer)  reexec_root python3 "$CLONE_ROOT/developer/install.py" ;;
 esac

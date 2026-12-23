@@ -1,0 +1,27 @@
+[Unit]
+Description=Lab Manager Developer portal initial setup
+After=local-fs.target
+
+[Service]
+Type=simple
+User=lm-dev-portal
+Group=lm-dev-portal
+StateDirectory=lm-dev-portal
+StateDirectoryMode=0700
+WorkingDirectory=/opt/lm-developer/portal-current
+Environment=LM_DEV_PORTAL_STATE_FILE=/var/lib/lm-dev-portal/state.json
+ExecStart=/usr/bin/python3 -m developer.portal.setup_server --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

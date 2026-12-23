@@ -1,0 +1,27 @@
+[Unit]
+Description=Lab Manager Developer bootstrap
+After=local-fs.target
+
+[Service]
+Type=simple
+User=lm-developer
+Group=lm-developer
+StateDirectory=lm-developer
+StateDirectoryMode=0700
+RuntimeDirectory=lm-developer
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/lm-developer/current
+ExecStart=/usr/bin/python3 /opt/lm-developer/current/service.py --state-dir /var/lib/lm-developer --socket /run/lm-developer/control.sock
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
