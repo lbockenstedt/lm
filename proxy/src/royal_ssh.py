@@ -19,6 +19,7 @@ _MAX_PENDING = 16
 _MAX_GATEWAYS = 128
 _LOGIN_TIMEOUT = 90
 _ACCEPT_RETRY_DELAY = 1
+_HANDOFF_TIMEOUT = 10
 
 
 class _NoPacketLogs(logging.Filter):
@@ -38,9 +39,20 @@ class _AcceptedGateway:
         self.writer = None
         self.handing_off = False
         self.tls_ready = False
-        self.close_error = None
         self.ready = asyncio.get_running_loop().create_future()
         self.task = None
+
+    def close_socket(self):
+        """Close the accepted socket and return whether its descriptor is released.
+
+        A close that raises can still have released the descriptor: Python and
+        Linux both give it up before reporting the error, and a second close
+        would do nothing. The descriptor, not the error, says if it is open."""
+        try:
+            self.socket.close()
+        except OSError as exc:
+            logger.error("Royal gateway socket close failed (%s)", type(exc).__name__)
+        return self.socket.fileno() == -1
 
 
 def _host_key(path):
@@ -167,6 +179,11 @@ class RoyalSSHBroker:
             listener.close()
             raise
 
+    def _forget_closed_gateways(self):
+        """Stop tracking finished gateways whose socket has been released."""
+        self.gateways = {item for item in self.gateways
+                         if item.socket.fileno() != -1 or item.task and not item.task.done()}
+
     def _accept_gateways(self):
         """Register each accepted socket synchronously, before scheduling its handshake."""
         for _ in range(32):
@@ -184,29 +201,21 @@ class RoyalSSHBroker:
                 loop.remove_reader(self.listener.fileno())
                 self._accept_retry = loop.call_later(_ACCEPT_RETRY_DELAY, self._resume_accept)
                 return
+            # A gateway that closed late must not keep using up capacity.
+            self._forget_closed_gateways()
             gateway = _AcceptedGateway(sock)
             self.gateways.add(gateway)
             try:
                 sock.setblocking(False)
                 if len(self.gateways) > _MAX_GATEWAYS or not self.gateway_allowed(peer):
-                    try:
-                        sock.close()
-                    except OSError as exc:
-                        gateway.close_error = exc
-                        logger.error("Royal gateway socket close failed (%s)", type(exc).__name__)
-                    else:
+                    if gateway.close_socket():
                         self.gateways.discard(gateway)
                     continue
                 gateway.task = asyncio.create_task(self._adopt_gateway(gateway))
                 gateway.task.add_done_callback(lambda task, item=gateway: self._gateway_done(item, task))
             except Exception as exc:  # noqa: BLE001 - retain or close every accepted socket
                 logger.error("Royal gateway accept setup failed (%s)", type(exc).__name__)
-                try:
-                    sock.close()
-                except OSError as close_exc:
-                    gateway.close_error = close_exc
-                    logger.error("Royal gateway socket close failed (%s)", type(close_exc).__name__)
-                else:
+                if gateway.close_socket():
                     self.gateways.discard(gateway)
 
     def _resume_accept(self):
@@ -217,16 +226,13 @@ class RoyalSSHBroker:
 
     def _gateway_done(self, gateway, task):
         """Close pre-handoff sockets even when a setup task never starts."""
-        if gateway.writer is None:
-            try:
-                gateway.socket.close()
-            except OSError as exc:
-                gateway.close_error = exc
-                logger.error("Royal gateway socket close failed (%s)", type(exc).__name__)
-        if gateway.close_error is None and (task.cancelled() or task.exception() is None):
-            self.gateways.discard(gateway)
-        elif not task.cancelled() and task.exception() is not None:
+        if not task.cancelled() and task.exception() is not None:
             logger.error("Royal gateway setup failed (%s)", type(task.exception()).__name__)
+        # A gateway still open stays tracked, so shutdown cannot overlook it. Failed
+        # endpoint closes are tracked separately, in gateway_closures.
+        if gateway.writer is None:
+            gateway.close_socket()
+        self._forget_closed_gateways()
 
     async def _adopt_gateway(self, gateway):
         """Upgrade an owned gateway socket to authenticated TLS and bridge its SSH stream."""
@@ -273,8 +279,12 @@ class RoyalSSHBroker:
                         await asyncio.sleep(0.001)
 
     async def stop(self):
-        """Close the listener, pending requests and sessions before reconfiguration."""
-        if self._stop_task is None:
+        """Close the listener, pending requests and sessions before reconfiguration.
+
+        A failed attempt is not final: the next call tries again, so a gateway
+        that closed late does not block reconfiguration until a restart."""
+        task = self._stop_task
+        if task is None or task.done() and (task.cancelled() or task.exception() is not None):
             self.running = False
             self._stop_task = asyncio.create_task(self._stop())
         await asyncio.shield(self._stop_task)
@@ -291,14 +301,16 @@ class RoyalSSHBroker:
         gateways = tuple(self.gateways)
         gateway_errors = []
         # A handoff can be queued before connection_made; wait until it is owned.
+        # One shared limit: a handoff that never completes must not hang shutdown.
+        handoffs = [item.ready for item in gateways if item.handing_off and not item.ready.done()]
+        if handoffs:
+            await asyncio.wait(handoffs, timeout=_HANDOFF_TIMEOUT)
         for gateway in gateways:
-            if gateway.handing_off and not gateway.ready.done():
-                await gateway.ready
             try:
                 if gateway.writer is not None:
                     gateway.writer.transport.abort()
-                elif not gateway.handing_off:
-                    gateway.socket.close()
+                elif not gateway.handing_off or gateway.task.done():
+                    gateway.close_socket()
             except Exception as exc:  # noqa: BLE001 - continue closing the other gateways
                 gateway_errors.append(exc)
             if gateway.task is not None and not gateway.task.done():
@@ -316,11 +328,17 @@ class RoyalSSHBroker:
             task.cancel()
         client_results = await asyncio.gather(*(connection.wait_closed() for connection in connections),
                                               return_exceptions=True)
-        tasks = set(sessions + tunnels) | {item.task for item in gateways if item.task is not None}
+        # Cancelling a gateway that is still being set up normally closes its socket;
+        # one that ignores the cancellation stays tracked and fails this shutdown.
+        setups = {item.task for item in gateways if item.task is not None and not item.tls_ready}
+        stuck = (await asyncio.wait(setups, timeout=_HANDOFF_TIMEOUT))[1] if setups else set()
+        tasks = set(sessions + tunnels) | {
+            item.task for item in gateways if item.task is not None and item.task not in stuck}
         task_results = await asyncio.gather(*tasks, return_exceptions=True)
         target_results = await asyncio.gather(*self.target_closures, return_exceptions=True)
         gateway_results = await asyncio.gather(*self.gateway_closures, return_exceptions=True)
-        if (gateway_errors or any(item.close_error is not None for item in gateways)
+        self._forget_closed_gateways()
+        if (gateway_errors or self.gateways.intersection(gateways)
                 or any(isinstance(result, BaseException) for result in client_results + target_results + gateway_results)
                 or any(isinstance(result, Exception) for result in task_results)):
             raise RuntimeError("Royal SSH session shutdown failed")
