@@ -133,8 +133,8 @@ authorization, or supervise streams. None of these prototype claims establishes
 an authorized connection.
 
 An unmounted `ControllerClient` prototype in `developer/ingress` requests the
-proposed protocol v3, receives a controller FD after protected-path and Linux
-peer-UID checks, checks the returned fence and connected loopback peer, and
+proposed protocol v3, receives a controller FD after protected-path, Linux
+peer-UID and peer time-namespace checks, checks the returned fence and connected loopback peer, and
 establishes pinned TLS. It holds the private control socket and monitors it
 for data, EOF or error; it shuts the stream on those events or its local
 monotonic lease deadline. A trusted caller must provide a manager-minted
@@ -146,7 +146,8 @@ This timer is not a hard deadline under process or scheduler stalls, and
 closing a duplicate alone does not revoke copies in other processes. The
 prototype has no session authorization, independent supervisor, or gateway;
 do not use it to expose a route. Mac tests simulate Linux peer credentials;
-real controller integration and multi-process revocation remain unverified.
+real controller integration, the authority's clock namespace, and multi-process
+revocation remain unverified.
 
 The portal owner reports only an unmounted authorization prototype, with no
 browser-session lifecycle, current group refresh or revocation bus. A proposed

@@ -266,6 +266,35 @@ def test_peer_uid_is_checked(monkeypatch):
         module._verify_peer(Peer())
 
 
+@pytest.mark.parametrize("peer_inode,allowed", [(42, True), (43, False), (None, False)])
+def test_peer_clock_namespace_is_checked(monkeypatch, peer_inode, allowed):
+    """Simulate Linux namespace IDs without trusting the test host's platform."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    original_stat = module.os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if path == "/proc/self/ns/time":
+            return SimpleNamespace(st_dev=1, st_ino=42)
+        if path == "/proc/123/ns/time":
+            if peer_inode is None:
+                raise PermissionError("synthetic")
+            return SimpleNamespace(st_dev=1, st_ino=peer_inode)
+        return original_stat(path, *args, **kwargs)
+
+    class Peer:
+        def getsockopt(self, *_):
+            return module.struct.pack("3i", 123, 0, 0)
+
+    monkeypatch.setattr(module.os, "stat", fake_stat)
+    if allowed:
+        module._verify_peer(Peer())
+    else:
+        with pytest.raises(module.ControllerUnavailable):
+            module._verify_peer(Peer())
+
+
 @pytest.mark.parametrize("timeout", [0, -1, 6, float("inf"), float("nan"), True])
 def test_unbounded_timeout_is_rejected(timeout):
     """Controller operations cannot be configured with an unbounded timeout."""

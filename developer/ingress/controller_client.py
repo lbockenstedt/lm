@@ -60,11 +60,18 @@ def _verify_path(path: Path, manager_uid: int):
 
 
 def _verify_peer(control):
-    """Require the Linux Unix-domain peer to be root."""
+    """Require a root Linux peer in the same monotonic clock namespace."""
     if not hasattr(socket, "SO_PEERCRED"):
         raise ControllerUnavailable("Controller unavailable")
-    _pid, uid, _gid = struct.unpack("3i", control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != 0:
+    pid, uid, _gid = struct.unpack("3i", control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != 0 or pid <= 0:
+        raise ControllerUnavailable("Controller unavailable")
+    try:
+        local = os.stat("/proc/self/ns/time")
+        remote = os.stat(f"/proc/{pid}/ns/time")
+    except OSError as exc:
+        raise ControllerUnavailable("Controller unavailable") from exc
+    if (local.st_dev, local.st_ino) != (remote.st_dev, remote.st_ino):
         raise ControllerUnavailable("Controller unavailable")
 
 
