@@ -145,7 +145,7 @@ def test_vault_conflict_preserves_saved_current_selection():
     assert _sent(out) == (["current_password:acme"], ["current_password:acme"])
 
 
-def test_scan_agent_names_are_uppercase_without_changing_option_values():
+def test_scan_agent_labels_are_uppercase_without_changing_option_values():
     """Render mixed-case, shared and offline labels while retaining routing IDs."""
     spokes = [
         {"spoke_id": "nw-cloud", "name": "Cloud-Scanner", "scope": "own", "connected": True},
@@ -155,9 +155,12 @@ def test_scan_agent_names_are_uppercase_without_changing_option_values():
          "name": "00000000-0000-4000-8000-000000000000", "scope": "own", "connected": True},
     ]
     html = _run([], [], spokes=spokes)["html"]
-    for spoke, label in zip(spokes, ("CLOUD-SCANNER", "SHARED-AGENT", "UNNAMED AGENT", "UNNAMED AGENT")):
-        assert re.search(r'<option value="%s"[^>]*>\s*%s —' % (spoke["spoke_id"], label), html)
-    assert re.search(r'<option value="nw-shared"[^>]*disabled[^>]*>\s*SHARED-AGENT — shared \(offline\)', html)
+    labels = ("CLOUD-SCANNER — YOUR TENANT", "SHARED-AGENT — SHARED (OFFLINE)",
+              "UNNAMED AGENT — YOUR TENANT", "UNNAMED AGENT — YOUR TENANT")
+    for spoke, label in zip(spokes, labels):
+        assert re.search(r'<option value="%s"[^>]*>\s*%s\s*</option>'
+                         % (spoke["spoke_id"], re.escape(label)), html), label
+    assert re.search(r'<option value="nw-shared"[^>]*disabled', html)
 
 
 def test_scan_exclusions_are_saved_not_sent_as_run_overrides():

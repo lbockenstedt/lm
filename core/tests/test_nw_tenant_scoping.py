@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import api as api_mod
 import access as access_mod
 import cred_vault
+import credential_rotation
 from nw_cache import NwCacheMixin
 from warm_cache import WarmCacheMixin
 
@@ -1493,6 +1494,139 @@ def test_stored_set_uses_only_the_buckets_its_tenant_may(
             "spoke_id": "nw-shared", "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
         assert r.status_code == 200, r.text
         assert reads == ([bucket] if used else [])
+
+
+@pytest.mark.parametrize("owner,bucket", [
+    ("acme", "acme"), ("shared", "shared"), ("othercorp", "othercorp"),
+    ("group:west", "group:west"), ("", "acme"), ("", "shared"),
+    ("acme", "shared"), ("shared", "acme"), ("shared", "malformed"),
+])
+@pytest.mark.parametrize("scanned", ["acme", "shared", "default"])
+def test_current_password_set_is_used_only_for_the_tenant_that_owns_it(
+        monkeypatch, tmp_path, owner, bucket, scanned):
+    """Every place that offers or uses a stored Current Password set, for each
+    owner: the credential list (each caller, with and without ?tenant=), manual
+    scans (picked and try-all), the schedule list and a scheduled scan. Only
+    its owner's scans may use it, even when the owner is the shared tenant."""
+    monkeypatch.setattr(access_mod, "_GROUP_MEMBERS", {"group:west": {"acme"}})
+    ref = ({"bucket": "acme", "source": "unknown"} if bucket == "malformed"
+           else {"bucket": bucket, "source": "current_password"})
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "nw_tenant_cfg": {scanned: {"scan": {"credential_ids": ["set"], "spoke_id": "nw-acme"
+                                             if scanned == "acme" else "nw-shared"}}},
+        "nw_scan_credentials": [{"id": "set", "name": "Private name", "tenant_id": owner,
+                                 "username": "u", "vault_credential": ref}]})
+    hub.state.tenant_state["tenants"].setdefault("default", {})
+    _scan_stubs(monkeypatch, hub)
+    reads = []
+
+    async def current(_hub, tenant):
+        """Record whose Current Password a scan asks for."""
+        reads.append(tenant)
+        return {"password": "p"}
+
+    async def observe(*_args, **_kwargs):
+        """Leave rotation evidence to its own tests."""
+
+    monkeypatch.setattr(credential_rotation, "current_credential", current)
+    monkeypatch.setattr(credential_rotation, "observe_scan", observe)
+    used = owner == bucket == scanned
+    admin = {"lm_session": _mint(hub, "admin", tenants=[], admin=True)}
+    tenant_admin = {"lm_session": _mint(hub, "ta", tenants=[scanned], role="tenant_admin")}
+    member = {"lm_session": _mint(hub, "member", tenants=[scanned])}
+
+    def listed(path, cookies):
+        """Whether a credential list offers the set."""
+        r = c.get(path, cookies=cookies)
+        assert r.status_code == 200, r.text
+        return "set" in [row["id"] for row in r.json()["instances"]]
+
+    alias = "/api/nw/scan-credentials"
+    for cookies in (admin, tenant_admin, member):
+        assert listed(f"{alias}?tenant={scanned}", cookies) is used
+    for cookies in (tenant_admin, member):
+        assert listed(alias, cookies) is used
+    assert listed(alias, admin) is False
+    assert listed("/setup/nw-scan-credentials", admin) is True  # still there to repair
+
+    schedule = c.get(f"/api/nw/scan-schedules?tenant={scanned}", cookies=admin).json()
+    assert [r["credential_names"] for r in schedule["schedules"]] == [
+        ["Private name" if used else "Unavailable login"]]
+
+    for cookies in (admin, tenant_admin):
+        for picked in (["set"], []):
+            r = c.post("/api/nw/scan", cookies=cookies, json={
+                "tenant": scanned, "credential_ids": picked, "dry_run": True,
+                "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
+            assert r.status_code == 200, r.text
+            assert set(reads) == ({scanned} if used else set())
+            reads.clear()
+    asyncio.run(hub.run_nw_scheduled_scan(scanned, targets=["10.0.0.10"], dry_run=True))
+    assert set(reads) == ({scanned} if used else set())
+    sent = [d["credentials"] for _s, cmd, d in hub.calls
+            if cmd == "NW_SCAN" and not (d.get("options") or {}).get("pinged")]
+    assert len(sent) == 5 and all(bool(creds) is used for creds in sent)
+
+
+@pytest.mark.parametrize("ref,state", [
+    (None, "absent"), ("", "absent"), ({}, "absent"), ({"bucket": "", "name": " "}, "absent"),
+    ({"bucket": "acme", "name": "login"}, "valid"),
+    ({"bucket": "acme", "name": ""}, "broken"), ({"bucket": "acme"}, "broken"),
+    ({"name": "login"}, "broken"), ({"bucket": "acme", "name": 7}, "broken"),
+    ("login", "broken"), ({"source": ""}, "broken"),
+    ({"bucket": "acme", "source": "unknown"}, "broken"),
+    ({"bucket": "acme", "source": "current_password", "name": "x"}, "broken"),
+])
+@pytest.mark.parametrize("inline", ["", "inline-pw"])
+def test_a_broken_vault_reference_is_kept_apart_from_having_none(
+        monkeypatch, tmp_path, ref, state, inline):
+    """A set with no reference scans with its inline secret and a valid one
+    with the vault's; a broken one is offered nowhere but Setup, never scanned
+    with, and does not claim to hold a secret it has not got."""
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "nw_tenant_cfg": {"acme": {"scan": {"credential_ids": []}}},
+        "nw_scan_credentials": [{"id": "set", "name": "Set", "tenant_id": "acme",
+                                 "username": "u", "password": inline, "vault_credential": ref}]})
+    _scan_stubs(monkeypatch, hub)
+
+    async def secret(_hub, _bucket, _name):
+        """Resolve the valid reference."""
+        return {"password": "vault-pw"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    cookies = {"lm_session": _mint(hub, "admin", tenants=[], admin=True)}
+    public, setup = (
+        [row for row in c.get(path, cookies=cookies).json()["instances"] if row["id"] == "set"]
+        for path in ("/api/nw/scan-credentials?tenant=acme", "/setup/nw-scan-credentials"))
+    assert len(public) == (0 if state == "broken" else 1) and len(setup) == 1
+    assert all(r["password_set"] is (state == "valid" or bool(inline)) for r in public + setup)
+    schedule = c.get("/api/nw/scan-schedules?tenant=acme", cookies=cookies).json()["schedules"][0]
+    assert schedule["discovery_only"] is (state == "broken")
+    for picked in (["set"], []):
+        hub.calls.clear()
+        r = c.post("/api/nw/scan", cookies=cookies, json={
+            "tenant": "acme", "credential_ids": picked, "dry_run": True,
+            "targets": ["10.0.0.10"], "ip_sources": ["explicit"]})
+        assert r.status_code == 200, r.text
+        sent = next(d for _s, cmd, d in hub.calls
+                    if cmd == "NW_SCAN" and not (d.get("options") or {}).get("pinged"))
+        assert [x["password"] for x in sent["credentials"]] == (
+            [] if state == "broken" else ["vault-pw" if state == "valid" else inline])
+
+
+def test_current_password_list_covers_each_of_the_callers_tenants(monkeypatch, tmp_path):
+    """With no ?tenant=, a caller of several tenants is offered each one's own
+    Current Password set, and never the shared tenant's."""
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={"nw_scan_credentials": [
+        {"id": t, "name": t, "tenant_id": t,
+         "vault_credential": {"bucket": t, "source": "current_password"}}
+        for t in ("acme", "beta", "othercorp", "shared")]})
+    tok = _mint(hub, "ta", tenants=["acme", "beta"], role="tenant_admin")
+    for query, ids in (("", {"acme", "beta"}), ("?tenant=acme", {"acme"})):
+        r = c.get("/api/nw/scan-credentials" + query, cookies={"lm_session": tok})
+        # Leave out the ready-made "Current" row listed when a tenant is named.
+        assert {row["id"] for row in r.json()["instances"]
+                if not row["id"].startswith("current_password:")} == ids
 
 
 @pytest.mark.parametrize("scanned,bucket,used", [
