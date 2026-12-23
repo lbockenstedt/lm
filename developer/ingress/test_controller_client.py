@@ -454,3 +454,22 @@ def test_concurrent_close_is_idempotent():
     finally:
         controller.close()
         peer.close()
+
+
+def test_stream_access_after_expiry_closes_without_waiting_for_watcher():
+    """A forward-time deadline check actively shuts down the connection."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    lease = module.LeasedConnection(client_control, stream, time.monotonic() + 30)
+    lease.bind(stream)
+    try:
+        with lease._lock:
+            lease._deadline = time.monotonic() - 1
+        with pytest.raises(module.ControllerUnavailable):
+            _ = lease.stream
+        assert lease._finished.is_set()
+        peer.settimeout(1)
+        assert peer.recv(1) == b""
+    finally:
+        controller.close()
+        peer.close()

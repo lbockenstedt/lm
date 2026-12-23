@@ -233,12 +233,19 @@ class LeasedConnection:
     def stream(self):
         """Return the owned TLS stream only while locally authorized to use it."""
         with self._lock:
-            if (
-                self._closing or self._stream is None or time.monotonic() >= self._deadline
-                or select.select([self._control], [], [], 0)[0]
-            ):
-                raise ControllerUnavailable("Controller unavailable")
-            return self._stream
+            try:
+                usable = (
+                    not self._closing and self._stream is not None
+                    and time.monotonic() < self._deadline
+                    and not select.select([self._control], [], [], 0)[0]
+                )
+            except (OSError, ValueError):
+                usable = False
+            stream = self._stream
+        if not usable:
+            self.close()
+            raise ControllerUnavailable("Controller unavailable")
+        return stream
 
     def close(self):
         """Shutdown all owned sockets; concurrent callers wait for completion."""
