@@ -120,14 +120,14 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
     client = module.ControllerClient(unix_path, timeout=3)
     try:
         if change is None and fd_count == 1 and server_certificate is None:
-            connection, lease = client.connect(ENV, INC, 1)
+            connection, lease = client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 30)
             assert connection == CONNECTION
             lease.stream.sendall(b"x")
             assert lease.stream.recv(1) == b"y"
             lease.close()
         else:
             with pytest.raises(module.ControllerUnavailable):
-                client.connect(ENV, INC, 1)
+                client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 30)
     finally:
         worker.join(5)
         temporary.cleanup()
@@ -266,6 +266,23 @@ def test_unbounded_timeout_is_rejected(timeout):
         module.ControllerClient(timeout=timeout)
 
 
+@pytest.mark.parametrize("deadline", [None, -1, 0, float("inf"), float("nan"), True])
+def test_missing_or_invalid_authorization_deadline_denies_before_rpc(monkeypatch, deadline):
+    """No connection is attempted without a finite unexpired trusted deadline."""
+    client = module.ControllerClient()
+    monkeypatch.setattr(client, "_rpc", lambda *_args, **_kwargs: pytest.fail("unexpected RPC"))
+    with pytest.raises(module.ControllerUnavailable):
+        client.connect(ENV, INC, 1, authorization_deadline=deadline)
+
+
+def test_authorization_deadline_above_prototype_ceiling_is_denied(monkeypatch):
+    """A trusted caller cannot extend a prototype lease beyond 60 seconds."""
+    client = module.ControllerClient()
+    monkeypatch.setattr(client, "_rpc", lambda *_args, **_kwargs: pytest.fail("unexpected RPC"))
+    with pytest.raises(module.ControllerUnavailable):
+        client.connect(ENV, INC, 1, authorization_deadline=time.monotonic() + 61)
+
+
 def test_wrong_peer_and_path_are_rejected(monkeypatch):
     """A world-writable ancestor or a non-root peer cannot authenticate."""
     from types import SimpleNamespace
@@ -346,3 +363,18 @@ def test_lease_close_attempts_all_sockets_on_error():
     assert lease._control.closed and lease._duplicate.closed and lease._stream.closed
     with pytest.raises(module.ControllerUnavailable):
         lease.close()
+
+
+def test_explicit_close_wakes_control_watcher():
+    """Explicit close must not leave the control-monitor thread waiting."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    lease = module.LeasedConnection(client_control, stream, time.monotonic() + 30)
+    lease.bind(stream)
+    try:
+        lease.close()
+        lease._watcher.join(2)
+        assert not lease._watcher.is_alive()
+    finally:
+        controller.close()
+        peer.close()

@@ -137,7 +137,9 @@ proposed protocol v2, receives a controller FD after protected-path and Linux
 peer-UID checks, checks the returned fence and connected loopback peer, and
 establishes pinned TLS. It holds the private control socket and monitors it
 for data, EOF or error; it shuts the stream on those events or its local
-monotonic lease deadline. The caller must own and close the returned lease.
+monotonic lease deadline. A trusted caller must provide a finite, unexpired
+same-host monotonic authorization deadline no more than 60 seconds away; a
+deadline alone is not authorization. The caller must own and close the lease.
 This timer is not a hard deadline under process or scheduler stalls, and
 closing a duplicate alone does not revoke copies in other processes. The
 prototype has no session authorization, independent supervisor, or gateway;

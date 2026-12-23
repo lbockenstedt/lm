@@ -315,13 +315,22 @@ class ControllerClient:
             for descriptor in descriptors:
                 os.close(descriptor)
 
-    def connect(self, env_id, incarnation, generation):
+    def connect(self, env_id, incarnation, generation, *, authorization_deadline=None):
         """Acquire a supervised TLS lease, without granting user access.
 
+        The deadline must come from a trusted same-host authorization decision.
         Caller must authenticate and authorize before calling, own the returned
         lease, and close it on user/session revocation. This is not a gateway.
         """
-        if not _valid_identity(env_id, incarnation, generation):
+        started = time.monotonic()
+        if (
+            not _valid_identity(env_id, incarnation, generation)
+            or isinstance(authorization_deadline, bool)
+            or not isinstance(authorization_deadline, (int, float))
+            or not math.isfinite(authorization_deadline)
+            or authorization_deadline <= started
+            or authorization_deadline > started + 60
+        ):
             raise ControllerUnavailable("Controller unavailable")
         descriptors = []
         stream = None
@@ -329,7 +338,7 @@ class ControllerClient:
         lease = None
         connection_id = None
         succeeded = False
-        deadline = time.monotonic() + self.timeout
+        deadline = min(started + self.timeout, authorization_deadline)
         try:
             response, descriptors, control = self._rpc({
                 "operation": "connect", "env_id": env_id,
@@ -353,7 +362,7 @@ class ControllerClient:
                 raise ControllerUnavailable("Controller unavailable")
             stream = socket.socket(fileno=descriptors[-1])
             descriptors.pop()
-            lease = LeasedConnection(control, stream, deadline - self.timeout + result["lease_seconds"])
+            lease = LeasedConnection(control, stream, min(started + result["lease_seconds"], authorization_deadline))
             control = None
             stream.settimeout(_remaining(deadline))
             endpoint = _ENDPOINT.fullmatch(result["endpoint"])
