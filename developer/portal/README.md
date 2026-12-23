@@ -6,7 +6,8 @@
 The setup server binds exclusively to `127.0.0.1`; do not bind it to a public
 address, proxy it from the internet, or expose the private operator socket. Keep
 the current private-network/AF_UNIX bootstrap service unchanged. Follow the
-operator's current access policy: SSH and public ingress are prohibited.
+operator's current access policy; LM-DEV must not expose SSH or the portal to
+the internet.
 Initial setup is unavailable until private browser access and administrator
 approval are verified.
 
