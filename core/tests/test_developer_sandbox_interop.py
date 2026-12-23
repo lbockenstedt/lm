@@ -20,8 +20,9 @@ from developer.sandbox import server
 pytest_plugins = ["test_developer_sandbox_boundary"]
 
 
-def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
-    """Exchange real TLS through an SCM_RIGHTS lease and reject its replay."""
+@pytest.mark.parametrize("end_by", ["client", "controller", "partial"])
+def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch, end_by):
+    """Exchange or interrupt a real handoff and reject the consumed ID's replay."""
     controller, _runner = sandbox
     tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp.bind(("127.0.0.1", 0))
@@ -50,6 +51,7 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
     unix.listen()
     unix.settimeout(5)
     failures = []
+    handoffs = []
 
     class MarkedSocket:
         """Perform real TCP I/O while simulating privileged SO_MARK."""
@@ -85,6 +87,11 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
         def getsockopt(self, *_args):
             return struct.pack("3i", os.getpid(), 1234, 0)
 
+        def sendmsg(self, buffers, ancillary, flags):
+            if end_by == "partial":
+                buffers = [buffers[0][:10]]
+            return self.raw.sendmsg(buffers, ancillary, flags)
+
     def serve_control():
         try:
             for _ in range(2):
@@ -92,6 +99,12 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
                 retained = False
                 try:
                     retained = server.handle_connection(controller, ControllerPeer(conn), 1234)
+                except sandbox_module.SandboxError:
+                    if end_by != "partial":
+                        raise
+                    handoffs.append("partial")
+                else:
+                    handoffs.append(retained)
                 finally:
                     if not retained:
                         conn.close()
@@ -106,6 +119,9 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
                 assert stream.recv(4) == b"ping"
                 stream.sendall(b"pong")
                 assert stream.recv(1) == b""
+        except (ssl.SSLError, ConnectionResetError) as exc:
+            if end_by != "partial":
+                failures.append(exc)
         except Exception as exc:  # noqa: BLE001 - report thread errors to the test
             failures.append(exc)
 
@@ -122,15 +138,25 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
     connection_id = "e" * 32
     lease = None
     try:
-        returned, lease = client.connect(
-            ENV, INCARNATION, 1, connection_id=connection_id,
-            authorization_deadline=deadline,
-        )
-        assert returned == connection_id
-        lease.stream.sendall(b"ping")
-        assert lease.stream.recv(4) == b"pong"
-        lease.close()
-        lease = None
+        if end_by == "partial":
+            with pytest.raises(ingress.ControllerUnavailable):
+                client.connect(ENV, INCARNATION, 1, connection_id=connection_id,
+                               authorization_deadline=deadline)
+            assert connection_id not in controller._connections
+        else:
+            returned, lease = client.connect(
+                ENV, INCARNATION, 1, connection_id=connection_id,
+                authorization_deadline=deadline,
+            )
+            assert returned == connection_id
+            lease.stream.sendall(b"ping")
+            assert lease.stream.recv(4) == b"pong"
+            if end_by == "controller":
+                assert controller.stop(ENV, INCARNATION, 1)["state"] == "stopped"
+                with pytest.raises(ingress.ControllerUnavailable):
+                    _ = lease.stream
+            lease.close()
+            lease = None
         with pytest.raises(ingress.ControllerUnavailable):
             client.connect(ENV, INCARNATION, 1, connection_id=connection_id,
                            authorization_deadline=deadline)
@@ -144,3 +170,4 @@ def test_controller_receiver_tls_and_replay(sandbox, tmp_path, monkeypatch):
         rpc_dir.cleanup()
     assert not control_thread.is_alive() and not tls_thread.is_alive()
     assert not failures
+    assert handoffs == (["partial", False] if end_by == "partial" else [True, False])
