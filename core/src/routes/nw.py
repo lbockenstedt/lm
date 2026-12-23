@@ -4636,18 +4636,21 @@ def register(app, hub, ctx):
         """Offer own and explicitly shared hub-mode vault logins for scanning."""
         shared_sets = []
         shared = access.shared_tenant_id()
+        # Selected own logins must not depend on unrelated shared-bucket health.
         if credential_ids:
             buckets = (((hub.state.system_state.get("global_config") or {}).get("cred_vault") or {})
                        .get("secrets") or {})
             if not any(str(cid).startswith(f"vault:{bucket}:") for cid in credential_ids
                        for bucket in buckets if shared and access.same_tenant(bucket, shared)):
                 return _vault_scan_sets(hub, tenant_id)
+        # Never silently drop a requested shared scope after a lookup failure.
         if shared and not access.same_tenant(tenant_id, shared):
             try:
                 shared_sets = [c for c in _vault_scan_sets(hub, shared)
                                if not c["id"].startswith("current_password:")]
             except ValueError as exc:
                 raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
+        # Shared-only selection must not depend on the private bucket's health.
         if credential_ids and set(credential_ids).issubset({c["id"] for c in shared_sets}):
             return shared_sets
         return _vault_scan_sets(hub, tenant_id) + shared_sets
