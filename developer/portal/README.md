@@ -96,6 +96,14 @@ separate from server-held LM tokens. Rotation accepts an already-acquired LM
 token and revokes the old local session; it does not implement OAuth refresh.
 Expiry requires host-driven sweeps and authenticated stream supervision.
 
+The unmounted Entra OAuth prototype uses a one-use, browser-bound state,
+nonce and PKCE transaction, verifies both token identities, and keeps refresh
+tokens in memory. Refresh rotates the browser session before token expiry and
+never extends its one-hour absolute lifetime. Failed or ambiguous refreshes
+discard the local session; logout deletes the local refresh token but does not
+revoke it at Entra. The host must enforce callback parameter uniqueness,
+rate limits, confidential HTTPS, and scheduled cleanup before activation.
+
 The unmounted portal-only AB head gate checks the owner, current session, and
 manager snapshot before and after the read. Its result is not a write permit:
 the authenticated manager must atomically recheck the fence before journaling.
