@@ -1,0 +1,246 @@
+"""Offline Unix descriptor and TLS tests; no controller or host access."""
+
+import array
+import hashlib
+import ipaddress
+import json
+import os
+import socket
+import ssl
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from developer.ingress import controller_client as module
+
+
+ENV = "a" * 32
+INC = "b" * 32
+CONNECTION = "c" * 32
+
+
+@pytest.fixture
+def certificate(tmp_path):
+    """Generate an ephemeral certificate for the synthetic loopback server."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic")])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(minutes=5))
+            .add_extension(x509.SubjectAlternativeName([
+                x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
+            ]), critical=False).sign(key, hashes.SHA256()))
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_file = tmp_path / "key.pem"
+    cert_file = tmp_path / "cert.pem"
+    key_file.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    cert_file.write_bytes(pem)
+    return pem.decode(), str(cert_file), str(key_file)
+
+
+def _result(port, pem):
+    """Return a synthetic successful controller response."""
+    return {
+        "handle": "d" * 24, "env_id": ENV, "incarnation": INC,
+        "generation": 1, "state": "running", "image": "sha256:" + "e" * 64,
+        "endpoint": f"https://127.0.0.1:{port}", "connection_id": CONNECTION,
+        "tls_certificate": pem,
+        "tls_sha256": hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest(),
+    }
+
+
+def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1):
+    """Run a local controller and TLS server, simulating only peer validation."""
+    pem, cert_file, key_file = certificate
+    temporary = tempfile.TemporaryDirectory(prefix="lm-ingress-", dir="/tmp")
+    unix_path = os.path.join(temporary.name, "sock")
+    server_errors = []
+    requests = []
+    tcp = socket.socket()
+    tcp.bind(("127.0.0.1", 0))
+    tcp.listen()
+    tcp.settimeout(3)
+    control = socket.socket(socket.AF_UNIX)
+    control.bind(str(unix_path))
+    control.listen()
+    control.settimeout(3)
+    result = _result(tcp.getsockname()[1], pem)
+    if change:
+        change(result)
+
+    def server():
+        try:
+            with control.accept()[0] as channel:
+                requests.append(json.loads(channel.recv(4096)))
+                with socket.create_connection(tcp.getsockname(), timeout=3) as upstream:
+                    accepted, _ = tcp.accept()
+                    with accepted:
+                        rights = array.array("i", [upstream.fileno()] * fd_count)
+                        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)] if fd_count else []
+                        channel.sendmsg([json.dumps({"ok": True, "result": result}).encode() + b"\n"], ancillary)
+                        channel.shutdown(socket.SHUT_WR)
+                        if fd_count == 1 and change is None:
+                            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                            ctx.load_cert_chain(cert_file, key_file)
+                            with ctx.wrap_socket(accepted, server_side=True) as secure:
+                                assert secure.recv(1) == b"x"
+                                secure.sendall(b"y")
+        except (OSError, ssl.SSLError, AssertionError) as exc:
+            server_errors.append(exc)
+        finally:
+            tcp.close()
+            control.close()
+
+    worker = threading.Thread(target=server)
+    worker.start()
+    monkeypatch.setattr(module.os, "geteuid", lambda: 1234)
+    monkeypatch.setattr(module, "_verify_path", lambda *_: (1, 2))
+    monkeypatch.setattr(module, "_verify_peer", lambda *_: None)
+    client = module.ControllerClient(unix_path, timeout=3)
+    released = []
+    monkeypatch.setattr(client, "release", lambda *args: released.append(args))
+    try:
+        if change is None and fd_count == 1:
+            connection, stream = client.connect(ENV, INC, 1)
+            assert connection == CONNECTION
+            with stream:
+                stream.sendall(b"x")
+                assert stream.recv(1) == b"y"
+            assert released == []
+        else:
+            with pytest.raises(module.ControllerUnavailable):
+                client.connect(ENV, INC, 1)
+    finally:
+        worker.join(5)
+        temporary.cleanup()
+    assert not worker.is_alive()
+    assert not server_errors
+    assert requests == [{"operation": "connect", "env_id": ENV, "incarnation": INC, "generation": 1}]
+    return released
+
+
+def test_actual_fd_and_tls_round_trip(tmp_path, monkeypatch, certificate):
+    """A received TCP FD is verified by TLS without reconnecting to metadata."""
+    _exercise(tmp_path, monkeypatch, certificate)
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_missing_or_multiple_fds_are_rejected(tmp_path, monkeypatch, certificate, count):
+    """The controller must transfer exactly one descriptor."""
+    assert _exercise(tmp_path, monkeypatch, certificate, fd_count=count) == [(ENV, INC, 1, CONNECTION)]
+
+
+def test_wrong_pin_is_rejected_and_released(tmp_path, monkeypatch, certificate):
+    """A controller certificate and pin mismatch never becomes a stream."""
+    released = _exercise(tmp_path, monkeypatch, certificate, change=lambda result: result.update(tls_sha256="0" * 64))
+    assert released == [(ENV, INC, 1, CONNECTION)]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("env_id", "f" * 32), ("generation", 2), ("state", "failed"),
+    ("endpoint", "https://example.test:443"), ("connection_id", "../bad"),
+])
+def test_invalid_result_is_rejected(tmp_path, monkeypatch, certificate, field, value):
+    """No malformed, stale, or non-loopback controller record is accepted."""
+    _exercise(tmp_path, monkeypatch, certificate, change=lambda result: result.update({field: value}))
+
+
+def test_duplicate_json_closes_descriptors():
+    """Malformed JSON never returns descriptors to callers."""
+    left, right = socket.socketpair()
+    source, peer = socket.socketpair()
+    try:
+        rights = array.array("i", [source.fileno()])
+        left.sendmsg([b'{"ok":true,"ok":true}\n'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+        left.shutdown(socket.SHUT_WR)
+        with pytest.raises(ValueError):
+            module._receive(right)
+    finally:
+        left.close()
+        right.close()
+        source.close()
+        peer.close()
+
+
+def test_truncated_ancillary_closes_returned_descriptors():
+    """Even a truncated rights message must close every delivered descriptor."""
+    source, peer = socket.socketpair()
+    received = os.dup(source.fileno())
+
+    class Truncated:
+        def recvmsg(self, *_):
+            return (b"x", [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                            array.array("i", [received]).tobytes())], socket.MSG_CTRUNC, None)
+
+    try:
+        with pytest.raises(module.ControllerUnavailable):
+            module._receive(Truncated())
+        with pytest.raises(OSError):
+            os.fstat(received)
+    finally:
+        source.close()
+        peer.close()
+
+
+def test_extra_ancillary_closes_received_rights():
+    """Unexpected ancillary data must not leak other received descriptors."""
+    source, peer = socket.socketpair()
+    received = os.dup(source.fileno())
+
+    class Extra:
+        def recvmsg(self, *_):
+            return (b"x", [(0, 0, b"ignored"),
+                            (socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                             array.array("i", [received]).tobytes())], 0, None)
+
+    try:
+        with pytest.raises(module.ControllerUnavailable):
+            module._receive(Extra())
+        with pytest.raises(OSError):
+            os.fstat(received)
+    finally:
+        source.close()
+        peer.close()
+
+
+def test_peer_uid_is_checked(monkeypatch):
+    """Simulate Linux peer credentials when tests run on another OS."""
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+
+    class Peer:
+        def getsockopt(self, *_):
+            return module.struct.pack("3i", 1, 123, 123)
+
+    with pytest.raises(module.ControllerUnavailable):
+        module._verify_peer(Peer())
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 6, float("inf"), float("nan"), True])
+def test_unbounded_timeout_is_rejected(timeout):
+    """Controller operations cannot be configured with an unbounded timeout."""
+    with pytest.raises(ValueError):
+        module.ControllerClient(timeout=timeout)
+
+
+def test_wrong_peer_and_path_are_rejected(monkeypatch):
+    """A world-writable ancestor or a non-root peer cannot authenticate."""
+    from types import SimpleNamespace
+
+    def fake_stat(path):
+        if path == module.Path("/private"):
+            return SimpleNamespace(st_mode=0o040777, st_uid=0)
+        return SimpleNamespace(st_mode=0o040755, st_uid=0)
+
+    monkeypatch.setattr(module.Path, "lstat", fake_stat)
+    with pytest.raises(module.ControllerUnavailable):
+        module._verify_path(module.Path("/private/controller.sock"), 1234)

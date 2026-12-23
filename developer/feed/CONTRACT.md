@@ -128,9 +128,17 @@ peer over a private Unix socket, checks an environment/incarnation/generation
 fence, and transfers a connected descriptor with `SCM_RIGHTS`, a connection ID
 and certificate pin. Its shutdown-error handling is under investigation.
 Controller expiry is reconciliation-driven, not a proven deadline. The manager
-does not yet receive or authenticate descriptors, perform pinned TLS, bind
-user authorization, or supervise streams. None of these prototype claims
-establishes an authorized connection.
+does not yet integrate descriptor reception or pinned TLS, bind user
+authorization, or supervise streams. None of these prototype claims establishes
+an authorized connection.
+
+An unmounted `ControllerClient` prototype in `developer/ingress` receives a
+controller FD after protected-path and Linux peer-UID checks, checks the
+returned fence and connected loopback peer, and establishes pinned TLS. Its
+caller must close the socket and release the controller connection. It has no
+session authorization, independent stream deadline, supervisor, or gateway;
+do not use it to expose a route. Mac tests simulate Linux peer credentials;
+real controller integration and multi-process revocation remain unverified.
 
 The portal owner reports only an unmounted authorization prototype, with no
 browser-session lifecycle, current group refresh or revocation bus. A proposed
