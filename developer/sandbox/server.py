@@ -7,6 +7,7 @@ import os
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 
 from .controller import Config, Controller, SandboxError, private_json, protected_path
@@ -45,34 +46,72 @@ def serialized_response(response: dict) -> bytes:
     return serialized
 
 
-def handle_connection(controller: Controller, connection: socket.socket, manager_uid: int) -> None:
-    """Authorize SO_PEERCRED before reading one bounded newline-delimited request."""
+def receive_request(connection: socket.socket) -> bytes:
+    """Read one bounded frame without buffering away forbidden control bytes."""
+    data = bytearray()
+    deadline = time.monotonic() + 5
+    while len(data) <= 4096:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SandboxError("request deadline exceeded")
+        connection.settimeout(remaining)
+        chunk = connection.recv(4097 - len(data))
+        if not chunk:
+            raise SandboxError("incomplete request")
+        data.extend(chunk)
+        if b"\n" in data:
+            if len(data) > 4096 or data.index(b"\n") != len(data) - 1:
+                raise SandboxError("request exceeds limit or contains trailing bytes")
+            return bytes(data)
+    raise SandboxError("request exceeds limit")
+
+
+def verify_peer_clock(pid: int) -> None:
+    """Reject manager clocks offset by a different Linux time namespace."""
+    if pid <= 0:
+        raise SandboxError("invalid manager peer identity")
+    peer = Path(f"/proc/{pid}/ns/time").stat()
+    own = Path("/proc/self/ns/time").stat()
+    if (peer.st_dev, peer.st_ino) != (own.st_dev, own.st_ino):
+        raise SandboxError("manager and controller must share the host clock namespace")
+
+
+def handle_connection(controller: Controller, connection: socket.socket, manager_uid: int) -> bool:
+    """Return ownership to the lease monitor only for a successful v3 handoff."""
     connection.settimeout(5)
     credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    _pid, uid, _gid = struct.unpack("3i", credentials)
+    pid, uid, _gid = struct.unpack("3i", credentials)
     if uid != manager_uid:
         raise SandboxError("controller peer not authorized")
     handoff_started = False
     try:
-        with connection.makefile("rb") as stream:
-            line = stream.readline(4097)
-        if len(line) > 4096 or not line.endswith(b"\n"):
-            raise SandboxError("request exceeds limit or is incomplete")
+        line = receive_request(connection)
         request = json.loads(line)
         if isinstance(request, dict) and request.get("operation") == "connect":
-            fields = {"operation", "env_id", "incarnation", "generation"}
-            if set(request) != fields:
+            fields = {"operation", "env_id", "incarnation", "generation", "protocol_version",
+                      "connection_id", "authorization_deadline"}
+            if (set(request) != fields or type(request["protocol_version"]) is not int
+                    or request["protocol_version"] != 3):
                 raise SandboxError("unsupported connect request fields")
+            verify_peer_clock(pid)
             with controller.connect(request["env_id"], request["incarnation"],
-                                    request["generation"]) as (result, stream_socket):
+                                    request["generation"], connection_id=request["connection_id"],
+                                    authorization_deadline=request["authorization_deadline"],
+                                    control=connection) as (result, stream_socket):
+                result = {**result, "protocol_version": 3, "lease_seconds": 60}
                 response = serialized_response({"ok": True, "result": result})
                 rights = array.array("i", [stream_socket.fileno()])
+                # Python timeout-mode sockets may wait even with MSG_DONTWAIT.
+                connection.setblocking(False)
                 handoff_started = True
-                count = connection.sendmsg([response], [
-                    (socket.SOL_SOCKET, socket.SCM_RIGHTS, rights.tobytes())])
-                if count != len(response):
-                    raise SandboxError("incomplete descriptor handoff")
-            return
+                controller.handoff(
+                    result, stream_socket,
+                    lambda: connection.sendmsg([response], [
+                        (socket.SOL_SOCKET, socket.SCM_RIGHTS, rights.tobytes())],
+                        socket.MSG_DONTWAIT),
+                    len(response),
+                )
+            return True
         response = {"ok": True, "result": dispatch(controller, request)}
     except (SandboxError, OSError, ValueError, TypeError) as exc:
         logger.warning("Sandbox request failed: %s", type(exc).__name__)
@@ -82,6 +121,7 @@ def handle_connection(controller: Controller, connection: socket.socket, manager
                     else "unavailable", "error": str(exc) if isinstance(exc, SandboxError)
                     else "invalid request or unavailable controller prerequisite"}
     connection.sendall(serialized_response(response))
+    return False
 
 
 def serve(config: Config, manager_uid: int, socket_path: Path) -> None:
@@ -111,13 +151,17 @@ def serve(config: Config, manager_uid: int, socket_path: Path) -> None:
                 except TimeoutError:
                     controller.reconcile()
                     continue
-                with connection:
-                    try:
-                        handle_connection(controller, connection, manager_uid)
-                    except (SandboxError, OSError):
-                        logger.warning("Rejected or disconnected sandbox peer")
+                retained = False
+                try:
+                    retained = handle_connection(controller, connection, manager_uid)
+                except (SandboxError, OSError):
+                    logger.warning("Rejected or disconnected sandbox peer")
+                finally:
+                    if not retained:
+                        connection.close()
                 controller.reconcile()
         finally:
+            controller.leases.close()
             if socket_path.exists() and socket_path.lstat().st_ino == metadata.st_ino:
                 socket_path.unlink()
 
@@ -128,12 +172,13 @@ def main() -> None:
         raise SandboxError("usage: python -m developer.sandbox.server /absolute/config.json")
     document = private_json(Path(sys.argv[1]))
     required = {"state_root", "approval_file", "ingress_uid", "manager_uid", "socket_path"}
-    optional = {"first_port", "port_count"}
+    optional = {"first_port", "port_count", "enable_connect"}
     if not required <= set(document) or set(document) - required - optional:
         raise SandboxError("invalid sandbox service configuration fields")
     config = Config(Path(document["state_root"]), Path(document["approval_file"]),
                     document["ingress_uid"], first_port=document.get("first_port", 4001),
-                    port_count=document.get("port_count", 1))
+                    port_count=document.get("port_count", 1),
+                    enable_connect=document.get("enable_connect", False))
     serve(config, document["manager_uid"], Path(document["socket_path"]))
 
 

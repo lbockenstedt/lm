@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import socket
 import struct
 import sys
@@ -129,11 +130,12 @@ class FakeRunner:
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Run real lifecycle logic and flock with simulated protected root storage."""
-    config = Config(tmp_path, tmp_path / "approval.json", 1234)
+    config = Config(tmp_path, tmp_path / "approval.json", 1234, enable_connect=True)
     runner = FakeRunner()
     controller = Controller(config, runner)
     monkeypatch.setattr(module, "protected_path", lambda *args, **kwargs: None)
     monkeypatch.setattr(controller, "_host_gate", lambda: None)
+    monkeypatch.setattr(server, "verify_peer_clock", lambda _pid: None)
     original_fstat = os.fstat
 
     def root_fstat(descriptor):
@@ -144,7 +146,15 @@ def sandbox(tmp_path, monkeypatch):
         return os.stat_result(fields)
 
     monkeypatch.setattr(module.os, "fstat", root_fstat)
-    return controller, runner
+    yield controller, runner
+    controller.leases.close()
+
+
+def bound_connect(controller, env_id, incarnation, generation):
+    """Supply fresh trusted bindings to offline controller-only tests."""
+    return controller.connect(env_id, incarnation, generation,
+                              connection_id=secrets.token_hex(16),
+                              authorization_deadline=time.monotonic() + 59)
 
 
 @pytest.mark.parametrize("env,incarnation,generation,image", [
@@ -382,6 +392,15 @@ class FakeConnection:
         self.read = True
         return io.BytesIO(self.payload)
 
+    def recv(self, size):
+        """Read bounded synthetic control input without kernel IO."""
+        self.read = True
+        chunk, self.payload = self.payload[:size], self.payload[size:]
+        return chunk
+
+    def setblocking(self, value):
+        """Accept transport mode changes without performing kernel IO."""
+
     def sendall(self, response):
         """Capture the actual serialized controller response."""
         self.response = response
@@ -448,7 +467,7 @@ def test_sandbox_host_gate_checks_independent_evidence(sandbox, monkeypatch, mut
         )
         runner.info["Runtimes"]["runsc"]["path"] = str(binaries["runsc"])
         implementation = hashlib.sha256()
-        for name in ("controller.py", "policy.py", "server.py"):
+        for name in ("controller.py", "policy.py", "server.py", "leases.py"):
             implementation.update(Path(module.__file__).with_name(name).read_bytes())
         document = {
             "boot_id": "this-boot", "docker_id": "test-daemon", "tested_at": time.time(),
@@ -556,18 +575,18 @@ def test_sandbox_connection_fence_rotation_release_and_revocation(sandbox, monke
 
     monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
     monkeypatch.setattr(module.socket, "socket", factory)
-    with controller.connect(ENV, INCARNATION, 1) as (result, stream):
+    with bound_connect(controller, ENV, INCARNATION, 1) as (result, stream):
         assert result["tls_sha256"] == controller._load(ENV)["tls_sha256"]
         assert stream.destination == ("127.0.0.1", 4001)
         assert stream.options[-1][-1] == module.CONTROLLER_MARK
     controller.release(ENV, INCARNATION, 1, result["connection_id"])
     assert stream.shutdown_called and stream.closed
-    with controller.connect(ENV, INCARNATION, 1) as (_result, second):
+    with bound_connect(controller, ENV, INCARNATION, 1) as (_result, second):
         pass
     controller.stop(ENV, INCARNATION, 1)
     assert second.shutdown_called and second.closed
     controller.start(ENV, INCARNATION, 2, IMAGE)
-    with pytest.raises(SandboxError, match="stale"), controller.connect(ENV, INCARNATION, 1):
+    with pytest.raises(SandboxError, match="stale"), bound_connect(controller, ENV, INCARNATION, 1):
         pytest.fail("stale connection opened")
     assert len(streams) == 2
 
@@ -580,9 +599,12 @@ def test_sandbox_partial_descriptor_send_revokes_duplicates(sandbox, monkeypatch
     monkeypatch.setattr(module.socket, "socket", lambda *args: stream)
     monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
     monkeypatch.setattr(server.socket, "SO_PEERCRED", 17, raising=False)
-    request = {"operation": "connect", "env_id": ENV, "incarnation": INCARNATION, "generation": 1}
+    monkeypatch.setattr(controller.leases, "register", lambda *args: None)
+    request = {"operation": "connect", "env_id": ENV, "incarnation": INCARNATION,
+               "generation": 1, "protocol_version": 3, "connection_id": "e" * 32,
+               "authorization_deadline": time.monotonic() + 59}
     connection = FakeConnection(json.dumps(request).encode() + b"\n")
-    connection.sendmsg = lambda payloads, rights: len(payloads[0]) - 1
+    connection.sendmsg = lambda payloads, rights, flags: len(payloads[0]) - 1
     with pytest.raises(SandboxError, match="handoff failed"):
         server.handle_connection(controller, connection, 1234)
     assert stream.closed and stream.shutdown_called
@@ -612,6 +634,10 @@ def test_sandbox_real_fd_duplicate_shutdown(sandbox, monkeypatch):
             """Close the controller's actual local stream."""
             worker.close()
 
+        def set_inheritable(self, value):
+            """Protect the real controller-side stream from exec inheritance."""
+            worker.set_inheritable(value)
+
     class LocalControl:
         """Delegate actual framing/handoff, simulating only Linux peer identity."""
 
@@ -627,6 +653,30 @@ def test_sandbox_real_fd_duplicate_shutdown(sandbox, monkeypatch):
             """Read the actual pre-sent request."""
             return control.makefile(mode)
 
+        def recv(self, size):
+            """Read the actual bounded request."""
+            return control.recv(size)
+
+        def setblocking(self, value):
+            """Keep the actual descriptor send nonblocking."""
+            control.setblocking(value)
+
+        def fileno(self):
+            """Let the independent watcher select the real control socket."""
+            return control.fileno()
+
+        def set_inheritable(self, value):
+            """Protect the real controller-side control from exec inheritance."""
+            control.set_inheritable(value)
+
+        def shutdown(self, how):
+            """Signal actual EOF to the receiver."""
+            control.shutdown(how)
+
+        def close(self):
+            """Release the actual controller channel."""
+            control.close()
+
         def sendmsg(self, *args):
             """Pass descriptors through the real local kernel."""
             return control.sendmsg(*args)
@@ -640,7 +690,9 @@ def test_sandbox_real_fd_duplicate_shutdown(sandbox, monkeypatch):
         monkeypatch.setattr(module.socket, "socket", lambda *args: LocalStream())
         monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
         monkeypatch.setattr(server.socket, "SO_PEERCRED", 17, raising=False)
-        request = {"operation": "connect", "env_id": ENV, "incarnation": INCARNATION, "generation": 1}
+        request = {"operation": "connect", "env_id": ENV, "incarnation": INCARNATION,
+                   "generation": 1, "protocol_version": 3, "connection_id": "e" * 32,
+                   "authorization_deadline": time.monotonic() + 59}
         manager.sendall(json.dumps(request).encode() + b"\n")
         server.handle_connection(controller, LocalControl(), 1234)
         message, ancillary, flags, _address = manager.recvmsg(16384, socket.CMSG_SPACE(4))
@@ -699,7 +751,7 @@ def test_sandbox_shutdown_failure_retains_real_duplicate_until_peer_killed(
     try:
         monkeypatch.setattr(module.socket, "socket", lambda *args: stream)
         monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
-        with controller.connect(ENV, INCARNATION, 1) as (result, _stream):
+        with bound_connect(controller, ENV, INCARNATION, 1) as (result, _stream):
             pass
         connection_id = result["connection_id"]
         with pytest.raises(SandboxError, match="shutdown failed"):
@@ -717,7 +769,7 @@ def test_sandbox_shutdown_failure_retains_real_duplicate_until_peer_killed(
             assert connection_id in controller._connections and not stream.closed
             assert runner.containers and runner.tables
             with pytest.raises(SandboxError, match="not running"), \
-                    controller.connect(ENV, INCARNATION, 1):
+                    bound_connect(controller, ENV, INCARNATION, 1):
                 pytest.fail("quarantined worker admitted a new stream")
             runner.fail_remove = False
             controller.reconcile()
@@ -754,10 +806,10 @@ def test_sandbox_every_revocation_site_terminates_on_persistent_shutdown_error(
 
     monkeypatch.setattr(module.socket, "socket", factory)
     monkeypatch.setattr(module.socket, "SO_MARK", 36, raising=False)
-    with controller.connect(ENV, INCARNATION, 1):
+    with bound_connect(controller, ENV, INCARNATION, 1):
         pass
     if operation == "expiry":
-        with controller.connect(ENV, INCARNATION, 1):
+        with bound_connect(controller, ENV, INCARNATION, 1):
             pass
         for key, (identity, stream, _expires) in list(controller._connections.items()):
             controller._connections[key] = (identity, stream, 0)
@@ -765,8 +817,8 @@ def test_sandbox_every_revocation_site_terminates_on_persistent_shutdown_error(
     elif operation == "stop":
         assert controller.stop(ENV, INCARNATION, 1)["state"] == "stopped"
     else:
-        with pytest.raises(SandboxError, match="state=failed"), \
-                controller.connect(ENV, INCARNATION, 1):
+        with pytest.raises(SandboxError, match="injected descriptor handoff failure"), \
+                bound_connect(controller, ENV, INCARNATION, 1):
             raise SandboxError("injected descriptor handoff failure")
     assert all(stream.closed for stream in streams)
     assert not controller._connections and not runner.containers and not runner.tables

@@ -20,16 +20,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import RLock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from .leases import LeaseMonitor
 from .policy import CONTROLLER_MARK, normalized, profile_digest, ruleset, transaction
 
 logger = logging.getLogger("DeveloperSandbox")
@@ -39,7 +42,9 @@ REQUIRED_PROOFS = frozenset({
     "runtime_metadata", "runtime_dns", "runtime_host", "runtime_ipv6",
     "runtime_peer", "runtime_socket", "build_metadata", "build_dns",
     "build_host", "ingress_positive", "policy_restart", "daemon_restart",
-    "marked_connect", "tls_rotation", "stale_descriptors",
+    "marked_connect", "tls_rotation", "stale_descriptors", "lost_response",
+    "manager_crash", "controller_crash", "lease_timer", "connection_replay",
+    "authorization_clock", "authorization_deadline",
 })
 BOOTSTRAP = """
 import base64, os, pathlib, subprocess, sys
@@ -75,6 +80,7 @@ class Config:
     daemon_config: Path = Path("/etc/docker/daemon.json")
     first_port: int = 4001  # User-directed private per-instance port range.
     port_count: int = 1
+    enable_connect: bool = False
 
     def __post_init__(self) -> None:
         """Reject unsafe operator configuration before touching resources."""
@@ -88,6 +94,8 @@ class Config:
                 or self.first_port < 1024 or not 1 <= self.port_count <= 32
                 or self.first_port + self.port_count > 65536):
             raise SandboxError("invalid bounded loopback port range")
+        if type(self.enable_connect) is not bool:
+            raise SandboxError("enable_connect must be an operator boolean")
 
 
 class Runner:
@@ -162,6 +170,8 @@ class Controller:
         self.config = config
         self.runner = runner or Runner()
         self._connections: dict[str, tuple[tuple[str, str, int], socket.socket, float]] = {}
+        self._connection_lock = RLock()
+        self.leases = LeaseMonitor()
 
     def _docker(self, *arguments: str) -> str:
         """Address only the protected local daemon, never a caller endpoint."""
@@ -251,7 +261,7 @@ class Controller:
                                ("runsc", self.config.runsc))
         }
         implementation = hashlib.sha256()
-        for name in ("controller.py", "policy.py", "server.py"):
+        for name in ("controller.py", "policy.py", "server.py", "leases.py"):
             path = Path(__file__).with_name(name)
             protected_path(path)
             implementation.update(path.read_bytes())
@@ -352,10 +362,12 @@ class Controller:
             raise SandboxError("sandbox network still present after removal")
         # Only confirmed peer removal permits forgetting an unrevoked duplicate.
         identity = (record["env_id"], record["incarnation"], record["generation"])
-        for connection_id, (owner, stream, _expires) in list(self._connections.items()):
-            if owner == identity:
-                stream.close()
-                del self._connections[connection_id]
+        with self._connection_lock:
+            for connection_id, (owner, stream, _expires) in list(self._connections.items()):
+                if owner == identity:
+                    stream.close()
+                    del self._connections[connection_id]
+                    self.leases.cancel(connection_id, stream)
         tables = self._decode(self._nft("-j", "list", "tables"))["nftables"]
         table = f"lmdev_{self._resource(record)}"
         if any(item.get("table", {}).get("name") == table
@@ -506,7 +518,8 @@ class Controller:
             if not ports:
                 raise SandboxError("sandbox admission capacity exhausted")
             record = {"env_id": env_id, "incarnation": incarnation, "generation": generation,
-                      "image": immutable_artifact_digest, "port": min(ports), "state": "starting"}
+                      "image": immutable_artifact_digest, "port": min(ports), "state": "starting",
+                      "connections_used": []}
             self._save(record)
             try:
                 self._launch(record)
@@ -568,10 +581,15 @@ class Controller:
     def reconcile(self, *, recovering: bool = False) -> None:
         """Contain orphaned/incompletely verified resources on service recovery."""
         with self._lock():
-            for connection_id, (identity, _stream, expires) in list(self._connections.items()):
-                if connection_id in self._connections and expires <= time.monotonic():
+            with self._connection_lock:
+                connections = list(self._connections.items())
+            for connection_id, (identity, stream, expires) in connections:
+                if expires <= time.monotonic():
                     try:
-                        self._revoke_connection(self._matching(*identity), connection_id)
+                        with self._connection_lock:
+                            current = self._connections.get(connection_id)
+                            if current is not None and current[1] is stream:
+                                self._revoke_connection(self._matching(*identity), connection_id)
                     except SandboxError:
                         logger.error("Expired sandbox stream required worker containment")
             for path in self.config.state_root.glob("*.json"):
@@ -603,36 +621,125 @@ class Controller:
                         logger.error("Sandbox recovery incomplete for %s", path.stem)
 
     @contextmanager
-    def connect(self, env_id: str, incarnation: str, generation: int):
-        """Keep lookup/open/SCM_RIGHTS handoff fenced; retain a shutdown-capable FD."""
+    def connect(self, env_id: str, incarnation: str, generation: int,
+                *, connection_id: str, authorization_deadline: float,
+                control: socket.socket | None = None):
+        """Consume an authorized binding before open; revalidate after unlocked connect."""
         validate_identity(env_id, incarnation, generation)
+        if not self.config.enable_connect:
+            raise SandboxError("descriptor connect disabled pending reviewed host approval")
+        if not isinstance(connection_id, str) or not IDENTIFIER.fullmatch(connection_id):
+            raise SandboxError("invalid authorized connection identity")
+        if (type(authorization_deadline) not in (int, float)
+                or not time.monotonic() < authorization_deadline <= time.monotonic() + 60):
+            raise SandboxError("invalid or expired authorization deadline")
         with self._lock():
             record = self._matching(env_id, incarnation, generation)
             observed = self._observe(record)
             if observed["state"] != "running":
                 raise SandboxError("sandbox is not running")
-            if len(self._connections) >= 16:
-                raise SandboxError("sandbox connection capacity exhausted")
             if not hasattr(socket, "SO_MARK"):
                 raise SandboxError("marked controller sockets unsupported")
+            with self._connection_lock:
+                if len(self._connections) >= 16 or connection_id in self._connections:
+                    raise SandboxError("sandbox connection capacity/identity unavailable")
+            used = record.get("connections_used", [])
+            if (not isinstance(used, list) or len(used) > 1024
+                    or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value)
+                           for value in used) or len(set(used)) != len(used)):
+                raise SandboxError("invalid consumed connection ledger")
+            if connection_id in used:
+                raise SandboxError("authorized connection identity already consumed")
+            if len(used) == 1024:
+                raise SandboxError("connection ledger full; a new generation is required")
+            if time.monotonic() >= authorization_deadline:
+                raise SandboxError("authorization expired during admission")
+            record["connections_used"] = [*used, connection_id]
+            self._save(record)
             stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            connection_id = secrets.token_hex(16)
+            identity = (env_id, incarnation, generation)
+            expires = authorization_deadline
             try:
-                stream.settimeout(5)
-                stream.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, CONTROLLER_MARK)
-                stream.connect(("127.0.0.1", record["port"]))
-                identity = (env_id, incarnation, generation)
-                self._connections[connection_id] = (identity, stream, time.monotonic() + 300)
-                result = {**observed, "connection_id": connection_id,
-                          "tls_certificate": record["tls_certificate"],
-                          "tls_sha256": record["tls_sha256"]}
-                yield result, stream
-            except (SandboxError, OSError, KeyError, TypeError, ValueError):
-                if connection_id in self._connections:
-                    self._revoke_connection(record, connection_id)
-                else:
+                with self._connection_lock:
+                    if len(self._connections) >= 16 or connection_id in self._connections:
+                        raise SandboxError("sandbox connection capacity/identity unavailable")
+                    self._connections[connection_id] = (identity, stream, expires)
+                    if control is not None:
+                        self.leases.register(
+                            connection_id, control, stream,
+                            lambda: self._monitor_revoke(connection_id, identity, stream), expires)
+            except (SandboxError, OSError, RuntimeError, ValueError) as exc:
+                with self._connection_lock:
+                    current = self._connections.get(connection_id)
+                    if current is not None and current[1] is stream:
+                        del self._connections[connection_id]
+                        self.leases.cancel(connection_id, stream)
                     stream.close()
-                raise
+                raise SandboxError("connection reservation or lease registration failed") from exc
+        try:
+            remaining = expires - time.monotonic()
+            if remaining <= 0:
+                raise SandboxError("authorization expired before acquisition")
+            stream.settimeout(min(5, remaining))
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, CONTROLLER_MARK)
+            stream.connect(("127.0.0.1", record["port"]))
+            with self._lock():
+                record = self._matching(*identity)
+                observed = self._observe(record)
+                with self._connection_lock:
+                    current = self._connections.get(connection_id)
+                    if (not current or current[1] is not stream
+                            or observed["state"] != "running" or time.monotonic() >= expires):
+                        raise SandboxError("connection fence revoked before handoff")
+            result = {**observed, "connection_id": connection_id,
+                      "tls_certificate": record["tls_certificate"],
+                      "tls_sha256": record["tls_sha256"],
+                      "authorization_deadline": authorization_deadline}
+            yield result, stream
+        except (SandboxError, OSError, KeyError, TypeError, ValueError):
+            self._monitor_revoke(connection_id, identity, stream)
+            raise
+
+    def handoff(self, result: dict, stream: socket.socket, send: Callable[[], int],
+                expected_bytes: int) -> None:
+        """Fence one nonblocking sendmsg; never wait for peer I/O holding this lock."""
+        identity = (result["env_id"], result["incarnation"], result["generation"])
+        with self._lock(), self._connection_lock:
+            record = self._matching(*identity)
+            current = self._connections.get(result["connection_id"])
+            if (record["state"] != "running" or not current or current[1] is not stream
+                    or time.monotonic() >= current[2]):
+                raise SandboxError("connection fence revoked before descriptor send")
+            if send() != expected_bytes:
+                raise SandboxError("incomplete descriptor handoff")
+
+    def _monitor_revoke(self, connection_id: str, identity: tuple[str, str, int],
+                        stream: socket.socket) -> bool:
+        """Shutdown independently of lifecycle waits; fence any worker containment."""
+        with self._connection_lock:
+            current = self._connections.get(connection_id)
+            if not current or current[0] != identity or current[1] is not stream:
+                return True
+            try:
+                self._close_connection(connection_id)
+                return True
+            except SandboxError:
+                pass  # Retain the socket and attempt verified peer termination.
+        try:
+            with self._lock(), self._connection_lock:
+                current = self._connections.get(connection_id)
+                if not current or current[0] != identity or current[1] is not stream:
+                    return True
+                record = self._matching(*identity)
+                self._revoke_connection(record, connection_id)
+        except (SandboxError, OSError, KeyError):
+            pass  # Inspect retained ownership below, including completed containment.
+        with self._connection_lock:
+            current = self._connections.get(connection_id)
+            complete = not current or current[0] != identity or current[1] is not stream
+            if not complete:
+                logger.error("Request-bound stream containment incomplete")
+            return complete
 
     def release(self, env_id: str, incarnation: str, generation: int,
                 connection_id: str) -> dict:
@@ -640,7 +747,7 @@ class Controller:
         validate_identity(env_id, incarnation, generation)
         if not isinstance(connection_id, str) or not IDENTIFIER.fullmatch(connection_id):
             raise SandboxError("invalid connection identity")
-        with self._lock():
+        with self._lock(), self._connection_lock:
             record = self._matching(env_id, incarnation, generation)
             value = self._connections.get(connection_id)
             if not value or value[0] != (env_id, incarnation, generation):
@@ -668,27 +775,33 @@ class Controller:
             raise SandboxError(f"stream revocation failed; state={record['state']}") from exc
 
     def _close_connection(self, connection_id: str) -> None:
-        """Shutdown affects every passed duplicate, unlike closing only our FD."""
-        _identity, stream, _expires = self._connections[connection_id]
-        try:
-            stream.shutdown(socket.SHUT_RDWR)
-        except OSError as exc:
-            if exc.errno != errno.ENOTCONN:
-                logger.warning("Sandbox stream shutdown failed: errno=%s", exc.errno)
-                raise SandboxError("sandbox stream shutdown failed") from exc
-        stream.close()
-        del self._connections[connection_id]
+        """Shutdown all duplicates; a concurrent completed revocation is a no-op."""
+        with self._connection_lock:
+            current = self._connections.get(connection_id)
+            if current is None:
+                return
+            _identity, stream, _expires = current
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                if exc.errno != errno.ENOTCONN:
+                    logger.warning("Sandbox stream shutdown failed: errno=%s", exc.errno)
+                    raise SandboxError("sandbox stream shutdown failed") from exc
+            stream.close()
+            del self._connections[connection_id]
+            self.leases.cancel(connection_id, stream)
 
     def _close_connections(self, record: dict) -> None:
         """Revoke all current-fence streams before removing/replacing a worker."""
         identity = (record["env_id"], record["incarnation"], record["generation"])
         failed = False
-        for connection_id, (owner, _stream, _expires) in list(self._connections.items()):
-            if owner == identity:
-                try:
-                    self._close_connection(connection_id)
-                except SandboxError:
-                    failed = True
+        with self._connection_lock:
+            for connection_id, (owner, _stream, _expires) in list(self._connections.items()):
+                if owner == identity:
+                    try:
+                        self._close_connection(connection_id)
+                    except SandboxError:
+                        failed = True
         if failed:
             raise SandboxError("sandbox stream shutdown incomplete")
 

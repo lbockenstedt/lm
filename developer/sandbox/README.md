@@ -12,7 +12,9 @@ Install this code from an independently reviewed platform artifact into a
 root-owned, non-writable location, **not a developer branch checkout**. A root
 service runs `python -m developer.sandbox.server /absolute/private/config.json`.
 The configuration accepts exactly `state_root`, `approval_file`, `ingress_uid`,
-`manager_uid`, and `socket_path`, optionally `first_port` and `port_count`.
+`manager_uid`, and `socket_path`, optionally `first_port`, `port_count` and
+`enable_connect`. Descriptor connections default to **disabled**; only an
+operator may enable them after independent review and actual host validation.
 The default private host port range starts at 4001; expansion needs measured
 host capacity. Paths are operator-selected, absolute and
 protected. Create the state directory and socket parent before startup; the
@@ -26,14 +28,16 @@ UID 0 and socket ownership/path before sending. Manager/ingress must not use the
 workload UID 65532. No SSH credentials or production identities cross this RPC.
 
 One UTF-8 JSON object plus newline per connection; requests maximum 4096 bytes,
-responses maximum 16384 bytes; read/connect timeout five seconds. Unknown
+responses maximum 16384 bytes; total request-read/connect timeout at most five
+seconds each, further bounded by authorization expiry. Unknown
 fields/operations are rejected. No commands, paths, mounts, Docker options,
 credentials or destinations are accepted from callers.
 
 | Operation | Exact fields besides `operation` |
 |---|---|
 | `start` | `env_id`, `incarnation`, `generation`, `immutable_artifact_digest` |
-| `status`, `stop`, `connect` | `env_id`, `incarnation`, `generation` |
+| `status`, `stop` | `env_id`, `incarnation`, `generation` |
+| `connect` | `env_id`, `incarnation`, `generation`, `protocol_version:3`, `connection_id`, `authorization_deadline` |
 | `release` | `env_id`, `incarnation`, `generation`, `connection_id` |
 
 IDs/incarnations are 32 lowercase hex; generation is integer 1..2^31-1 (not
@@ -51,31 +55,78 @@ readiness. Errors are `{"ok":false,"category":"rejected"|"unavailable","error":.
 Unauthorized peers are disconnected; partial descriptor sends revoke the stream
 and close the control connection instead of producing a second ambiguous reply.
 
-`connect` adds `connection_id` (32 lowercase hex), `tls_certificate` (public PEM)
-and `tls_sha256` (SHA256 DER-certificate pin, 64 lowercase hex), and passes exactly
-one TCP FD through SCM_RIGHTS. Authenticate/authorize the user, group and current
-environment fence **before every request**. Lookup, connect and FD handoff share
-the controller lifecycle lock. Clients must use recvmsg, reject extra/missing
-FDs, truncated messages and identity mismatch, and close all FDs on errors.
+Only v3 `connect` is accepted, without v1/v2 fallback. The trusted manager
+mints a fresh random connection ID (32 lowercase hex), never supplied by a
+browser or branch, then obtains authorization bound to the user/session,
+environment fence, that ID and deadline **before requesting a descriptor**.
+`authorization_deadline` is an integer or finite float in shared-host monotonic
+seconds, strictly future and at most 60 seconds away; booleans/NaN/infinities are
+rejected. The controller checks the authenticated peer's Linux time namespace.
+Manager/authority/receiver must independently establish the same host, boot and
+clock namespace; deadlines are not portable across reboot or hosts.
+
+The controller durably consumes an ID once per exact fence before socket
+creation, including subsequent acquisition/handoff failures. Release/restart
+does not restore it; retry needs a fresh ID and fresh decision. The private
+per-generation ledger admits at most 1024 consumed IDs and then fails explicitly,
+without evicting replay evidence; a new generation is required. New generation
+and incarnation fences never validate an old decision. The controller trusts
+the authenticated manager's authorization; it cannot establish user permissions
+or prove the manager did not reuse browser-provided input.
+
+Success adds `connection_id`, `authorization_deadline` (exact JSON numeric
+round-trip echo), `protocol_version:3`, `lease_seconds:60`, `tls_certificate`
+(public PEM) and `tls_sha256` (SHA256 DER-certificate pin, 64 lowercase hex), and
+passes exactly one TCP FD through SCM_RIGHTS. Success ends at its **one newline,
+not EOF**. The same authenticated Unix control connection must stay open for the
+stream's lifetime. No ACK, further bytes or requests are valid on that channel.
+Errors have no FDs and close the channel; partial descriptor sends close/revoke
+without a second reply.
+
+The controller registers the exact control/TCP objects before any FD send.
+TCP acquisition is outside the lifecycle lock; fence and deadline are checked
+again after acquisition and atomically before a genuinely nonblocking sendmsg.
+There is no response-write wait under that lock. Clients must use recvmsg,
+reject extra/missing FDs, truncation and any echoed identity/deadline mismatch,
+and close all received FDs/control on parse, TLS, authorization or registration
+failure—even if no trustworthy connection ID was received. Set close-on-exec on
+every received descriptor; controller-owned control/stream FDs are protected too.
 Wrap the received socket in verified TLS using the returned certificate and
 check its DER pin; never reconnect using cached endpoint metadata or disable
-verification. HTTP/API/WebSocket readiness is the manager's responsibility.
+verification. Retain and supervise the control channel before exposing the
+authenticated stream; EOF/error/junk must shut down both receiver copies and
+any owned TLS stream. The receiver must enforce its independent trusted
+authorization deadline, not restart a timer at response receipt.
+HTTP/API/WebSocket readiness is the manager's responsibility.
 
 Controller retains a duplicate to shutdown all streams before teardown or
 replacement. Manager calls `release` on closure, logout, group/approval
 revocation; the manager owns that authorization mapping, not the branch or this
-controller. Sixteen simultaneous streams maximum, each expires after five
-minutes; reauthorize/reconnect for longer sessions. Startup recovery kills old
+controller. Sixteen simultaneous streams maximum. Independent bounded watcher
+threads revoke on control EOF/error/junk or the exact authorization deadline,
+at most 60 seconds after admission; no later request/reconcile is needed.
+Reauthorize/reconnect for longer sessions. Startup recovery kills old
 workers before post-crash service admission because passed FDs can outlive the
 controller. Idle/after-request reconciliation withdraws unverifiable workers and
 retries incomplete cleanup. Unit crashes, blocked commands and external
-root-policy changes still require live failure-injection validation.
+root-policy changes still require live failure-injection validation. A manager
+crash normally closes its channel. Fork-inherited descriptors can delay EOF
+(close-on-exec does not prevent fork inheritance), so deadline supervision remains
+necessary. Controller death needs receiver EOF cleanup, an **external worker
+watchdog**, and verified startup recovery; its own thread cannot protect against
+its process dying. Neither side guarantees hard realtime expiry during process
+stalls, kernel failures, blocking host commands or scheduler starvation.
 
 Failed socket shutdown retains the original descriptor and tracking for retry.
 Release, expiry or failed handoff then terminates the worker, verifying container
 and network absence before discarding retained handles. If termination fails,
 state stays `cleanup_failed`, new admission/connect is denied and reconciliation
 retries; revocation is explicitly **incomplete**, not reported as safe/successful.
+The watcher shuts the TCP stream independently of lifecycle waits when shutdown
+succeeds. Failed shutdown still needs fenced worker containment: Docker/nft,
+JSON persistence and cleanup remain bounded blocking operations under lifecycle
+locking, so containment can be delayed. Shutdown requests close control channels
+and allow a bounded join; lingering cleanup requires the external supervisor.
 
 ## Fixed execution policy
 
@@ -121,7 +172,7 @@ socket, private root JSON daemon config and a registered exact runsc executable.
 Operator approval is private root JSON, current boot/daemon identity, no more
 than one hour old, containing `boot_id`, `docker_id`, `tested_at`, `profile`
 (policy template SHA256), `implementation_sha256` (ordered SHA256 of
-controller.py + policy.py + server.py), `binaries` (docker/nft/runsc file SHA256),
+controller.py + policy.py + server.py + leases.py), `binaries` (docker/nft/runsc file SHA256),
 and `proofs` keyed by every `REQUIRED_PROOFS` name. Each proof records
 `passed:true` and an `evidence_sha256` for independently retained validation.
 
@@ -131,7 +182,11 @@ Independently review the retained evidence before supplying it. Run real
 positive/negative tests for IMDS/WireServer, DNS including embedded DNS, host
 sockets/listeners, IPv6, peer access, offline builds, approved ingress, nft/daemon
 restart, SO_MARK/NAT, TLS rotation and stale descriptors. Verify startup after
-controller death and group revocation, capacity and disk/log exhaustion.
+controller death and group revocation, capacity and disk/log exhaustion. New
+proofs include lost-response/manager-crash/controller-crash reclamation, the
+independent lease timer, one-use connection replay rejection, shared authorization
+clock and deadline fencing. Synthetic socket/process tests are not live Linux
+authentication, TLS ingress or hostile-branch isolation attestation.
 Supervisor egress and unpeered-VNet ingress require separate approved
 infrastructure; no production feed or credentials are authorized by this gate.
 
@@ -140,4 +195,4 @@ risk, not a proven VM boundary. Additional capacity/worker VM or residual-risk
 acceptance remains an owner decision. The manager must report blocked/degraded,
 not ready, until the actual host and image pass these gates.
 
-Offline tests: `python3 -m pytest -q core/tests/test_developer_sandbox_boundary.py`.
+Offline tests: `python3 -m pytest -q core/tests/test_developer_sandbox_boundary.py core/tests/test_developer_sandbox_leases.py`.
