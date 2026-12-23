@@ -6,6 +6,7 @@ import ipaddress
 import json
 import time
 
+import cred_vault
 import instance_vault
 import nw_exclusions
 import nw_seen_hosts
@@ -1235,6 +1236,81 @@ def _snmp_silent_hosts(results):
     lists twice (identified and reachable) is named once."""
     return sorted({f"{d.get('address')} ({d.get('hostname') or d.get('object_type') or 'unnamed'})"
                    for d in results if isinstance(d, dict) and d.get("snmp_ok") is False})
+
+
+def _broken_vault_reference(record):
+    """Whether a set refers to the vault in a way that can never resolve (a
+    bucket without a name, an unknown source, …). That is not the same as
+    having no reference: a missing or all-blank one is a set with inline
+    secrets, while a broken one is only good for repair in Setup."""
+    ref = record.get("vault_credential")
+    if isinstance(ref, dict):
+        ref = "source" in ref or any(str(v or "").strip() for v in ref.values())
+    return bool(ref) and not instance_vault.has_vault_ref(record)
+
+
+def _public_scan_credential(record, include_vault_reference=False):
+    """Expose selectable credential metadata, never resolved or inline secrets."""
+    public = {key: record[key] for key in
+              ("id", "name", "username", "tenant_id", "tenant_key")
+              if key in record}
+    # Setup edits the record, so it also needs its agent and vault reference.
+    if include_vault_reference:
+        if "spoke_id" in record:
+            public["spoke_id"] = record["spoke_id"]
+        ref = instance_vault._normalize_ref(record)
+        if ref:
+            public["vault_credential"] = ref
+    for field in instance_vault.secret_field_names("nw_scan_credentials"):
+        public[field + "_set"] = bool(record.get(field) or instance_vault.has_vault_ref(record))
+    return public
+
+
+def _scan_credential_binding_allowed(record):
+    """Whether a set may use the vault bucket it refers to. Tagging a set never
+    grants another tenant's private bucket. Allowed buckets:
+    - the set's own tenant's (an unassigned set belongs to Admin);
+    - a tenant group's that tenant is a member of, never the reverse;
+    - the shared tenant's;
+    - the Global Admin slot: only a Global Admin can save a reference to it
+      (instance_vault.validate_ref), so the tag is that admin's grant.
+    A broken reference names no usable bucket, so it is never allowed."""
+    if _broken_vault_reference(record):
+        return False
+    ref = instance_vault._normalize_ref(record)
+    if not ref:
+        return True
+    bucket = ref["bucket"]
+    owner = access.raw_tenant_id(record.get("tenant_id")) or access.ADMIN_TENANT_ID
+    shared = access.shared_tenant_id()
+    return bool(bucket == cred_vault.ADMIN_BUCKET
+                or access.tenant_in(owner, bucket)
+                or (shared and access.same_tenant(bucket, shared)))
+
+
+def _scan_credential_scope_allowed(record, tenant_id):
+    """Credentials belong to the exact scanned tenant, never its group members.
+
+    A set tagged for the shared tenant works for every tenant, except one that
+    follows a Current Password: that is the shared tenant's own rotating admin
+    password, so only a scan of the tenant owning it may use it."""
+    owner = record.get("tenant_id")
+    tenant = str(tenant_id or "").strip() or access.ADMIN_TENANT_ID
+    shared = access.shared_tenant_id()
+    # True for every set that does not follow a Current Password.
+    if not instance_vault.allow_current_on_spoke(record, tenant):
+        return False
+    return bool(access.same_tenant(owner, tenant)
+                or (shared and access.same_tenant(owner, shared))
+                or (access.same_tenant(tenant, access.ADMIN_TENANT_ID)
+                    and not access.raw_tenant_id(owner)))
+
+
+def _scan_credential_usable(record, tenant_id):
+    """The one rule for whether a scan of ``tenant_id`` may use a set. Manual
+    and scheduled scans and the schedule list all call it."""
+    return (_scan_credential_scope_allowed(record, tenant_id)
+            and _scan_credential_binding_allowed(record))
 
 
 async def sync_dns_instance_topology(hub, instances, spoke_id,
@@ -2678,7 +2754,8 @@ def register(app, hub, ctx):
         if not access.raw_tenant_id(set_tenant):
             return False
         # A shared set, or one of the caller's own tenants'.
-        return (access.tenant_is_shared(set_tenant)
+        return ((access.shared_tenant_id()
+                 and access.same_tenant(set_tenant, access.shared_tenant_id()))
                 or access.tenant_among(set_tenant, _nw_scan_tenants(sess)))
 
     def _nw_caller_tenant(sess, req_tenant, action="configure"):
@@ -2709,10 +2786,9 @@ def register(app, hub, ctx):
         Raises ValueError when several vault buckets name the tenant (see _vault_scan_sets).
         """
         gc = hub.state.system_state.get("global_config", {}) or {}
-        owned = access.tenant_scope_ids(tenant_id)
         sets = [c for c in (gc.get("nw_scan_credentials") or []) if isinstance(c, dict)]
-        return ([c for c in sets if owned is not None and access.in_tenant_scope(c.get("tenant_id"), owned)]
-                + [c for c in _vault_scan_sets(hub, tenant_id)
+        return ([c for c in sets if _scan_credential_usable(c, tenant_id)]
+                + [c for c in _available_vault_scan_sets(hub, tenant_id)
                    if not c["id"].startswith("current_password:")])
 
     def _scan_uses_vault_sets(cred_ids):
@@ -2874,10 +2950,13 @@ def register(app, hub, ctx):
             # last_status ("skipped" with no agent). discovery_only below reads
             # the vault sets only when this read did not fail, so it can't raise.
             vault_error = ""
-            tenant_sets = dict(by_id)
+            # Only the sets this tenant's scan can use: a saved id must not
+            # show the name of another tenant's set (rule 6.4).
+            tenant_sets = {cid: c for cid, c in by_id.items()
+                           if _scan_credential_usable(c, tid)}
             if _scan_uses_vault_sets(cred_ids):
                 try:
-                    tenant_sets.update({c["id"]: c for c in _vault_scan_sets(hub, tid)})
+                    tenant_sets.update({c["id"]: c for c in _available_vault_scan_sets(hub, tid, cred_ids)})
                 except ValueError as e:
                     vault_error = str(e)
             rows.append({
@@ -2893,7 +2972,8 @@ def register(app, hub, ctx):
                 "spoke_connected": bool(
                     spoke_id and hub._primary_key(spoke_id) in hub.active_connections),
                 "credential_names": [
-                    (tenant_sets.get(cid, {}) or {}).get("name") or cid for cid in cred_ids],
+                    (tenant_sets.get(cid, {}) or {}).get("name")
+                    or ("Unavailable login" if cid in by_id else cid) for cid in cred_ids],
                 # No set selected and none owned → the scheduled run is a
                 # discovery-only pass (reachability + open ports, no auto-add).
                 "discovery_only": (not vault_error and not cred_ids
@@ -3094,7 +3174,7 @@ def register(app, hub, ctx):
         # running it without them would silently drop to discovery-only.
         if _scan_uses_vault_sets(cred_ids):
             try:
-                all_sets += _vault_scan_sets(hub, tenant_id)
+                all_sets += _available_vault_scan_sets(hub, tenant_id, cred_ids)
             except ValueError as e:
                 logger.warning("nw scan refused (tenant=%s): %s", tenant_id, e)
                 if system:
@@ -3108,22 +3188,10 @@ def register(app, hub, ctx):
         chosen = [c for c in all_sets if isinstance(c, dict)
                   and ((use_all and not str(c.get("id", "")).startswith("current_password:"))
                        or c.get("id") in set(cred_ids))]
-        # Tenant-owned (or shared) credentials only — for every caller. On the
-        # ADMIN (``default``) scope the admin's OWN sets are the unassigned /
-        # ``default``-tagged ones, matching what the scan tab lists for default,
-        # so a set the admin can see is a set the admin can actually scan with.
-        # A blank tenant_id (None, "" or only spaces; reachable here — the
-        # scheduler can pass one, and admins resolve to "" when no shared
-        # tenant is set) must still be scoped, so it gets the ADMIN scope
-        # (unassigned + default-tagged + shared). tenant_scope_ids reads None
-        # and "" as no selection at all (None, which in_tenant_scope treats as
-        # UNRESTRICTED: every tenant's vault credentials, exactly the leak this
-        # scoping exists to prevent), and only spaces as the shared scope alone.
-        owned = access.tenant_scope_ids(
-            tenant_id if str(tenant_id or "").strip() else access.ADMIN_TENANT_ID)
-        # Keep only sets in that scope; a non-admin also only the sets the
-        # credential list shows them (their own tenants', a primary one too).
-        chosen = [c for c in chosen if access.in_tenant_scope(c.get("tenant_id"), owned)]
+        # Exact tenant plus the currently configured shared tenant, including
+        # scheduled scans. Group membership never grants private credentials.
+        # Blank scopes retain only Admin/default credentials and shared sets.
+        chosen = [c for c in chosen if _scan_credential_usable(c, tenant_id)]
         if not system and not _is_admin(sess):
             chosen = [c for c in chosen if _scan_set_visible(sess, c.get("tenant_id", ""))]
         # The vault's SNMP communities ride along with every scan, so devices that
@@ -4332,6 +4400,7 @@ def register(app, hub, ctx):
     hub.nw_refresh_current_credentials = _nw_refresh_current_credentials
     hub.nw_scan_schedule_for_tenant = lambda tid: _nw_scan_schedule(hub, tid)
 
+    @app.post("/api/nw/scan")
     @app.post("/setup/nw-scan/run")
     async def run_nw_scan(request: Request):
         """Run a fingerprint scan on the nw spoke and (optionally) auto-add the
@@ -4606,6 +4675,40 @@ def register(app, hub, ctx):
             })
         return sets
 
+    def _shared_vault_scan_sets(hub):
+        """The shared tenant's vault logins, selectable for any tenant's scan;
+        its Current Password never is. Empty when no shared tenant is set."""
+        shared = access.shared_tenant_id()
+        if not shared:
+            return []
+        try:
+            return [c for c in _vault_scan_sets(hub, shared)
+                    if not c["id"].startswith("current_password:")]
+        except ValueError as exc:
+            # The cause names the shared tenant's buckets; keep it from tenants.
+            raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
+
+    def _available_vault_scan_sets(hub, tenant_id, credential_ids=None):
+        """The vault logins a scan of ``tenant_id`` with ``credential_ids`` picked
+        can use. The picked ids alone decide which buckets are read, so an
+        ambiguous bucket (ValueError) refuses only a scan that needs it:
+        - none picked: the tenant's own bucket. A shared login is opt-in.
+        - ``vault:<shared bucket>:<name>``: the shared bucket.
+        - any other vault or Current Password id: the tenant's own bucket.
+        - a stored set: neither."""
+        picked = [str(cid) for cid in credential_ids or []]
+        shared = access.shared_tenant_id()
+        # Ids in the shared bucket, unless the scanned tenant is the shared one.
+        from_shared = {
+            cid for cid in picked
+            if cid.startswith("vault:") and shared and not access.same_tenant(tenant_id, shared)
+            and access.same_tenant(cid.split(":", 2)[1], shared)}
+        from_own = [cid for cid in picked if cid not in from_shared
+                    and cid.startswith(("vault:", "current_password:"))]
+        # Read each needed bucket once.
+        own_sets = _vault_scan_sets(hub, tenant_id) if from_own or not picked else []
+        return own_sets + (_shared_vault_scan_sets(hub) if from_shared else [])
+
     def _instance_crud(route_prefix: str, storage_key: str, payload_fn=None,
                        legacy_key: str = None, legacy_to_instance=None,
                        topology_sync=None, validate=None, present=None,
@@ -4651,6 +4754,12 @@ def register(app, hub, ctx):
         @app.get(f"/setup/{route_prefix}", operation_id=f"list_{op}")
         async def list_instances(request: Request):
             """List instances for this product (NAC/IPAM/Directory); folds in any legacy single-instance config."""
+            if request.url.path == "/api/nw/scan-credentials":
+                sess = _session_user(request)
+                if not sess:
+                    raise HTTPException(401, "Authentication required")
+                if not (_is_admin(sess) or access.has_nw_access(sess)):
+                    raise HTTPException(403, "Network Devices access required")
             # Copy the stored instance list.
             global_config = hub.state.system_state.get("global_config", {})
             instances = list(global_config.get(storage_key, []))
@@ -4697,6 +4806,13 @@ def register(app, hub, ctx):
                            else access.spoke_visible_to_session)
                 instances = [i for i in instances
                              if isinstance(i, dict) and visible(sess, i.get("tenant_id", ""))]
+                # Whatever tenant is named, list only sets that a scan of one
+                # of the caller's own tenants could use. A caller with none
+                # (blank scope) keeps the shared sets.
+                if storage_key == "nw_scan_credentials":
+                    own = _nw_scan_tenants(sess) or [""]
+                    instances = [i for i in instances
+                                 if any(_scan_credential_scope_allowed(i, t) for t in own)]
             # Narrow to an explicitly requested tenant (see above).
             # Optional explicit tenant scope (``?tenant=``): narrow to that
             # tenant's own instances plus shared ones. Opt-in and additive — no
@@ -4718,10 +4834,19 @@ def register(app, hub, ctx):
             # is their own tenant id — so leave their already visibility-filtered
             # list untouched in that case.)
             req_tenant = str(request.query_params.get("tenant") or "").strip()
+            # An admin naming no tenant on the NW alias is on the Admin tenant,
+            # never on every tenant at once (rule 6.2). The Setup table does
+            # list them all: it is where a Global Admin edits every record.
+            if (not req_tenant and request.url.path == "/api/nw/scan-credentials"
+                    and _is_admin(sess)):
+                req_tenant = access.ADMIN_TENANT_ID
             if req_tenant and (req_tenant.casefold() != "default" or _is_admin(sess)):
                 scope = access.tenant_scope_ids(req_tenant)
                 instances = [i for i in instances
-                             if isinstance(i, dict) and access.in_tenant_scope(i.get("tenant_id"), scope)]
+                             if isinstance(i, dict) and (
+                                 _scan_credential_scope_allowed(i, req_tenant)
+                                 if storage_key == "nw_scan_credentials"
+                                 else access.in_tenant_scope(i.get("tenant_id"), scope))]
                 # The tenant's vault logins, only for a caller who may scan
                 # that tenant, as /api/nw/tenant-config and the scan route
                 # allow: an admin any tenant, a tenant admin one of their own
@@ -4741,13 +4866,35 @@ def register(app, hub, ctx):
                         instances = instances + _vault_scan_sets(hub, req_tenant)
                     except ValueError as e:
                         vault_error = str(e)
+            if storage_key == "nw_scan_credentials":
+                # Shared vault logins are selectable by every NW user. They are
+                # vault entries, not records, so the Setup table (no ?tenant=),
+                # whose rows are edited and deleted by id, leaves them out.
+                if req_tenant or request.url.path == "/api/nw/scan-credentials":
+                    try:
+                        known = {row.get("id") for row in instances if isinstance(row, dict)}
+                        instances = instances + [
+                            row for row in _shared_vault_scan_sets(hub)
+                            if row["id"] not in known]
+                    except ValueError as e:
+                        vault_error = vault_error or str(e)
+                instances = [row for row in instances if isinstance(row, dict)
+                             and ((request.url.path != "/api/nw/scan-credentials"
+                                   and _is_admin(sess))
+                                  or _scan_credential_binding_allowed(row))]
             # Each row also carries ``tenant_key`` (Managed Devices groups by it).
             instances = access.with_tenant_keys(instances)
             if present:
-                instances = [present(i) for i in instances if isinstance(i, dict)]
+                instances = [
+                    present(i, include_vault_reference=request.url.path != "/api/nw/scan-credentials"
+                            and _is_admin(sess)) if storage_key == "nw_scan_credentials" else present(i)
+                    for i in instances if isinstance(i, dict)]
             if vault_error:
                 return {"instances": instances, "vault_error": vault_error}
             return {"instances": instances}
+
+        if storage_key == "nw_scan_credentials":
+            app.add_api_route("/api/nw/scan-credentials", list_instances, methods=["GET"])
 
         @app.post(f"/setup/{route_prefix}", operation_id=f"add_{op}")
         async def add_instance(request: Request):
@@ -4835,6 +4982,13 @@ def register(app, hub, ctx):
                 if new_spoke and new_spoke != old_spoke and route_prefix in PRODUCT_ROLE:
                     role, module_type = PRODUCT_ROLE[route_prefix]
                     update_data["spoke_id"] = await ensure_role_loaded(hub, new_spoke, role, module_type)
+                # The list hides scan-credential secrets, so an unchanged one
+                # comes back blank: keep the stored value (fleet rule 5.1). An
+                # explicit null clears it.
+                if storage_key == "nw_scan_credentials":
+                    update_data = {
+                        k: v for k, v in update_data.items()
+                        if v != "" or k not in instance_vault.secret_field_names(storage_key)}
                 # Merge the changes into a copy of the instance.
                 updated = dict(instances[idx])
                 updated.update(update_data)
@@ -4958,7 +5112,7 @@ def register(app, hub, ctx):
     # fingerprint scanner tries against discovered IPs. Save-only (no
     # payload_fn) — never pushed to a spoke as config; overlaid on demand at
     # scan time by /setup/nw-scan/run.
-    _instance_crud("nw-scan-credentials", "nw_scan_credentials")
+    _instance_crud("nw-scan-credentials", "nw_scan_credentials", present=_public_scan_credential)
     # Active Directory connections: one tenant's read-only AD source for the
     # Directory (tenant_id set by the Global Admin; /setup is admin-only).
     # Save-only like the scan sets: never pushed as spoke config; routes/
