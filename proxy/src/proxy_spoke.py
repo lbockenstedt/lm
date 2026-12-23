@@ -460,7 +460,9 @@ class ProxySpoke(BaseSpoke):
         tenant_changed = previous_tenant != (self.tenant_id, self.tenant_shared)
         result = None
         if (tenant_changed or ("royal_sync" in data and data["royal_sync"] != self._royal_config)
-                or (royal_tls_changed and self._royal_ssh is not None)):
+                or (self._royal_ssh is not None
+                    # A listener left by a failed shutdown is retried on every push.
+                    and (royal_tls_changed or not self._royal_ssh.running))):
             config = (data.get("royal_sync") if "royal_sync" in data else
                       None if tenant_changed else self._royal_config)
             result = await self._configure_royal(config)
@@ -476,10 +478,12 @@ class ProxySpoke(BaseSpoke):
 
     async def _configure_royal(self, config):
         """Replace the tenant listener; malformed or unavailable config fails closed."""
+        # Forget the old settings first: if the stop fails, its retry must not
+        # restart a previous tenant's listener or one the hub has not confirmed.
+        self._royal_config = None
         if self._royal_ssh is not None:
             await self._royal_ssh.stop()
             self._royal_ssh = None
-        self._royal_config = None
         self._royal_error = ""
         if config is None or isinstance(config, dict) and config.get("enabled") is False:
             return None
@@ -526,7 +530,12 @@ class ProxySpoke(BaseSpoke):
         try:
             royal_config = self._royal_config
             if self._royal_ssh is not None:
-                await self._configure_royal(None)
+                try:
+                    await self._configure_royal(None)
+                except Exception:
+                    # The hub still wants Royal on: keep its settings for the retry.
+                    self._royal_config = royal_config
+                    raise
             cert_dir.mkdir(parents=True, exist_ok=True)
             # Write cert and key; the key is made owner-only.
             cp, kp = cert_dir / "fullchain.pem", cert_dir / "privkey.pem"
