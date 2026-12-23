@@ -94,6 +94,8 @@ It must not be used as an integration boundary yet.
 The disabled offline decision binder depends on the manager's matching
 `developer/authority_channel.py` types. It provides no transport, execution
 authorization, revocation acknowledgment, or evidence of remote containment.
+Its in-process revocation mapping retains opaque handles and blocks further
+bindings after a mapped event; unknown or missed events fail closed.
 
 The unmounted browser-session prototype keeps opaque browser and CSRF proofs
 separate from server-held LM tokens. Rotation accepts an already-acquired LM

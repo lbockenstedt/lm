@@ -162,6 +162,7 @@ class SessionAuthority:
         self._clock = clock
         self._epoch = secrets.token_urlsafe(32)
         self._sequence = 0
+        self._publishing: Revocation | None = None
         self._sessions: dict[str, _Session] = {}
         self._leases: dict[str, StreamDecision] = {}
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_RESOLUTIONS)
@@ -222,6 +223,9 @@ class SessionAuthority:
     def _publish(self, event: Revocation) -> None:
         """Notify after invalidation; a delivery failure poisons the authority."""
         try:
+            if self._publishing is not None:
+                raise SessionUnavailable("Revocation notification reentered")
+            self._publishing = event
             result = self._notify(event)
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
@@ -232,6 +236,9 @@ class SessionAuthority:
             self._sessions.clear()
             self._leases.clear()
             raise SessionUnavailable("Revocation notification unavailable") from None
+        finally:
+            if self._publishing is event:
+                self._publishing = None
 
     def _invalidate(self, session_ref: str, reason: str) -> None:
         """Remove token and leases before notifying the in-process observer."""
@@ -372,6 +379,25 @@ class SessionAuthority:
     def clock_snapshot(self) -> tuple[float, float]:
         """Use the authority's loop-bound, drift-checked clock for session consumers."""
         return self._now()
+
+    def revocation_position(self) -> tuple[str, int]:
+        """Return the local event baseline without subscribing or proving delivery."""
+        self._now()
+        if self._publishing is not None:
+            raise SessionUnavailable("Revocation notification in progress")
+        return self._epoch, self._sequence
+
+    def assert_publishing_revocation(self, event: Revocation) -> None:
+        """Accept only the authority's current synchronous notification."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            raise SessionUnavailable("Session authority unavailable") from None
+        if (
+            type(event) is not Revocation or not self._healthy
+            or loop is not self._loop or self._publishing is not event
+        ):
+            raise SessionDenied("Revocation unavailable")
 
     def assert_current_decision(self, decision: StreamDecision) -> None:
         """Reject a superseded, expired or locally revoked decision without awaiting."""
