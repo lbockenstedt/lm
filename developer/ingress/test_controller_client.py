@@ -9,6 +9,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -61,6 +62,7 @@ def _result(port, pem):
         "endpoint": f"https://127.0.0.1:{port}", "connection_id": CONNECTION,
         "tls_certificate": pem,
         "tls_sha256": hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest(),
+        "protocol_version": 2, "lease_seconds": 300,
     }
 
 
@@ -95,13 +97,14 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
                         rights = array.array("i", [upstream.fileno()] * fd_count)
                         ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)] if fd_count else []
                         channel.sendmsg([json.dumps({"ok": True, "result": result}).encode() + b"\n"], ancillary)
-                        channel.shutdown(socket.SHUT_WR)
                         if fd_count == 1 and change is None:
                             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                             ctx.load_cert_chain(cert_file, key_file)
                             with ctx.wrap_socket(accepted, server_side=True) as secure:
                                 assert secure.recv(1) == b"x"
                                 secure.sendall(b"y")
+                        channel.settimeout(3)
+                        assert channel.recv(1) == b""
         except (OSError, ssl.SSLError, AssertionError) as exc:
             if server_certificate is None:
                 server_errors.append(exc)
@@ -115,16 +118,13 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
     monkeypatch.setattr(module, "_verify_path", lambda *_: (1, 2))
     monkeypatch.setattr(module, "_verify_peer", lambda *_: None)
     client = module.ControllerClient(unix_path, timeout=3)
-    released = []
-    monkeypatch.setattr(client, "release", lambda *args: released.append(args))
     try:
         if change is None and fd_count == 1 and server_certificate is None:
-            connection, stream = client.connect(ENV, INC, 1)
+            connection, lease = client.connect(ENV, INC, 1)
             assert connection == CONNECTION
-            with stream:
-                stream.sendall(b"x")
-                assert stream.recv(1) == b"y"
-            assert released == []
+            lease.stream.sendall(b"x")
+            assert lease.stream.recv(1) == b"y"
+            lease.close()
         else:
             with pytest.raises(module.ControllerUnavailable):
                 client.connect(ENV, INC, 1)
@@ -133,8 +133,8 @@ def _exercise(tmp_path, monkeypatch, certificate, *, change=None, fd_count=1, se
         temporary.cleanup()
     assert not worker.is_alive()
     assert not server_errors
-    assert requests == [{"operation": "connect", "env_id": ENV, "incarnation": INC, "generation": 1}]
-    return released
+    assert requests == [{"operation": "connect", "env_id": ENV, "incarnation": INC,
+                         "generation": 1, "protocol_version": 2}]
 
 
 def test_actual_fd_and_tls_round_trip(tmp_path, monkeypatch, certificate):
@@ -145,26 +145,26 @@ def test_actual_fd_and_tls_round_trip(tmp_path, monkeypatch, certificate):
 @pytest.mark.parametrize("count", [0, 2])
 def test_missing_or_multiple_fds_are_rejected(tmp_path, monkeypatch, certificate, count):
     """The controller must transfer exactly one descriptor."""
-    assert _exercise(tmp_path, monkeypatch, certificate, fd_count=count) == [(ENV, INC, 1, CONNECTION)]
+    _exercise(tmp_path, monkeypatch, certificate, fd_count=count)
 
 
 def test_wrong_pin_is_rejected_and_released(tmp_path, monkeypatch, certificate):
     """A controller certificate and pin mismatch never becomes a stream."""
-    released = _exercise(tmp_path, monkeypatch, certificate, change=lambda result: result.update(tls_sha256="0" * 64))
-    assert released == [(ENV, INC, 1, CONNECTION)]
+    _exercise(tmp_path, monkeypatch, certificate, change=lambda result: result.update(tls_sha256="0" * 64))
 
 
 def test_untrusted_tls_certificate_is_rejected(tmp_path, monkeypatch, certificate):
     """A different server certificate cannot use the trusted descriptor."""
     other_dir = tmp_path / "other"
     other_dir.mkdir()
-    released = _exercise(tmp_path, monkeypatch, certificate, server_certificate=_certificate(other_dir))
-    assert released == [(ENV, INC, 1, CONNECTION)]
+    _exercise(tmp_path, monkeypatch, certificate, server_certificate=_certificate(other_dir))
 
 
 @pytest.mark.parametrize("field,value", [
     ("env_id", "f" * 32), ("generation", 2), ("state", "failed"),
     ("endpoint", "https://example.test:443"), ("connection_id", "../bad"),
+    ("protocol_version", 1), ("protocol_version", True),
+    ("lease_seconds", 301), ("lease_seconds", True),
 ])
 def test_invalid_result_is_rejected(tmp_path, monkeypatch, certificate, field, value):
     """No malformed, stale, or non-loopback controller record is accepted."""
@@ -278,3 +278,71 @@ def test_wrong_peer_and_path_are_rejected(monkeypatch):
     monkeypatch.setattr(module.Path, "lstat", fake_stat)
     with pytest.raises(module.ControllerUnavailable):
         module._verify_path(module.Path("/private/controller.sock"), 1234)
+
+
+@pytest.mark.parametrize("event", ["eof", "unexpected-data", "expiry"])
+def test_lease_revokes_both_stream_and_control(event):
+    """Control loss, bytes or local expiry closes the owned TCP duplicate."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    deadline = time.monotonic() + (0.05 if event == "expiry" else 3)
+    lease = module.LeasedConnection(client_control, stream, deadline)
+    lease.bind(stream)
+    try:
+        if event == "eof":
+            controller.close()
+        elif event == "unexpected-data":
+            controller.sendall(b"x")
+        assert lease._finished.wait(3)
+        with pytest.raises(module.ControllerUnavailable):
+            _ = lease.stream
+        peer.settimeout(1)
+        assert peer.recv(1) == b""
+        lease.close()
+    finally:
+        controller.close()
+        peer.close()
+
+
+def test_lease_rejects_already_closed_control_before_binding():
+    """A dead control cannot be bound to a newly handed-off stream."""
+    controller, client_control = socket.socketpair()
+    stream, peer = socket.socketpair()
+    controller.close()
+    lease = module.LeasedConnection(client_control, stream, time.monotonic() + 3)
+    try:
+        with pytest.raises(module.ControllerUnavailable):
+            lease.bind(stream)
+    finally:
+        lease.close()
+        stream.close()
+        peer.close()
+
+
+def test_lease_close_attempts_all_sockets_on_error():
+    """Shutdown failure is reported after every owned socket is closed."""
+    class FakeSocket:
+        def __init__(self, fails=False):
+            self.fails = fails
+            self.closed = False
+
+        def shutdown(self, _how):
+            if self.fails:
+                raise OSError(module.errno.EPERM, "synthetic")
+
+        def close(self):
+            self.closed = True
+
+    lease = object.__new__(module.LeasedConnection)
+    lease._lock = threading.Lock()
+    lease._finished = threading.Event()
+    lease._closing = False
+    lease._failed = False
+    lease._control = FakeSocket(True)
+    lease._duplicate = FakeSocket()
+    lease._stream = FakeSocket()
+    with pytest.raises(module.ControllerUnavailable):
+        lease.close()
+    assert lease._control.closed and lease._duplicate.closed and lease._stream.closed
+    with pytest.raises(module.ControllerUnavailable):
+        lease.close()

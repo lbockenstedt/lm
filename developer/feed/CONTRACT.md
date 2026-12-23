@@ -132,11 +132,15 @@ does not yet integrate descriptor reception or pinned TLS, bind user
 authorization, or supervise streams. None of these prototype claims establishes
 an authorized connection.
 
-An unmounted `ControllerClient` prototype in `developer/ingress` receives a
-controller FD after protected-path and Linux peer-UID checks, checks the
-returned fence and connected loopback peer, and establishes pinned TLS. Its
-caller must close the socket and release the controller connection. It has no
-session authorization, independent stream deadline, supervisor, or gateway;
+An unmounted `ControllerClient` prototype in `developer/ingress` requests the
+proposed protocol v2, receives a controller FD after protected-path and Linux
+peer-UID checks, checks the returned fence and connected loopback peer, and
+establishes pinned TLS. It holds the private control socket and monitors it
+for data, EOF or error; it shuts the stream on those events or its local
+monotonic lease deadline. The caller must own and close the returned lease.
+This timer is not a hard deadline under process or scheduler stalls, and
+closing a duplicate alone does not revoke copies in other processes. The
+prototype has no session authorization, independent supervisor, or gateway;
 do not use it to expose a route. Mac tests simulate Linux peer credentials;
 real controller integration and multi-process revocation remain unverified.
 

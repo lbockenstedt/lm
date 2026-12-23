@@ -1,6 +1,7 @@
 """Private controller descriptor receiver; not an ingress or authorization API."""
 
 import array
+import errno
 import hashlib
 import hmac
 import json
@@ -8,10 +9,12 @@ import logging
 import math
 import os
 import re
+import select
 import socket
 import ssl
 import stat
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -23,7 +26,7 @@ _IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
 _PIN = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _ENDPOINT = re.compile(r"https://127\.0\.0\.1:([1-9][0-9]{0,4})\Z", re.ASCII)
 _BASE = {"handle", "env_id", "incarnation", "generation", "state", "image", "endpoint"}
-_EXTRA = {"connection_id", "tls_certificate", "tls_sha256"}
+_EXTRA = {"connection_id", "tls_certificate", "tls_sha256", "protocol_version", "lease_seconds"}
 _MAX_RESPONSE = 16384
 
 
@@ -72,7 +75,7 @@ def _remaining(deadline):
     return remaining
 
 
-def _receive(control, deadline=None):
+def _receive(control, deadline=None, *, keep_open=False):
     """Read one bounded response and own every received descriptor."""
     data = bytearray()
     descriptors = []
@@ -106,6 +109,8 @@ def _receive(control, deadline=None):
             data.extend(chunk)
             if len(data) > _MAX_RESPONSE:
                 raise ControllerUnavailable("Controller unavailable")
+            if keep_open and b"\n" in data:
+                break
             if not chunk:
                 break
         if not data.endswith(b"\n") or data.count(b"\n") != 1:
@@ -156,11 +161,104 @@ def _valid_result(result, env_id, incarnation, generation, connect):
         return (
             state == "running" and isinstance(result["connection_id"], str)
             and _ID.fullmatch(result["connection_id"]) is not None
+            and type(result["protocol_version"]) is int and result["protocol_version"] == 2
+            and type(result["lease_seconds"]) is int and result["lease_seconds"] == 300
             and isinstance(result["tls_certificate"], str)
             and isinstance(result["tls_sha256"], str)
             and _PIN.fullmatch(result["tls_sha256"]) is not None
         )
     return True
+
+
+class LeasedConnection:
+    """Own and revoke a TLS stream when its private control lease ends."""
+
+    def __init__(self, control, stream, deadline):
+        """Start supervising before TLS handoff; the caller retains stream until bind."""
+        self._lock = threading.Lock()
+        self._finished = threading.Event()
+        self._closing = False
+        self._failed = False
+        self._control = control
+        self._duplicate = stream.dup()
+        self._stream = None
+        self._deadline = deadline
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+        try:
+            self._watcher.start()
+        except BaseException:
+            self._duplicate.close()
+            raise
+
+    def _watch(self):
+        """Terminate on control data/EOF/error or the local monotonic deadline."""
+        try:
+            while True:
+                timeout = _remaining(self._deadline)
+                readable, _, _ = select.select([self._control], [], [], timeout)
+                if readable:
+                    self.close()
+                    return
+        except (OSError, ValueError, TimeoutError, ControllerUnavailable):
+            try:
+                self.close()
+            except ControllerUnavailable:
+                _LOG.warning("Controller lease closure failed")
+
+    def bind(self, stream):
+        """Transfer TLS socket ownership only while the control lease is live."""
+        with self._lock:
+            if (
+                self._closing or time.monotonic() >= self._deadline
+                or select.select([self._control], [], [], 0)[0]
+            ):
+                raise ControllerUnavailable("Controller unavailable")
+            self._stream = stream
+
+    @property
+    def stream(self):
+        """Return the owned TLS stream only while locally authorized to use it."""
+        with self._lock:
+            if (
+                self._closing or self._stream is None or time.monotonic() >= self._deadline
+                or select.select([self._control], [], [], 0)[0]
+            ):
+                raise ControllerUnavailable("Controller unavailable")
+            return self._stream
+
+    def close(self):
+        """Shutdown all owned sockets; concurrent callers wait for completion."""
+        with self._lock:
+            owner = not self._closing
+            if owner:
+                self._closing = True
+                sockets = (self._control, self._duplicate, self._stream)
+        if owner:
+            failed = True
+            try:
+                errors = False
+                for item in sockets:
+                    if item is None:
+                        continue
+                    try:
+                        item.shutdown(socket.SHUT_RDWR)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOTCONN:
+                            errors = True
+                    except ValueError:
+                        errors = True
+                    try:
+                        item.close()
+                    except (OSError, ValueError):
+                        errors = True
+                failed = errors
+            finally:
+                self._failed = failed
+                self._finished.set()
+        else:
+            self._finished.wait()
+        if self._failed:
+            raise ControllerUnavailable("Controller lease closure failed")
 
 
 class ControllerClient:
@@ -173,12 +271,13 @@ class ControllerClient:
         self.path = Path(path)
         self.timeout = timeout
 
-    def _rpc(self, request, deadline):
+    def _rpc(self, request, deadline, *, keep_open=False):
         """Authenticate the controller and receive one bounded response."""
         uid = os.geteuid()
         if uid in (0, 65532):
             raise ControllerUnavailable("Controller unavailable")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+        control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
             control.settimeout(_remaining(deadline))
             before = _verify_path(self.path, uid)
             control.connect(str(self.path))
@@ -187,7 +286,14 @@ class ControllerClient:
                 raise ControllerUnavailable("Controller unavailable")
             control.settimeout(_remaining(deadline))
             control.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
-            return _receive(control, deadline)
+            response, descriptors = _receive(control, deadline, keep_open=keep_open)
+            if keep_open:
+                return response, descriptors, control
+            control.close()
+            return response, descriptors
+        except BaseException:
+            control.close()
+            raise
 
     def release(self, env_id, incarnation, generation, connection_id):
         """Ask the controller to revoke a previously acquired connection."""
@@ -210,23 +316,26 @@ class ControllerClient:
                 os.close(descriptor)
 
     def connect(self, env_id, incarnation, generation):
-        """Acquire verified TLS over a brokered FD, without granting user access.
+        """Acquire a supervised TLS lease, without granting user access.
 
-        Caller owns the returned TLS socket and must close and release it.
-        No automatic expiry or user/session revocation is provided here.
+        Caller must authenticate and authorize before calling, own the returned
+        lease, and close it on user/session revocation. This is not a gateway.
         """
         if not _valid_identity(env_id, incarnation, generation):
             raise ControllerUnavailable("Controller unavailable")
         descriptors = []
         stream = None
+        control = None
+        lease = None
         connection_id = None
         succeeded = False
         deadline = time.monotonic() + self.timeout
         try:
-            response, descriptors = self._rpc({
+            response, descriptors, control = self._rpc({
                 "operation": "connect", "env_id": env_id,
                 "incarnation": incarnation, "generation": generation,
-            }, deadline)
+                "protocol_version": 2,
+            }, deadline, keep_open=True)
             if not isinstance(response, dict) or set(response) != {"ok", "result"} or response["ok"] is not True:
                 raise ControllerUnavailable("Controller unavailable")
             result = response["result"]
@@ -244,6 +353,8 @@ class ControllerClient:
                 raise ControllerUnavailable("Controller unavailable")
             stream = socket.socket(fileno=descriptors[-1])
             descriptors.pop()
+            lease = LeasedConnection(control, stream, deadline - self.timeout + result["lease_seconds"])
+            control = None
             stream.settimeout(_remaining(deadline))
             endpoint = _ENDPOINT.fullmatch(result["endpoint"])
             if stream.family != socket.AF_INET or stream.type & socket.SOCK_STREAM != socket.SOCK_STREAM or stream.getpeername() != ("127.0.0.1", int(endpoint.group(1))):
@@ -258,19 +369,18 @@ class ControllerClient:
             if not hmac.compare_digest(hashlib.sha256(stream.getpeercert(binary_form=True)).hexdigest(), result["tls_sha256"]):
                 raise ControllerUnavailable("Controller unavailable")
             _remaining(deadline)
-            owned = stream
+            lease.bind(stream)
             stream = None
             succeeded = True
-            return connection_id, owned
+            return connection_id, lease
         except (OSError, ValueError, TypeError, json.JSONDecodeError, ssl.SSLError) as exc:
             raise ControllerUnavailable("Controller unavailable") from exc
         finally:
             if stream is not None:
                 stream.close()
+            if control is not None:
+                control.close()
             for descriptor in descriptors:
                 os.close(descriptor)
-            if connection_id is not None and not succeeded:
-                try:
-                    self.release(env_id, incarnation, generation, connection_id)
-                except ControllerUnavailable:
-                    _LOG.warning("Controller connection release failed")
+            if lease is not None and not succeeded:
+                lease.close()
