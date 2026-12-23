@@ -54,6 +54,28 @@ Real source activation remains blocked until source-owner approval,
 independently verified sanitization, isolation and security review are in
 place. A failed gate must not silently switch to raw source data.
 
+`deliver_once(environment_id, poller=..., manager=..., enabled=False)` is an
+unintegrated, default-off adapter to the existing relay's `poll()`. When
+explicitly enabled, it asks the trusted manager for a lease before polling,
+then submits the result to `publish_if_current` and ends the lease. A missing
+lease, poll error, rejection or cleanup error reports `DeliveryUnavailable`
+without exposing exception details. A failure can occur after publication, so
+callers must reconcile manager state rather than assume no delivery occurred.
+
+The manager must authenticate this caller; issue a unique, single-flight
+lease bound to the exact environment, non-reused incarnation, generation,
+approval epoch and policy; and use a durable cross-process lifecycle fence to
+atomically verify those values, destination ownership, policy and independently
+validated bounded snapshot data while publishing. Teardown, replacement and
+revocation must invalidate that fence and remove delivery access and published
+state under the same coordination. Reads must enforce the current fence.
+The manager must not hold that fence across source or destination network I/O;
+how the actual destination is securely bound to an atomic publication is not
+yet designed. The poller and its transport must enforce deadlines and bounded
+resources; a timed-out or abandoned worker must not be allowed to publish.
+None of these requirements is implemented by the adapter or proven by its
+fake-manager tests. No production wiring or real-source activation is approved.
+
 The portal needs separate observed hub and feed states. At minimum it must
 distinguish feed pending, blocked, failed, and active, include whether its
 data is synthetic or approved source-derived, and avoid reporting the feed
