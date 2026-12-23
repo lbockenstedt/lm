@@ -91,6 +91,10 @@ active stream closure. Its local unhealthy signal is not a revocation channel;
 future integrations must supervise the authority and close streams on failure.
 It must not be used as an integration boundary yet.
 
+The unmounted portal-only AB head gate checks the owner, current session, and
+manager snapshot before and after the read. Its result is not a write permit:
+the authenticated manager must atomically recheck the fence before journaling.
+
 Before that integration, there is no environment listing, request, stop, or
 delete action in this UI. Do not return sample environments or report an
 environment as provisioned unless a future manager adapter confirms durable

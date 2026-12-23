@@ -321,23 +321,14 @@ class SessionAuthority:
             raise SessionDenied("Lease unavailable")
         return await self._issue(session_ref, previous.fence, previous.connection_id, previous)
 
-    async def _issue(
-        self, session_ref: str, fence: ResourceFence, connection_id: str,
-        previous: StreamDecision | None,
-    ) -> StreamDecision:
-        """Check dependencies, then atomically bind the decision to current state."""
-        if (
-            type(fence) is not ResourceFence or not isinstance(connection_id, str)
-            or not _OPAQUE_ID.fullmatch(connection_id)
-        ):
-            raise SessionDenied("Invalid resource binding")
+    async def _verified_session(self, session_ref: str) -> tuple[_Session, VerifiedUserAccess]:
+        """Refresh a server-held identity without exposing it through an IPC API."""
         wall, monotonic = self._now()
         session = self._active(session_ref, wall, monotonic)
         try:
             async with asyncio.timeout(_RESOLUTION_TIMEOUT_SECONDS):
                 async with self._semaphore:
                     user = self._check_identity(await self._resolve_user(session.token))
-                    resource = await self._get_resource(fence.environment_id)
         except asyncio.CancelledError:
             self._invalidate(session_ref, "authorization_cancelled")
             raise
@@ -356,6 +347,32 @@ class SessionAuthority:
         ):
             self._invalidate(session_ref, "identity_changed")
             raise SessionDenied("Session authorization denied")
+        return session, user
+
+    async def _issue(
+        self, session_ref: str, fence: ResourceFence, connection_id: str,
+        previous: StreamDecision | None,
+    ) -> StreamDecision:
+        """Check dependencies, then atomically bind the decision to current state."""
+        if (
+            type(fence) is not ResourceFence or not isinstance(connection_id, str)
+            or not _OPAQUE_ID.fullmatch(connection_id)
+        ):
+            raise SessionDenied("Invalid resource binding")
+        session, user = await self._verified_session(session_ref)
+        try:
+            async with asyncio.timeout(_RESOLUTION_TIMEOUT_SECONDS):
+                async with self._semaphore:
+                    resource = await self._get_resource(fence.environment_id)
+        except asyncio.CancelledError:
+            self._invalidate(session_ref, "authorization_cancelled")
+            raise
+        except Exception:
+            self._invalidate(session_ref, "authorization_unavailable")
+            raise SessionUnavailable("Session authorization unavailable") from None
+        wall, monotonic = self._now()
+        if self._active(session_ref, wall, monotonic) is not session:
+            raise SessionDenied("Session unavailable")
         if (
             previous is not None and (
                 self._leases.get(previous.lease_id) is not previous
