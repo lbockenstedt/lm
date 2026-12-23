@@ -120,11 +120,12 @@ def test_local_socket_roundtrip_rejects_bad_uid(tmp_path, monkeypatch):
     server = module.ManagerServer(path, portal_uid=4321, socket_gid=1,
                                   dispatcher=module.ManagerDispatcher(store, "owner/repo"))
     denied = [False]
+    wrong_manager = [False]
 
     def peer_uid(_):
         if threading.current_thread() is thread:
             return 9999 if denied[0] else 4321
-        return 1234
+        return 9999 if wrong_manager[0] else 1234
 
     monkeypatch.setattr(module, "_peer_uid", peer_uid)
     monkeypatch.setattr(module.os, "geteuid", lambda: 4321)
@@ -133,6 +134,10 @@ def test_local_socket_roundtrip_rejects_bad_uid(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
+        wrong_manager[0] = True
+        with pytest.raises(module.ManagerUnavailable):
+            client.call(_request("snapshot", record["id"]))
+        wrong_manager[0] = False
         result = client.call(_request("snapshot", record["id"]))
         assert result["environment"]["owner"] == OWNER
         assert result["repository"] == "owner/repo"
