@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>Developer portal</title>
+  <link rel="stylesheet" href="./portal.css">
+  <script type="module" src="./portal.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-mark" aria-hidden="true">LM</div>
+    <div>
+      <p class="eyebrow">Lab Manager</p>
+      <h1>Developer portal</h1>
+    </div>
+    <button class="secondary" type="button" id="logout" hidden>Sign out</button>
+  </header>
+  <main>
+    <p class="lede">Configure secure administrator access and the Entra application used by this portal.</p>
+    <p class="notice" id="notice" role="status" aria-live="polite">Checking secure access…</p>
+    <section class="panel" id="enrollment" hidden aria-labelledby="enrollment-title">
+      <h2 id="enrollment-title">Set the first administrator password</h2>
+      <p>Get a one-time enrollment proof from the VM operator console over SSH. It expires after 15 minutes.</p>
+      <form id="enrollment-form">
+        <label for="proof">One-time enrollment proof</label>
+        <input id="proof" name="proof" type="password" required autocomplete="off">
+        <label for="first-password">New password</label>
+        <input id="first-password" name="password" type="password" minlength="14" maxlength="128" required autocomplete="new-password">
+        <label for="confirm-password">Confirm password</label>
+        <input id="confirm-password" name="password_confirm" type="password" minlength="14" maxlength="128" required autocomplete="new-password">
+        <button type="submit">Set password</button>
+      </form>
+    </section>
+    <section class="panel" id="login" hidden aria-labelledby="login-title">
+      <h2 id="login-title">Administrator sign-in</h2>
+      <form id="login-form">
+        <label for="admin-password">Password</label>
+        <input id="admin-password" name="password" type="password" required autocomplete="current-password">
+        <button type="submit">Sign in</button>
+      </form>
+    </section>
+    <section id="admin-portal" hidden>
+      <section class="panel" aria-labelledby="azure-title">
+        <h2 id="azure-title">Azure / Entra application</h2>
+        <p class="muted">Enter nonsecret application and group IDs. Provision the private key and certificate on the VM over SSH; the portal never accepts key contents.</p>
+        <form id="azure-form">
+          <label for="tenant-id">Entra tenant ID</label>
+          <input id="tenant-id" name="tenant_id" autocomplete="off" required>
+          <label for="client-id">Application (client) ID</label>
+          <input id="client-id" name="client_id" autocomplete="off" required>
+          <label for="redirect-uri">Primary HTTPS callback URI</label>
+          <input id="redirect-uri" name="redirect_uri" type="url" autocomplete="url" required>
+          <label for="redirect-uris">Allowed callback URIs (one HTTPS URI per line)</label>
+          <textarea id="redirect-uris" name="redirect_uris" rows="3" required></textarea>
+          <label for="developer-group-id">Developer group object ID</label>
+          <input id="developer-group-id" name="developer_group_id" autocomplete="off" required>
+          <label for="admin-group-id">Optional portal admin group object ID</label>
+          <input id="admin-group-id" name="admin_group_id" autocomplete="off">
+          <label for="key-path">Operator-provisioned private key path</label>
+          <input id="key-path" name="key_path" autocomplete="off" required>
+          <label for="cert-path">Operator-provisioned public certificate path</label>
+          <input id="cert-path" name="cert_path" autocomplete="off" required>
+          <button type="submit">Save nonsecret configuration</button>
+        </form>
+        <p class="notice" id="azure-state">Entra sign-in is inactive until the host integration verifies this configuration.</p>
+      </section>
+      <section class="panel" aria-labelledby="fleet-title">
+        <h2 id="fleet-title">Development environments</h2>
+        <p class="muted">Environment listing and provisioning stay unavailable until the private manager adapter and Entra authorization are integrated. No placeholder environments are shown.</p>
+      </section>
+    </section>
+  </main>
+  <footer>Initial setup is restricted to an authenticated SSH tunnel on loopback. Azure configuration is saved, not activated.</footer>
+</body>
+</html>
