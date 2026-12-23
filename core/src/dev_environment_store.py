@@ -316,6 +316,25 @@ class DevelopmentEnvironmentStore:
             self._write(data)
             return self._public(record)
 
+    def recover_ab_branch_creations(self):
+        """Hold unfinished attempts after restart; caller must own the manager exclusively."""
+        with self._locked():
+            data = self._read()
+            recovered = 0
+            for record in data["environments"].values():
+                attempt = record.get("branch_creation")
+                if (isinstance(attempt, dict) and attempt.get("backend") == "appbuilder"
+                        and attempt.get("state") == "started"):
+                    version = record.get("observation_version")
+                    if type(version) is not int or version < 0:
+                        raise ValueError("Invalid stored observation version")
+                    attempt["state"] = "unknown"
+                    record.update(observation_version=version + 1, updated_at=time.time())
+                    recovered += 1
+            if recovered:
+                self._write(data)
+            return recovered
+
     def record_observed(self, environment_id, expected_generation, expected_version, observed,
                         *, requested_sha=_UNCHANGED, running_sha=_UNCHANGED):
         """Fence trusted observations; the caller must verify readiness and own its worker lease."""

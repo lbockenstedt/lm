@@ -103,6 +103,25 @@ def test_concurrent_ab_attempts_leave_one_durable_intent(tmp_path):
     assert store.get(record["id"])["branch_creation"]["state"] == "started"
 
 
+def test_restart_recovery_holds_unconfirmed_ab_attempt_without_replay(tmp_path):
+    store = DevelopmentEnvironmentStore(tmp_path)
+    record, _ = store.create(AB_OWNER, "create", "new", "lrb", "dev")
+    record = store.begin_ab_branch_creation(record["id"], 1, 0, "owner/repo", "a" * 40)
+    attempt = record["branch_creation"]
+    recovered = DevelopmentEnvironmentStore(tmp_path)
+    assert recovered.recover_ab_branch_creations() == 1
+    result = recovered.get(record["id"])
+    assert result["branch_creation"]["state"] == "unknown"
+    assert result["observation_version"] == record["observation_version"] + 1
+    assert recovered.recover_ab_branch_creations() == 0
+    with pytest.raises(BranchCreationConflict):
+        recovered.finish_ab_branch_creation(
+            record["id"], str(uuid.UUID(hex=attempt["id"])), attempt["intent"], "created")
+    with pytest.raises(BranchCreationConflict):
+        recovered.begin_ab_branch_creation(
+            record["id"], 1, result["observation_version"], "owner/repo", "a" * 40)
+
+
 def test_ab_intent_rejects_stale_request_wrong_base_and_noncanonical_owner(tmp_path):
     store = DevelopmentEnvironmentStore(tmp_path)
     record, _ = store.create(AB_OWNER, "one", "new", "lrb", "dev")
