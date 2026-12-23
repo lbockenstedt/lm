@@ -84,6 +84,12 @@ The unmounted delegation prototype verifies an LM-audience access token and
 current Graph membership, and can request an AB-audience token via OBO. Its
 resolver is not a browser session, stream authorization, revocation service,
 or authenticated transport; do not activate it until those are implemented.
+The unmounted in-memory `SessionAuthority` prototype can issue short
+resource-bound decisions and local invalidation notifications, but provides no
+browser authentication, IPC, scheduled expiry, delivery acknowledgments, or
+active stream closure. Its local unhealthy signal is not a revocation channel;
+future integrations must supervise the authority and close streams on failure.
+It must not be used as an integration boundary yet.
 
 Before that integration, there is no environment listing, request, stop, or
 delete action in this UI. Do not return sample environments or report an
