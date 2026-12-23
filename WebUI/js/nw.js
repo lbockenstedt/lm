@@ -1534,7 +1534,7 @@ async function _renderNwScanTab() {
     const spokeRows = nwSpokes.length
         ? `<select id="nwt-spoke" class="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-green-500">
              ${nwSpokes.map(s => `<option value="${escapeHtml(s.spoke_id)}" ${String(scan.spoke_id || '') === s.spoke_id ? 'selected' : ''} ${s.connected ? '' : 'disabled'}>
-               ${escapeHtml(String(s.name || s.spoke_id || '').toUpperCase())} — ${s.scope === 'shared' ? 'shared' : 'your tenant'}${s.connected ? '' : ' (offline)'}
+               ${escapeHtml(String(s.name && s.name !== s.spoke_id ? s.name : 'Unnamed agent').toUpperCase())} — ${s.scope === 'shared' ? 'shared' : 'your tenant'}${s.connected ? '' : ' (offline)'}
              </option>`).join('')}
            </select>`
         : `<p class="text-xs text-amber-600 italic">No Network Devices agent is deployed in this tenant, and no shared agent is available. Deploy the nw module to scan.</p>`;

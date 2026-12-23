@@ -151,9 +151,11 @@ def test_scan_agent_names_are_uppercase_without_changing_option_values():
         {"spoke_id": "nw-cloud", "name": "Cloud-Scanner", "scope": "own", "connected": True},
         {"spoke_id": "nw-shared", "name": "shared-Agent", "scope": "shared", "connected": False},
         {"spoke_id": "nw-fallback", "scope": "own", "connected": True},
+        {"spoke_id": "00000000-0000-4000-8000-000000000000",
+         "name": "00000000-0000-4000-8000-000000000000", "scope": "own", "connected": True},
     ]
     html = _run([], [], spokes=spokes)["html"]
-    for spoke, label in zip(spokes, ("CLOUD-SCANNER", "SHARED-AGENT", "NW-FALLBACK")):
+    for spoke, label in zip(spokes, ("CLOUD-SCANNER", "SHARED-AGENT", "UNNAMED AGENT", "UNNAMED AGENT")):
         assert re.search(r'<option value="%s"[^>]*>\s*%s —' % (spoke["spoke_id"], label), html)
     assert re.search(r'<option value="nw-shared"[^>]*disabled[^>]*>\s*SHARED-AGENT — shared \(offline\)', html)
 

@@ -1237,11 +1237,15 @@ def _snmp_silent_hosts(results):
                    for d in results if isinstance(d, dict) and d.get("snmp_ok") is False})
 
 
-def _public_scan_credential(record):
+def _public_scan_credential(record, include_vault_reference=False):
     """Expose selectable credential metadata, never resolved or inline secrets."""
     public = {key: record[key] for key in
               ("id", "name", "username", "tenant_id", "tenant_key")
               if key in record}
+    if include_vault_reference:
+        ref = instance_vault._normalize_ref(record)
+        if ref:
+            public["vault_credential"] = ref
     for field in instance_vault.secret_field_names("nw_scan_credentials"):
         public[field + "_set"] = bool(record.get(field) or record.get("vault_credential"))
     return public
@@ -2907,7 +2911,7 @@ def register(app, hub, ctx):
             tenant_sets = dict(by_id)
             if _scan_uses_vault_sets(cred_ids):
                 try:
-                    tenant_sets.update({c["id"]: c for c in _available_vault_scan_sets(hub, tid)})
+                    tenant_sets.update({c["id"]: c for c in _available_vault_scan_sets(hub, tid, cred_ids)})
                 except ValueError as e:
                     vault_error = str(e)
             rows.append({
@@ -3124,7 +3128,7 @@ def register(app, hub, ctx):
         # running it without them would silently drop to discovery-only.
         if _scan_uses_vault_sets(cred_ids):
             try:
-                all_sets += _available_vault_scan_sets(hub, tenant_id)
+                all_sets += _available_vault_scan_sets(hub, tenant_id, cred_ids)
             except ValueError as e:
                 logger.warning("nw scan refused (tenant=%s): %s", tenant_id, e)
                 if system:
@@ -4628,17 +4632,25 @@ def register(app, hub, ctx):
             })
         return sets
 
-    def _available_vault_scan_sets(hub, tenant_id):
+    def _available_vault_scan_sets(hub, tenant_id, credential_ids=None):
         """Offer own and explicitly shared hub-mode vault logins for scanning."""
-        sets = _vault_scan_sets(hub, tenant_id)
+        shared_sets = []
         shared = access.shared_tenant_id()
+        if credential_ids:
+            buckets = (((hub.state.system_state.get("global_config") or {}).get("cred_vault") or {})
+                       .get("secrets") or {})
+            if not any(str(cid).startswith(f"vault:{bucket}:") for cid in credential_ids
+                       for bucket in buckets if shared and access.same_tenant(bucket, shared)):
+                return _vault_scan_sets(hub, tenant_id)
         if shared and not access.same_tenant(tenant_id, shared):
             try:
-                sets += [c for c in _vault_scan_sets(hub, shared)
-                         if not c["id"].startswith("current_password:")]
+                shared_sets = [c for c in _vault_scan_sets(hub, shared)
+                               if not c["id"].startswith("current_password:")]
             except ValueError as exc:
                 raise ValueError("Shared scan credentials are unavailable; contact a Global Admin") from exc
-        return sets
+        if credential_ids and set(credential_ids).issubset({c["id"] for c in shared_sets}):
+            return shared_sets
+        return _vault_scan_sets(hub, tenant_id) + shared_sets
 
     def _instance_crud(route_prefix: str, storage_key: str, payload_fn=None,
                        legacy_key: str = None, legacy_to_instance=None,
@@ -4781,7 +4793,7 @@ def register(app, hub, ctx):
                     # Several vault buckets naming the tenant: list the stored
                     # sets and say why no vault login is offered.
                     try:
-                        instances = instances + _available_vault_scan_sets(hub, req_tenant)
+                        instances = instances + _vault_scan_sets(hub, req_tenant)
                     except ValueError as e:
                         vault_error = str(e)
             if storage_key == "nw_scan_credentials":
@@ -4799,7 +4811,10 @@ def register(app, hub, ctx):
             # Each row also carries ``tenant_key`` (Managed Devices groups by it).
             instances = access.with_tenant_keys(instances)
             if present:
-                instances = [present(i) for i in instances if isinstance(i, dict)]
+                instances = [
+                    present(i, include_vault_reference=request.url.path != "/api/nw/scan-credentials"
+                            and _is_admin(sess)) if storage_key == "nw_scan_credentials" else present(i)
+                    for i in instances if isinstance(i, dict)]
             if vault_error:
                 return {"instances": instances, "vault_error": vault_error}
             return {"instances": instances}

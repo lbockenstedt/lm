@@ -116,6 +116,21 @@ def _ids(resp):
     return sorted(i["id"] for i in resp.json()["instances"])
 
 
+def test_admin_crud_retains_masked_vault_reference_but_public_alias_omits_it():
+    """Admin edit preselection survives without exposing secret values or public refs."""
+    c, hub = _build()
+    ref = {"bucket": "tenant-admin", "name": "login"}
+    hub.state.system_state["global_config"]["nw_scan_credentials"] = [{
+        "id": "login", "tenant_id": "tenant-admin", "vault_credential": ref,
+        "password": "secret-canary",
+    }]
+    legacy = c.get("/setup/nw-scan-credentials?tenant=tenant-admin")
+    public = c.get("/api/nw/scan-credentials?tenant=tenant-admin")
+    assert legacy.json()["instances"][0]["vault_credential"] == ref
+    assert "vault_credential" not in public.json()["instances"][0]
+    assert "secret-canary" not in legacy.text + public.text
+
+
 def test_admin_without_tenant_param_sees_everything():
     """Unchanged legacy behavior — other products rely on this."""
     c, hub = _build()

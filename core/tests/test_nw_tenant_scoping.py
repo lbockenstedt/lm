@@ -1285,7 +1285,8 @@ def _answer_scan(hub, result):
     hub.request_response = rr
 
 
-def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(monkeypatch, tmp_path):
+@pytest.mark.parametrize("own_conflict", [False, True])
+def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(monkeypatch, tmp_path, own_conflict):
     """Shared login labels are public to NW users; values go only to the agent."""
     c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
         "cred_vault": {"secrets": {
@@ -1293,6 +1294,11 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
             "othercorp": {"private-login": {"mode": "hub", "type": "login"}},
         }},
     })
+    if own_conflict:
+        hub.state.system_state["global_config"]["cred_vault"]["secrets"].update({
+            "ACME": {"private": {"mode": "hub", "type": "login"}},
+            " Acme ": {"private": {"mode": "hub", "type": "login"}},
+        })
     _scan_stubs(monkeypatch, hub)
     reads = []
 
@@ -1305,8 +1311,9 @@ def test_tenant_scanner_can_select_shared_vault_login_without_reading_secret(mon
     tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
     response = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
     assert response.status_code == 200, response.text
-    assert [row["id"] for row in response.json()["instances"]] == [
-        "current_password:acme", "vault:shared:common-login"]
+    assert [row["id"] for row in response.json()["instances"]] == (
+        ["vault:shared:common-login"] if own_conflict else
+        ["current_password:acme", "vault:shared:common-login"])
     assert reads == []
     assert all("vault_credential" not in row for row in response.json()["instances"])
     assert "private-login" not in response.text and "canary" not in response.text
@@ -1334,6 +1341,36 @@ def test_nw_member_can_list_shared_login_but_cannot_initiate_scan(monkeypatch, t
     assert [row["id"] for row in response.json()["instances"]] == ["vault:shared:common-login"]
     assert c.post("/api/nw/scan", cookies={"lm_session": tok}, json={}).status_code == 403
     assert hub.calls == []
+
+
+def test_explicit_own_login_does_not_depend_on_conflicting_shared_bucket(monkeypatch, tmp_path):
+    """Selected own and shared vault scopes are independently usable."""
+    c, hub = _build(monkeypatch, tmp_path, shared=True, gc_extra={
+        "cred_vault": {"secrets": {
+            "acme": {"login": {"mode": "hub", "type": "login"}},
+            "SHARED": {"login": {"mode": "hub", "type": "login"}},
+            " Shared ": {"login": {"mode": "hub", "type": "login"}},
+        }},
+    })
+    _scan_stubs(monkeypatch, hub)
+    reads = []
+
+    async def secret(_hub, bucket, name):
+        """Record only the explicitly selected own-bucket resolution."""
+        reads.append((bucket, name))
+        return {"username": "scanner", "password": "own-scan-test-canary"}
+
+    monkeypatch.setattr(cred_vault, "automation_get", secret)
+    tok = _mint(hub, "acme-admin", tenants=["acme"], role="tenant_admin")
+    listed = c.get("/api/nw/scan-credentials?tenant=acme", cookies={"lm_session": tok})
+    assert "vault:acme:login" in [row["id"] for row in listed.json()["instances"]]
+    assert listed.json().get("vault_error") and reads == []
+    scan = c.post("/api/nw/scan", cookies={"lm_session": tok}, json={
+        "tenant": "acme", "credential_ids": ["vault:acme:login"],
+        "targets": ["10.0.0.10"], "ip_sources": ["explicit"], "dry_run": True,
+    })
+    assert scan.status_code == 200, scan.text
+    assert reads == [("acme", "login")] and "canary" not in scan.text
 
 
 def test_scan_schedules_narrow_to_the_selected_tenant_in_any_case(monkeypatch, tmp_path):
