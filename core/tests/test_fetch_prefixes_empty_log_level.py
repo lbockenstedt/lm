@@ -82,7 +82,6 @@ async def test_statusless_prefixes_remain_readable_but_not_authoritative():
     hub = _Hub({"prefixes": [{"prefix": "10.1.0.0/24", "vrf_id": 7}]})
     assert await fetch_tenant_prefixes(hub, "acme") == ["10.1.0.0/24"]
     assert not access.tenant_prefix_snapshot_available(hub, "acme")
-    assert "acme" not in getattr(hub, "_tenant_prefix_vrfs", {})
 
 
 @pytest.mark.asyncio

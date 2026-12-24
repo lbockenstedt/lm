@@ -3067,6 +3067,8 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
                  and _valid_rows(rows))
         if out and not valid:
             if not data.get("status") and _valid_rows(rows):
+                if _note_prefix_vrfs(hub, key, rows):
+                    await _persist_prefix_vrfs(hub, key)
                 return _remember(out, _PREFIX_FAIL_TTL, available=False)
             logger.warning("fetch_tenant_prefixes tenant=%s: invalid prefix response", tenant_id)
             return _fallback()
