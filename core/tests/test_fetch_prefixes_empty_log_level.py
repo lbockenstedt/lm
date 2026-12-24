@@ -68,6 +68,24 @@ async def test_failed_fetch_does_not_trust_invalidated_prefix_feed():
 
 
 @pytest.mark.asyncio
+async def test_error_response_cannot_stamp_untrusted_prefix_or_vrf():
+    import access
+    hub = _Hub({"status": "ERROR", "prefixes": [{"prefix": "10.1.0.0/24", "vrf_id": 7}]})
+    assert await fetch_tenant_prefixes(hub, "acme") == []
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+    assert "acme" not in getattr(hub, "_tenant_prefix_vrfs", {})
+
+
+@pytest.mark.asyncio
+async def test_statusless_prefixes_remain_readable_but_not_authoritative():
+    import access
+    hub = _Hub({"prefixes": [{"prefix": "10.1.0.0/24", "vrf_id": 7}]})
+    assert await fetch_tenant_prefixes(hub, "acme") == ["10.1.0.0/24"]
+    assert not access.tenant_prefix_snapshot_available(hub, "acme")
+    assert "acme" not in getattr(hub, "_tenant_prefix_vrfs", {})
+
+
+@pytest.mark.asyncio
 async def test_disconnected_spoke_does_not_trust_malformed_warm_feed():
     import access
     hub = _Hub({})

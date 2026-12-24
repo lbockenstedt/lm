@@ -3063,6 +3063,13 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
         data = unwrap_spoke(result)
         rows = data.get("prefixes", []) if isinstance(data, dict) else []
         out = [p["prefix"] for p in rows if p.get("prefix")]
+        valid = (isinstance(data, dict) and str(data.get("status", "")).upper() == "SUCCESS"
+                 and _valid_rows(rows))
+        if out and not valid:
+            if not data.get("status") and _valid_rows(rows):
+                return _remember(out, _PREFIX_FAIL_TTL, available=False)
+            logger.warning("fetch_tenant_prefixes tenant=%s: invalid prefix response", tenant_id)
+            return _fallback()
         # Save the VRFs only when this read named some: rows from an older
         # spoke would otherwise re-stamp what the hub knew from an older read
         # (or the feed's copy) as this read's answer.
@@ -3088,9 +3095,7 @@ async def fetch_tenant_prefixes(hub, tenant_id) -> list:
                 await _forget_prefix_vrfs(hub, key)
                 return _remember([], _PREFIX_CACHE_TTL, live=True)
             return _fallback()
-        return _remember(out, _PREFIX_CACHE_TTL, live=True,
-                         available=(str(data.get("status", "")).upper() == "SUCCESS"
-                                    and _valid_rows(rows)))
+        return _remember(out, _PREFIX_CACHE_TTL, live=True)
     # Request failed: last-known prefixes, retried sooner.
     except Exception as e:
         logger.warning(f"Failed to fetch prefixes for tenant '{tenant_id}': {e}")
