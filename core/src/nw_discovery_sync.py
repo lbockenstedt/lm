@@ -1111,11 +1111,11 @@ class NwDiscoverySyncMixin:
             return {}, len(records)
         # Shared prefix-containment attribution returns ({tenant: records}, dropped_count).
         try:
-            buckets, dropped = await attribute_by_prefix(self, records, require_complete=bool(records))
+            buckets, dropped = await attribute_by_prefix(self, records, require_complete=True)
         except PrefixSnapshotUnavailable as exc:
             raise NwOwnershipUnavailable("tenant prefix ownership is unavailable") from exc
-        if records and any(not tenant_prefix_snapshot_available(self, tid)
-                           for tid in _scope_tenant_ids(self)):
+        if any(not tenant_prefix_snapshot_available(self, tid)
+               for tid in _scope_tenant_ids(self)):
             raise NwOwnershipUnavailable("tenant prefix ownership is unavailable")
         # A dedicated switch may see another tenant on a shared lab network.
         for tid, rows in list(buckets.items()):

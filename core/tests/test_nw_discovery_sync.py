@@ -372,6 +372,31 @@ async def test_sync_holds_sightings_when_prefix_ownership_is_unavailable(single_
     assert h.sync_payloads == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single_tenant", [True, False])
+@pytest.mark.parametrize("records", [[], [{"ip": "", "mac": "aa:bb:cc:dd:ee:99"}]])
+async def test_empty_or_mac_only_sync_holds_when_ownership_unavailable(single_tenant, records):
+    h = _hub_with_responses()
+    h._responses[("netbox-1", "NETBOX_GET_PREFIXES")] = {
+        "payload": {"data": {"status": "ERROR", "message": "offline"}}}
+    lldp_calls = []
+
+    async def pull():
+        return records, {"errors": []}
+
+    async def lldp():
+        lldp_calls.append(True)
+
+    h._nw_pull_discovered = pull
+    h.push_lldp_links_to_netbox = lldp
+    h.schedule_lldp_netbox_push = lambda: lldp_calls.append(True)
+    result = (await h.sync_tenant_nw_devices("acme") if single_tenant
+              else await h.run_nw_discovery_sync_all())
+    assert result["status"] == "error"
+    assert h.sync_payloads == []
+    assert lldp_calls == []
+
+
 def test_sync_all_route_reports_unavailable_ownership():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
