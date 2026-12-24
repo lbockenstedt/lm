@@ -260,6 +260,18 @@ async def test_excluded_switch_sighting_cannot_replace_inventory():
 
 
 @pytest.mark.asyncio
+async def test_exclusion_defers_cleanup_status_even_with_complete_source():
+    """A successful upsert must not hide that exclusions prevented cleanup."""
+    h = _hub_with_responses()
+    h.state.system_state["global_config"]["nw_tenant_cfg"] = {
+        "acme": {"scan": {"exclusions": [{"cidr": "10.20.0.5/32"}]}}}
+    status = await h._nw_push_tenant("acme", [{"ip": "10.20.0.6"}], True)
+    assert h.sync_payloads[0]["replace"] is False
+    assert status["status"] == "error"
+    assert "cleanup deferred" in status["message"]
+
+
+@pytest.mark.asyncio
 async def test_run_all_pushes_ip_records_per_tenant_and_mac_only_unscoped():
     h = _hub_with_responses()
     agg = await h.run_nw_discovery_sync_all()
@@ -270,7 +282,7 @@ async def test_run_all_pushes_ip_records_per_tenant_and_mac_only_unscoped():
     assert len(h.sync_payloads) == 2
 
     tenant_push = next(p for p in h.sync_payloads if p.get("tenant_slug") == "acme")
-    assert tenant_push["replace"] is True
+    assert tenant_push["replace"] is False
     assert tenant_push["source"] == "Network Devices"
     assert tenant_push["tenant_id"] == "acme"
     # The attributed endpoint carries its source-switch identity to NetBox.
@@ -307,6 +319,7 @@ async def test_run_all_no_mac_only_when_source_has_no_mac_command():
     # Only the tenant push happened.
     assert len(h.sync_payloads) == 1
     assert h.sync_payloads[0]["tenant_slug"] == "acme"
+    assert h.sync_payloads[0]["replace"] is True
 
 
 @pytest.mark.asyncio
@@ -340,6 +353,8 @@ async def test_run_all_mac_only_unscoped_when_no_tenant_matches():
 @pytest.mark.asyncio
 async def test_sync_tenant_nw_devices_is_tenant_scoped_no_unscoped_push():
     h = _hub_with_responses()
+    h._responses[("nw-1", "NW_GET_MAC_TABLE")] = {"payload": {"data": {
+        "status": "SUCCESS", "data": []}}}
     status = await h.sync_tenant_nw_devices("acme")
     assert status["status"] == "success"
     # On-demand is tenant-scoped: exactly one push (the acme one), no unscoped
@@ -429,6 +444,137 @@ async def test_sync_holds_sightings_if_prefix_fetch_raises_despite_a_cached_snap
     result = await h.run_nw_discovery_sync_all()
     assert result["status"] == "error"
     assert h.sync_payloads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_cycle", [False, True])
+@pytest.mark.parametrize("failure", [
+    "error", "partial", "missing_data", "malformed_row", "invalid_ip", "invalid_mac", "offline",
+])
+async def test_partial_source_coverage_never_enables_replace(full_cycle, failure):
+    """Keep upserts, but never delete based on an incomplete set of sources."""
+    h = _hub_with_responses()
+    if failure == "offline":
+        h.state.system_state["global_config"]["nw_devices"].append(
+            {"id": "offline", "name": "offline", "spoke_id": "nw-2"})
+    else:
+        body = {
+            "error": {"status": "ERROR", "message": "unavailable"},
+            "partial": {"status": "PARTIAL", "data": []},
+            "missing_data": {"status": "SUCCESS"},
+            "malformed_row": {"status": "SUCCESS", "data": [None]},
+            "invalid_ip": {"status": "SUCCESS", "data": [{"ip": "not-an-address"}]},
+            "invalid_mac": {"status": "SUCCESS", "data": [{"mac": "not-a-mac"}]},
+        }[failure]
+        h._responses[("nw-1", "NW_GET_MAC_TABLE")] = {"payload": {"data": body}}
+    if full_cycle:
+        result = await h.run_nw_discovery_sync_all()
+        status = next(item for item in result["results"] if item["tenant_id"] == "acme")
+    else:
+        status = await h.sync_tenant_nw_devices("acme")
+    tenant = next(payload for payload in h.sync_payloads if payload["tenant_slug"] == "acme")
+    assert tenant["devices"]
+    assert tenant["replace"] is False
+    assert status["status"] == "error"
+    assert "cleanup deferred" in status["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_cycle", [False, True])
+async def test_unattributed_sighting_never_enables_replace(full_cycle):
+    """A sighting without a tenant must not disappear from a replacement feed."""
+    h = _hub_with_responses()
+    h._responses[("nw-1", "NW_GET_ARP")]["payload"]["data"]["data"].append(
+        {"ip": "10.30.0.5", "mac": "aa:bb:cc:dd:ee:06"})
+    h._responses[("nw-1", "NW_GET_MAC_TABLE")] = {"payload": {"data": {
+        "status": "SUCCESS", "data": []}}}
+    if full_cycle:
+        result = await h.run_nw_discovery_sync_all()
+        status = next(item for item in result["results"] if item["tenant_id"] == "acme")
+    else:
+        status = await h.sync_tenant_nw_devices("acme")
+    tenant = next(payload for payload in h.sync_payloads if payload["tenant_slug"] == "acme")
+    assert tenant["devices"]
+    assert tenant["replace"] is False
+    assert status["status"] == "error"
+    assert "cleanup deferred" in status["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_cycle", [False, True])
+async def test_source_membership_change_after_poll_prevents_replace(full_cycle):
+    """A device added while attributing sightings invalidates the source snapshot."""
+    h = _hub_with_responses()
+    h._responses[("nw-1", "NW_GET_MAC_TABLE")] = {"payload": {"data": {
+        "status": "SUCCESS", "data": []}}}
+    request = h.request_response
+
+    async def changing(spoke_id, command, payload, timeout=30.0):
+        response = await request(spoke_id, command, payload, timeout=timeout)
+        if command == "NETBOX_GET_PREFIXES":
+            h.state.system_state["global_config"]["nw_devices"].append(
+                {"id": "new-device", "spoke_id": "nw-2"})
+        return response
+
+    h.request_response = changing
+    if full_cycle:
+        await h.run_nw_discovery_sync_all()
+    else:
+        await h.sync_tenant_nw_devices("acme")
+    tenant = next(payload for payload in h.sync_payloads if payload["tenant_slug"] == "acme")
+    assert tenant["replace"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_cycle", [False, True])
+async def test_mac_only_observations_without_dhcp_do_not_enable_replace(full_cycle):
+    """Lost lease enrichment must not make an observed device look vanished."""
+    h = _hub_with_responses()
+    if full_cycle:
+        await h.run_nw_discovery_sync_all()
+    else:
+        await h.sync_tenant_nw_devices("acme")
+    tenant = next(payload for payload in h.sync_payloads if payload["tenant_slug"] == "acme")
+    assert tenant["devices"]
+    assert tenant["replace"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_cycle", [False, True])
+async def test_identity_enrichment_can_restore_complete_replacement(full_cycle):
+    """A MAC sighting enriched with an IP is included in the replacement."""
+    h = _hub_with_responses()
+
+    async def identity_index():
+        return {"aa:bb:cc:dd:ee:99": {"ip": "10.20.0.99", "hostname": ""}}, {}
+
+    h._nw_identity_index = identity_index
+    if full_cycle:
+        await h.run_nw_discovery_sync_all()
+    else:
+        await h.sync_tenant_nw_devices("acme")
+    tenant = next(payload for payload in h.sync_payloads if payload["tenant_slug"] == "acme")
+    assert tenant["replace"] is True
+    assert {row["ip"] for row in tenant["devices"]} == {"10.20.0.5", "10.20.0.99"}
+
+
+@pytest.mark.asyncio
+async def test_lost_identity_enrichment_defers_cleanup_on_next_cycle():
+    """Keep the former IP when a still-observed MAC can no longer be enriched."""
+    h = _hub_with_responses()
+    identities = {"aa:bb:cc:dd:ee:99": {"ip": "10.20.0.99", "hostname": ""}}
+
+    async def identity_index():
+        return identities, {}
+
+    h._nw_identity_index = identity_index
+    await h.sync_tenant_nw_devices("acme")
+    assert h.sync_payloads[-1]["replace"] is True
+    identities.clear()
+    status = await h.sync_tenant_nw_devices("acme")
+    assert h.sync_payloads[-1]["replace"] is False
+    assert status["status"] == "error"
+    assert "cleanup deferred" in status["message"]
 
 
 # ── unscoped push when NetBox spoke offline ───────────────────────────────────

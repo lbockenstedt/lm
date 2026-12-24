@@ -42,6 +42,7 @@ import asyncio
 import datetime as _dt
 import json
 import logging
+import ipaddress
 import re
 import time
 import nw_exclusions
@@ -635,6 +636,19 @@ class NwDiscoverySyncMixin:
         # Keep it between 1 and 8 so a bad value cannot stall or flood spokes.
         return max(1, min(8, n))
 
+    def _nw_source_snapshot(self):
+        """Capture the source identities and tenant bindings relevant to a complete pull."""
+        devices = self.state.system_state.get("global_config", {}).get("nw_devices", [])
+        if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
+            return None
+        spokes = tuple(sorted(self._nw_spokes()))
+        bindings = tuple((sid, spoke_owner_tenant(self, sid) if spoke_owner_tenant else None,
+                          nw_spoke_tenant(self, sid) if nw_spoke_tenant else "") for sid in spokes)
+        fields = ("id", "spoke_id", "tenant_id", "address", "name")
+        source = self._nw_discovery_source()
+        commands = (source.get("arp_command"), source.get("mac_command"))
+        return (tuple(tuple(str(d.get(k) or "") for k in fields) for d in devices), bindings, commands)
+
     # ── pull / attribute / push ─────────────────────────────────────────────
 
     async def _nw_pull_discovered(self) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
@@ -660,12 +674,13 @@ class NwDiscoverySyncMixin:
         """
         # Source settings, connected nw spokes, and accumulators for rows and errors.
         se = self._nw_discovery_source()
+        snapshot = self._nw_source_snapshot()
         spokes = self._nw_spokes()
         raw: List[Dict[str, str]] = []
         errors: List[str] = []
         # No spoke connected means nothing to pull; report why.
         if not spokes:
-            return [], {"errors": ["no nw spoke connected"]}
+            return [], {"errors": ["no nw spoke connected"], "complete": False}
 
         # Bound the fetch phase so a single spoke backing M devices doesn't get
         # M concurrent request_response calls (2M if mac_command set: ARP+MAC).
@@ -706,27 +721,45 @@ class NwDiscoverySyncMixin:
                                                         timeout=30.0)
                     # Unwrap the envelope; an ERROR status is recorded and the command skipped.
                     d = unwrap_spoke(r) if isinstance(r, dict) else {}
-                    if isinstance(d, dict) and d.get("status") == "ERROR":
-                        errors.append(f"{cmd}({dname}@{sid}): "
-                                      f"{d.get('message', 'error')}")
+                    if not isinstance(d, dict):
+                        errors.append(f"{cmd}({dname}@{sid}): malformed response")
                         continue
+                    if str(d.get("status") or "").upper() != "SUCCESS":
+                        errors.append(f"{cmd}({dname}@{sid}): "
+                                      f"{d.get('message', 'incomplete response')}")
+                        if str(d.get("status") or "").upper() == "ERROR":
+                            continue
                     # The data list holds the table rows.
-                    rows = (d.get("data") if isinstance(d, dict) else None) or []
+                    rows = d.get("data")
+                    if not isinstance(rows, list):
+                        errors.append(f"{cmd}({dname}@{sid}): malformed data")
+                        continue
                     # Turn each table row into a normalized sighting record.
                     for row in rows or []:
                         if not isinstance(row, dict):
+                            errors.append(f"{cmd}({dname}@{sid}): malformed row")
                             continue
                         # Read the IP; spokes report "unknown" for MAC-table rows, which means no
                         # IP.
                         ip = str(row.get("ip") or "").strip()
                         if ip == "unknown":
                             ip = ""
+                        if ip:
+                            try:
+                                ipaddress.ip_address(ip)
+                            except ValueError:
+                                errors.append(f"{cmd}({dname}@{sid}): invalid IP")
+                                continue
                         # Normalize the MAC and read the port the row was seen on.
                         mac = norm_mac(row.get("mac")) if norm_mac else \
                             str(row.get("mac") or "")
+                        if mac and not re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac):
+                            errors.append(f"{cmd}({dname}@{sid}): invalid MAC")
+                            mac = ""
                         port = str(row.get("interface") or row.get("port") or "").strip()
                         # A row with neither IP nor MAC identifies nothing.
                         if not ip and not mac:
+                            errors.append(f"{cmd}({dname}@{sid}): row has no IP or MAC")
                             continue
                         # Build the record and attach the switch identity, port, and tenant hints.
                         rec: Dict[str, str] = {"ip": ip, "mac": mac, "hostname": ""}
@@ -745,10 +778,18 @@ class NwDiscoverySyncMixin:
 
         # Queue one fetch per (spoke, device) pair and run them all concurrently.
         fetches = []
+        polled = set()
         for sid in spokes:
             for device in self._nw_devices_for_spoke(sid):
+                polled.add(id(device))
                 fetches.append(_fetch(sid, device))
-        await asyncio.gather(*fetches, return_exceptions=True)
+        configured = self.state.system_state.get("global_config", {}).get("nw_devices", [])
+        if (snapshot is None or not isinstance(configured, list)
+                or any(not isinstance(d, dict) or id(d) not in polled for d in configured)):
+            errors.append("one or more NW devices could not be polled")
+        results = await asyncio.gather(*fetches, return_exceptions=True)
+        if any(isinstance(result, BaseException) for result in results):
+            errors.append("one or more NW polls did not complete")
 
         # Merge + dedup: key by MAC (primary), else by ip:<ip>, per discovering
         # tenant — the same IP (or a VRRP/default-gateway MAC) in two tenants'
@@ -829,7 +870,10 @@ class NwDiscoverySyncMixin:
                         "(index: %d MACs, %d IPs)", stats["named"], stats["ip_filled"],
                         len(by_mac), len(by_ip))
         # Return the records plus any per-device errors.
-        return records, {"errors": errors}
+        return records, {"errors": errors, "complete": bool(fetches) and not errors
+                         and snapshot is not None and snapshot == self._nw_source_snapshot(),
+                         "identity_complete": all(r.get("ip") for r in records),
+                         "source_snapshot": snapshot}
 
     async def _nw_identity_index(self) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
         """Cross-reference LM's DHCP (Kea reservations, then leases) and DNS
@@ -1192,8 +1236,8 @@ class NwDiscoverySyncMixin:
                     "status": "error", "pushed": 0, "errors": 0, "skipped": 0,
                     "deleted": 0, "message": str(e)}
 
-    async def _nw_push_tenant(self, tenant_id: str,
-                              devices: List[Dict[str, str]]) -> Dict[str, Any]:
+    async def _nw_push_tenant(self, tenant_id: str, devices: List[Dict[str, str]],
+                              source_complete: bool = False) -> Dict[str, Any]:
         """Push one tenant's nw-discovered devices to NetBox via
         NETBOX_SYNC_DEVICES. Records per-tenant last-sync status. Payload
         carries ``replace=True`` + ``source="Network Devices"`` (the netbox
@@ -1223,10 +1267,11 @@ class NwDiscoverySyncMixin:
             return status
         # Tenant-scoped authoritative payload (replace=True lets NetBox delete stale records).
         defaults = self._nw_discovery_cfg().get("defaults", {}) or {}
+        has_exclusions = bool(nw_exclusions.rules(self, tenant_id))
         payload = {"tenant_id": tenant_id, "tenant_slug": netbox_slug,
                    "tenant_name": tenant_name,
                    "source": self._nw_discovery_source().get("label", "Network Devices"),
-                   "replace": bool(devices) and not nw_exclusions.rules(self, tenant_id),
+                   "replace": source_complete and bool(devices) and not has_exclusions,
                    "devices": devices, "defaults": defaults}
         # Send to NetBox and read back its counters; any exception is reported as an error.
         try:
@@ -1241,6 +1286,12 @@ class NwDiscoverySyncMixin:
             deleted = int((rd or {}).get("deleted", 0) or 0)
             message = (rd or {}).get("message", "")
             rstate = "success" if rstatus != "ERROR" else "error"
+            if not source_complete or has_exclusions:
+                rstate = "error"
+                errors += 1
+                message = ((str(message) + " ") if message else "") + \
+                    ("NW source, identity coverage, or exclusions prevent stale-record cleanup; "
+                     "cleanup deferred.")
             # Warn on any error so it shows in the sync-error feed; otherwise log at info.
             if errors > 0 or rstatus == "ERROR":
                 logger.warning("[sync-error] nw-discovery tenant=%s(%s) status=%s "
@@ -1751,7 +1802,10 @@ class NwDiscoverySyncMixin:
                       "pull_errors": pull.get("errors", [])}
             await self.simulations_store.set_nw_discovery_sync_status(tenant_id, status)
             return status
-        status = await self._nw_push_tenant(tenant_id, buckets.get(tenant_id, []))
+        complete = (pull.get("complete") is True and pull.get("identity_complete") is True
+                    and dropped == 0
+                    and pull.get("source_snapshot") == self._nw_source_snapshot())
+        status = await self._nw_push_tenant(tenant_id, buckets.get(tenant_id, []), complete)
         # Add global context so the UI can explain counts.
         status["discovered_total_global"] = len(records)
         status["dropped_unattributed"] = dropped
@@ -1825,13 +1879,9 @@ class NwDiscoverySyncMixin:
             # Complete only if every configured device was polled: none
             # errored, and each is one a connected spoke polls (a device
             # on a disconnected spoke, or unbound next to bound ones, is not).
-            polled = {id(d) for sid in self._nw_spokes() for d in self._nw_devices_for_spoke(sid)}
-            unpolled = any(
-                isinstance(d, dict) and id(d) not in polled
-                for d in (self.state.system_state.get("global_config", {})
-                          .get("nw_devices", []) or []))
             note_mac_sightings(self, [r.get("mac") for r in records],
-                               not (pull or {}).get("errors") and not unpolled)
+                               pull.get("complete") is True
+                               and pull.get("source_snapshot") == self._nw_source_snapshot())
         except Exception as e:  # noqa: BLE001 — never break the cycle
             logger.debug("static reservations: mac sightings not kept: %s", e)
         tids = list(buckets.keys())
@@ -1847,7 +1897,10 @@ class NwDiscoverySyncMixin:
         out = []
         for tid in tids:
             try:
-                r = await self._nw_push_tenant(tid, buckets.get(tid, []))
+                complete = (pull.get("complete") is True and pull.get("identity_complete") is True
+                            and dropped == 0
+                            and pull.get("source_snapshot") == self._nw_source_snapshot())
+                r = await self._nw_push_tenant(tid, buckets.get(tid, []), complete)
             except Exception as e:  # _nw_push_tenant swallows; never kill the cycle
                 logger.debug("nw discovery push tenant=%s: %s", tid, e)
                 r = None
