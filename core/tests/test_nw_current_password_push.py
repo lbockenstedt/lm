@@ -5,12 +5,66 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 import access
 import credential_rotation
 import instance_vault
 from test_push_config_instance_no_cross_spoke_leak import _FakeHub, _config_pushed, _push
 from test_nw_tenant_scoping import _build, _mint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_key", ["nw_devices", "nw_scan_credentials"])
+async def test_current_save_rejects_mismatched_tenant_and_guides_recovery(storage_key, monkeypatch):
+    """Keep reach checks first, report invalid scope, and never leak a failed source."""
+    device = {"tenant_id": "t2", "username": "device-user",
+              "vault_credential": {"bucket": "t1", "source": "current_password"}}
+    calls = []
+
+    async def unavailable(*args):
+        """A missing source must never leak its underlying error or fall back."""
+        calls.append(True)
+        raise ValueError("private-provider-error")
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    with pytest.raises(HTTPException) as denied:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": []}},
+                                          is_admin=False, storage_key=storage_key)
+    assert denied.value.status_code == 404 and not calls
+    with pytest.raises(HTTPException) as mismatch:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": ["t1"]}},
+                                          is_admin=False, storage_key=storage_key)
+    assert mismatch.value.status_code == 400 and not calls
+    device["tenant_id"] = " T1 "
+    with pytest.raises(HTTPException) as missing:
+        await instance_vault.validate_ref(None, device, {"user": {"tenants": ["t1"]}},
+                                          is_admin=False, storage_key=storage_key)
+    assert missing.value.status_code == 503 and calls
+    assert "restore it or choose a named credential" in missing.value.detail
+    assert "private-provider-error" not in missing.value.detail
+
+
+def test_failed_device_edit_preserves_saved_configuration(monkeypatch, tmp_path):
+    """A failed Current Password resolution must not mutate the live inventory."""
+    device = {"id": "d1", "name": "old-name", "tenant_id": "acme", "address": "10.0.0.6",
+              "username": "device-user",
+              "vault_credential": {"bucket": "acme", "source": "current_password"}}
+    client, hub = _build(monkeypatch, tmp_path, gc_extra={"nw_devices": [device]})
+    before = dict(device)
+
+    async def unavailable(*args):
+        """Do not resolve or substitute any password."""
+        raise ValueError("private-provider-error")
+
+    monkeypatch.setattr(credential_rotation, "current_credential", unavailable)
+    token = _mint(hub, "admin", [], admin=True)
+    response = client.put("/setup/nw-devices/d1", cookies={"lm_session": token},
+                          json={"config": {"name": "new-name"}})
+    assert response.status_code == 503
+    assert "restore it or choose a named credential" in response.json()["detail"]
+    assert "private-provider-error" not in response.text
+    assert hub.state.system_state["global_config"]["nw_devices"] == [before]
 
 
 def _route_push():
@@ -67,6 +121,10 @@ async def test_current_refresh_only_reports_queued_for_all_actual_device_slices(
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     result = await namespace["_nw_refresh_current_credentials"]("t1")
     assert result["status"] == expected
+    if device_spoke == "nw-offline" or (not device_spoke and len(bound_slices) == 2):
+        assert result["reason_code"] == "no_connected_target"
+    elif expected == "pending":
+        assert result["reason_code"] == "delivery_incomplete"
 
 
 @pytest.mark.asyncio
