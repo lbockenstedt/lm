@@ -81,6 +81,72 @@ def test_request_identity_binds_the_selected_model(tmp_path):
     asyncio.run(scenario())
 
 
+def test_chat_receipt_binds_messages_and_tools_without_redispatch(tmp_path):
+    """A changed chat body cannot reuse another conversation's result."""
+    async def scenario():
+        """Check a live request, its completed receipt and status lookup."""
+        journal = RequestJournal(lambda: str(tmp_path))
+        started, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+        chat = {"messages": [{"role": "user", "content": "first"}],
+                "tools": [{"name": "read_file"}]}
+        payload = {**request(), "format": "chat", "chat": chat}
+
+        async def run():
+            """Keep the original request in flight until the test releases it."""
+            calls.append(True)
+            started.set()
+            await finish.wait()
+            return {"status": "SUCCESS", "text": "done"}
+
+        original = asyncio.create_task(journal.request(payload, "shared", ["ab"], run))
+        await started.wait()
+        changed_requests = [
+            asyncio.create_task(journal.request({**payload, "chat": changed}, "shared", ["ab"], run))
+            for changed in (
+                {**chat, "messages": [{"role": "user", "content": "second"}]},
+                {**chat, "tools": [{"name": "different"}]})]
+        await asyncio.sleep(0)
+        finish.set()
+        assert (await original)["text"] == "done"
+        for result in await asyncio.gather(*changed_requests):
+            assert result["code"] == "request_mismatch"
+        assert (await journal.request(payload, "shared", ["ab"], run))["text"] == "done"
+        status = {"task": payload["task"], "request_id": payload["request_id"], "operation": "status"}
+        assert (await journal.request(status, "shared", ["ab"], run))["text"] == "done"
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_legacy_chat_receipt_fails_closed_but_status_is_available(tmp_path):
+    """A pre-change chat fingerprint is never mistaken for a validated chat body."""
+    async def scenario():
+        """Simulate a legacy completed row and ensure retries never dispatch."""
+        journal = RequestJournal(lambda: str(tmp_path))
+        payload = {**request(), "format": "chat",
+                   "chat": {"messages": [{"role": "user", "content": "first"}], "tools": []}}
+        key = hashlib.sha256(json.dumps([["ab"], payload["request_id"]]).encode()).hexdigest()
+        legacy = [payload["task"], payload["prompt"], "chat"]
+        row = {"tenant": "shared", "task": payload["task"], "state": "done",
+               "fingerprint": hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest(),
+               "result": {"status": "SUCCESS", "text": "done"}}
+        journal._write(key, row)
+        calls = []
+
+        async def run():
+            """Detect an unexpected dispatch."""
+            calls.append(True)
+            return {"status": "SUCCESS"}
+
+        assert (await journal.request(payload, "shared", ["ab"], run))["code"] == "request_mismatch"
+        status = {"task": payload["task"], "request_id": payload["request_id"], "operation": "status"}
+        assert (await journal.request(status, "shared", ["ab"], run))["text"] == "done"
+        assert not calls
+
+    asyncio.run(scenario())
+
+
 def test_selected_model_receipt_preserves_attestation_on_status(tmp_path):
     """A recovered result still proves which approved artifact was selected."""
     async def scenario():

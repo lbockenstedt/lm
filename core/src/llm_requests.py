@@ -113,6 +113,8 @@ class RequestJournal:
         identity = [request.get("task"), request.get("prompt"), request.get("format", "text")]
         if "selected_model" in request:
             identity.append(request["selected_model"])
+        if request.get("format") == "chat":
+            identity.append(request.get("chat"))
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         # Serialize admission only; never hold the lock while waiting for inference.
         async with self.lock:
