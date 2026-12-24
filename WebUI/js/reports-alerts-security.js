@@ -1330,7 +1330,7 @@ function initView(viewId, subView) {
             loadReportsData();
             break;
         case 'credvault':
-            loadCredVault();
+            loadCredVault(true);
             break;
         case 'certmon':
             loadCertMonData();
@@ -1441,7 +1441,7 @@ let _cvSecrets = [];
 let _cvCurrentPassword = null;
 let _cvSearchQuery = '';
 
-async function loadCredVault() {
+async function loadCredVault(preferActiveTenant = false) {
     const host = document.getElementById('credvault-content');
     if (!host) return;
     try {
@@ -1450,7 +1450,7 @@ async function loadCredVault() {
         _cvAdminSlot = d.admin_slot || '__admin__';
         _cvVaultAvailable = d.vault_available !== false;
         _cvBuckets = d.buckets || [];
-        if (_cvIsGlobalAdmin && typeof currentTenant !== 'undefined'
+        if (preferActiveTenant && _cvIsGlobalAdmin && typeof currentTenant !== 'undefined'
                 && _cvBuckets.some(b => b.bucket === currentTenant)) {
             _cvCurrentBucket = currentTenant;
         }

@@ -406,6 +406,33 @@ def test_global_admin_selector_hides_rotation_and_rejects_stale_tenant_actions()
                for toast in result["toasts"])
 
 
+def test_vault_entry_defaults_to_active_tenant_but_reload_preserves_bucket():
+    """Refreshing after a vault write does not redirect an administrator's bucket."""
+    path = WEBUI / "js/reports-alerts-security.js"
+    result = _run(f"""
+        import {{readFileSync}} from 'node:fs';
+        const source = readFileSync({json.dumps(str(path))}, 'utf8');
+        const start = source.indexOf('async function loadCredVault(');
+        const end = source.indexOf('\\n}}\\n\\nfunction _cvBucketLabel', start) + 2;
+        const load = new Function('return (' + source.slice(start, end) + ')')();
+        globalThis.document = {{getElementById: () => ({{}})}};
+        let buckets = [{{bucket: 't1'}}, {{bucket: 't2'}}];
+        globalThis.apiJson = async () => ({{is_global_admin: true, buckets}});
+        globalThis.currentTenant = 't1';
+        globalThis._cvCurrentBucket = '';
+        globalThis._cvRenderShell = () => {{}};
+        await load(true);
+        const entered = _cvCurrentBucket;
+        _cvCurrentBucket = 't2';
+        await load();
+        const refreshed = _cvCurrentBucket;
+        buckets = [{{bucket: 't1'}}];
+        await load();
+        console.log(JSON.stringify({{entered, refreshed, deleted: _cvCurrentBucket}}));
+    """)
+    assert result == {"entered": "t1", "refreshed": "t2", "deleted": "t1"}
+
+
 def test_vault_mounts_global_selector_only_for_current_tenant():
     """Bucket and active tenant must agree even if an old capability remains cached."""
     path = WEBUI / "js/reports-alerts-security.js"
