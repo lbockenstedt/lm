@@ -3308,7 +3308,8 @@ def register(app, hub, ctx):
             # Move the record to this tenant and this spoke.
             from_spokes.add(str(d.get("spoke_id") or ""))
             moved.append(hub.nw_relocate_device(d, tenant_id, spoke_id, evidence,
-                                                _scan_creds.get(dev.get("credential_id"))))
+                                                _scan_creds.get(dev.get("credential_id"))
+                                                if dev.get("authentication") != "non_password" else None))
         # Every address of the moved devices.
         moved_addrs = {str(a or "").strip() for m in moved for d in devices
                        if isinstance(d, dict) and d.get("id") == m["id"]
@@ -3425,7 +3426,7 @@ def register(app, hub, ctx):
                             tenant_id, addr, dev.get("hostname"), dev.get("object_type"))
                 continue
             # Preview: report it without adding.
-            if dry_run:
+            if dry_run or dev.get("authentication") == "non_password":
                 preview.append(entry)
                 continue
             # Auto-add: build a fleet device that reuses the winning credential
