@@ -1772,6 +1772,15 @@ def create_app(hub):
                 return JSONResponse(status_code=403,
                                     content={"detail": "Budget module access required"})
 
+        # /api/environments (Developer Portal) requires the ``developer`` right OR
+        # admin. Mirrors the reports/budget gates: frontend hides the Developer
+        # nav on the same right. CREATE/DELETE are stricter still (Developer
+        # Only — access.has_developer_write) and re-check in routes/environments.py.
+        if path == "/api/environments" or path.startswith("/api/environments/"):
+            if not (_is_admin(sess) or _has_developer_access(sess)):
+                return JSONResponse(status_code=403,
+                                    content={"detail": "Developer Portal module access required"})
+
         # /api/ldap/* (Directory module). The directory is ONE OpenLDAP mirror
         # partitioned per tenant: TENANT == OU (1:1), ``ou=<slug>,<base_dn>``.
         # READS require the ``ldap`` right OR admin so a directory viewer can
@@ -2146,6 +2155,10 @@ def create_app(hub):
         """Shim: delegate to access.has_pxmx_access."""
         return access.has_pxmx_access(sess)
 
+    def _has_developer_access(sess):
+        """Shim: delegate to access.has_developer_access."""
+        return access.has_developer_access(sess)
+
     def _has_edit_access(sess):
         """Shim: delegate to access.has_edit_access."""
         return access.has_edit_access(sess)
@@ -2303,7 +2316,7 @@ def create_app(hub):
     from routes import (
         setup, firewall, nw, cppm, pxmx, ws_transport, console, pxmx_vm, dashboard, setup_admin, ldap, netbox, tenants_users, auth, setup_misc, agents, net_services, admin_cache, help_assistant, sim_assistant, request_assistant, exec as exec_routes, os_updates as os_updates_routes, self_backup, tenant_devices, oidc, templates, azure_nsg, oci_nsg as oci_nsg_routes, cloud_nac as cloud_nac_routes, nac_users as nac_users_routes, directory_entra as directory_entra_routes, directory_ad as directory_ad_routes, key_vault as key_vault_routes, oci_vault as oci_vault_routes, cred_vault as cred_vault_routes, notifications as notifications_routes, collab, truenas, onboarding, test_feed as test_feed_routes,
     hub_watchdog as hub_watchdog_routes, hub_tls_verify as hub_tls_verify_routes, netbox_sso as netbox_sso_routes, security as security_routes, client_debug as client_debug_routes, admin_ops as admin_ops_routes, royal as royal_routes,
-    cert_monitor as cert_monitor_routes, syslog as syslog_routes, monitoring as monitoring_routes, vm_snapshots as vm_snapshots_routes, llm, budget as budget_routes,
+    cert_monitor as cert_monitor_routes, syslog as syslog_routes, monitoring as monitoring_routes, vm_snapshots as vm_snapshots_routes, llm, budget as budget_routes, environments as environments_routes,
     )
     # Each route module registers its routes using the shared context.
     security_routes.register(app, hub, ctx)
@@ -2364,6 +2377,7 @@ def create_app(hub):
     cert_monitor_routes.register(app, hub, ctx)
     syslog_routes.register(app, hub, ctx)
     budget_routes.register(app, hub, ctx)
+    environments_routes.register(app, hub, ctx)
 
     # ── Operator site extensions (optional; absent on a stock checkout) ──────
     # Import any locally-provisioned register(app, hub, ctx) modules from the
