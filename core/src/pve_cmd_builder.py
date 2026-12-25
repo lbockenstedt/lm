@@ -811,6 +811,24 @@ def delete_snapshot_cmd(vmid: Any, kind: str, name: str, node: str = "") -> str:
     return f"{bin_} delsnapshot {int(vmid)} {shlex.quote(name)}"
 
 
+def unlock_and_force_delete_cmd(vmid: Any, kind: str, name: str) -> str:
+    """Recovery for a snapshot delete that did not stick: unlock the guest, then
+    delete the snapshot with ``--force``. A stuck delete usually means a leftover
+    lock from the operation that preceded it (verified on the fleet: ``qm unlock``
+    first, then ``qm delsnapshot … --force``, removed the stuck snapshot).
+
+    ``qm delsnapshot`` accepts ``--force`` (verified stuck and unstuck alike);
+    ``pct delsnapshot`` has no verified ``--force``, so LXC unlocks and deletes
+    plainly rather than risk a flag the binary rejects. The unlock is
+    best-effort (``|| true``): an already-unlocked guest must not block the
+    delete. These are LOCAL qm/pct commands — they must run on the VM's own
+    node, where the guest is visible."""
+    bin_ = "pct" if kind == "lxc" else "qm"
+    force = "" if kind == "lxc" else " --force"
+    return (f"{bin_} unlock {int(vmid)} 2>/dev/null || true; "
+            f"{bin_} delsnapshot {int(vmid)} {shlex.quote(name)}{force}")
+
+
 def pvesm_status_cmd(storage: str) -> str:
     """``pvesm status --storage <storage>`` — backup-storage validation. The
     backup action fails fast with a clear message if the storage isn't
