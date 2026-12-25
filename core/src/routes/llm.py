@@ -27,6 +27,11 @@ SSE_KEEPALIVE_S = 15  # emit SSE comment keepalives while queued or running so c
 TASK_KEY = r"[A-Za-z0-9_\-]{1,64}"
 REPO_KEY = r"[A-Za-z0-9_.\-]{1,100}/[A-Za-z0-9_.\-]{1,100}"
 SAN_LIMIT = 255
+# The dashboard's jobs list shows in-flight jobs plus FAILED jobs from the last
+# 24 hours only: successfully completed jobs are noise on this dashboard (the
+# per-model metrics carry the success side). The admin-ops llm-jobs surface reads
+# llm_pool.dashboard() directly and keeps the full history.
+FAILED_JOBS_WINDOW_S = 86_400.0
 
 ROUTING_FORM_SCHEMA = {
     "addModel": [
@@ -209,10 +214,23 @@ def register(app, hub, ctx):
 
     @app.get("/api/llm/admin/dashboard")
     async def dashboard(request: Request, response: Response):
-        """Read worker inventory and bounded prompt-free metrics."""
+        """Read worker inventory and bounded prompt-free metrics.
+
+        The jobs list is filtered to a failures-only view: in-flight jobs
+        (running/queued — they have not completed, successfully or otherwise)
+        plus FAILED jobs from the last FAILED_JOBS_WINDOW_S (24 hours).
+        Completed, no-capacity and cancelled history rows are hidden here;
+        the per-model metrics still carry the success side, and the
+        admin-ops llm-jobs surface (which reads llm_pool.dashboard()
+        directly) keeps the full history."""
         require_admin(request)
         response.headers["Cache-Control"] = "no-store"
-        return hub.llm_pool.dashboard()
+        d = hub.llm_pool.dashboard()
+        cutoff = time.time() - FAILED_JOBS_WINDOW_S
+        d["jobs"] = [j for j in d.get("jobs") or []
+                     if j.get("state") in ("running", "queued")
+                     or (j.get("state") == "failed" and j.get("finished_at", 0) >= cutoff)]
+        return d
 
     @app.post("/api/llm/admin/jobs/clear")
     async def clear_jobs(request: Request):

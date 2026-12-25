@@ -1,7 +1,9 @@
 // LLM → Dashboard: a simple global-admin view.
 //   Workers: one table row per worker with its tenant, status badge (Ready / Busy / Provisioning / Offline / Needs attention),
 //            hardware, a chip per model, and any issue codes.
-//   Jobs:    recent jobs with Refresh and "Clear finished jobs".
+//   Jobs:    in-flight jobs plus failures from the last 24 h (completed jobs are
+//            hidden here; the metrics table below carries them), with Refresh
+//            and "Clear finished jobs".
 //   Metrics: the compact per-model metrics table, kept for performance evaluation.
 // An ES module: the main nav opens it through lmViews.llm(container).
 //   AppBuilder work: which tenant and tasks may use the pool (the llm_ab_work setting).
