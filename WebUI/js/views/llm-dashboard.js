@@ -1,7 +1,9 @@
 // LLM → Dashboard: a simple global-admin view.
 //   Workers: one table row per worker with its tenant, status badge (Ready / Busy / Provisioning / Offline / Needs attention),
 //            hardware, a chip per model, and any issue codes.
-//   Jobs:    recent jobs with Refresh and "Clear finished jobs".
+//   Jobs:    in-flight jobs plus failures from the last 24 h (completed jobs are
+//            hidden here; the metrics table below carries them), with Refresh
+//            and "Clear finished jobs".
 //   Metrics: the compact per-model metrics table, kept for performance evaluation.
 // An ES module: the main nav opens it through lmViews.llm(container).
 //   AppBuilder work: which tenant and tasks may use the pool (the llm_ab_work setting).
@@ -207,13 +209,16 @@ function renderMetricsSection(metrics) {
     </div>`;
 }
 
-// Tasks AppBuilder can send to the pool, with what each one runs on.
+// Tasks AppBuilder can send to the pool, with what each one runs on. Keep in
+// sync with DEFAULT_TASK_MODELS in core/src/llm_candidates.py — the pool runs
+// on two models: qwen4:35b-a3b (coding, scout, both review seats) and
+// gemma4:12b (summaries). DeepSeek was removed 2026-12-23.
 const AB_TASKS = [
-    ['scout', 'Scout: code search and triage (Qwen 3.8)'],
-    ['coding', 'Coding: builds and fixes (Qwen 3.6)'],
+    ['scout', 'Scout: code search and triage (Qwen 4)'],
+    ['coding', 'Coding: builds and fixes (Qwen 4)'],
     ['summary', 'Summary: PR and log summaries (Gemma 4)'],
-    ['review', 'Review: first-pass reviewer (Qwen 3.8)'],
-    ['review_deep', 'Review deep: second-pass reviewer (DeepSeek R1)'],
+    ['review', 'Review: first-pass reviewer (Qwen 4)'],
+    ['review_deep', 'Review deep: second-pass reviewer (Qwen 4)'],
 ];
 const INPUT = 'w-full border border-slate-300 rounded px-2 py-1.5 text-sm';
 
