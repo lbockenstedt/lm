@@ -6,6 +6,7 @@ backend — the LM WebUI is the only front end.
 """
 # Regular expressions, used to validate the monitoring server address.
 import hashlib
+import os
 import nw_exclusions
 import re
 
@@ -13,6 +14,36 @@ import re
 import monitor_templates
 from api import HTTPException, Request, logger
 from warm_cache import CacheJob
+
+# The fleet's known Zabbix endpoint, auto-configured into
+# global_config["monitoring"]["url"] when no operator-set one exists (the
+# monitoring spoke dials it, never the hub). LM_MONITORING_URL overrides per
+# deployment; the value is persisted once auto-configured so every reconnect
+# re-pushes the same endpoint.
+DEFAULT_MONITORING_URL = "https://zabbix.ext.orange-tme.com"
+
+
+def monitoring_push_config(hub) -> dict:
+    """The config to push to a monitoring spoke, auto-configuring its URL.
+
+    ``global_config["monitoring"]["url"]`` is dialed by the SPOKE. When it is
+    missing — a fresh spoke, or a config saved without one — populate it with
+    the known monitoring endpoint (``LM_MONITORING_URL`` overrides) and
+    persist the result via ``update_global_config``, so the WebUI and the
+    admin_ops patch show the effective endpoint and every later reconnect
+    re-pushes the same URL. An operator-set URL is never overwritten.
+    """
+    gc = hub.state.get_global_config()
+    cfg = gc.get("monitoring")
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if str(cfg.get("url") or "").strip():
+        return cfg
+    url = (os.environ.get("LM_MONITORING_URL") or "").strip() or DEFAULT_MONITORING_URL
+    cfg = {**cfg, "url": url}
+    hub.state.update_global_config({"monitoring": cfg})
+    logger.info("monitoring: auto-configured url %s (LM_MONITORING_URL overrides)", url)
+    return cfg
 
 
 def _monitor_key(hub, command):

@@ -40,7 +40,7 @@ import secrets
 # Hub HTTP error type, request object and shared logger.
 from api import HTTPException, Request, logger
 # Helper that unwraps a spoke's relayed reply envelope.
-from access import raw_tenant_id, safe_external_url, same_tenant, tenant_is_shared, unwrap_spoke
+from access import raw_tenant_id, safe_spoke_dial_url, same_tenant, tenant_is_shared, unwrap_spoke
 
 # Argument-shape guard for the diagnostic bundle's unit / repo / log / lines
 # parameters. Deliberately strict: letters, digits, and the handful of path /
@@ -470,8 +470,12 @@ def register(app, hub, ctx):
             if not isinstance(patch, dict):
                 raise HTTPException(status_code=400, detail="'config' must be an object")
             url = patch.get("url")
-            if "url" in patch and not safe_external_url(url, require_https=True):
-                raise HTTPException(status_code=400, detail="monitoring url must be a safe HTTPS URL")
+            # The SPOKE dials this URL (the hub never fetches it), so internal
+            # hosts are allowed — safe_spoke_dial_url keeps the HTTPS + host
+            # gates and still refuses cloud-metadata / unspecified addresses,
+            # where safe_external_url's internal-host rejection would not.
+            if "url" in patch and not safe_spoke_dial_url(url, require_https=True):
+                raise HTTPException(status_code=400, detail="monitoring url must be an HTTPS URL with a host")
             current = hub.state.get_global_config().get("monitoring")
             payload = {**(current if isinstance(current, dict) else {}), **patch}
             # Persist so the hub re-pushes it on every reconnect/restart.

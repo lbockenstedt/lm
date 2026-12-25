@@ -3772,12 +3772,26 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
                 import syslog_archive
                 tenant = self.state.get_spoke_tenant(pk) or "default"
                 config = await syslog_archive.spoke_config(self, tenant)
+            elif module_key == 'monitoring':
+                # Monitoring (Zabbix) spoke: the URL lives in
+                # global_config["monitoring"]["url"] and is dialed by the
+                # SPOKE (never the hub). A missing one is auto-configured to
+                # the known endpoint (LM_MONITORING_URL overrides) and
+                # persisted, so a fresh spoke comes up pointed at the fleet
+                # Zabbix server without operator input and every reconnect
+                # re-pushes the same URL.
+                from routes.monitoring import monitoring_push_config
+                config = monitoring_push_config(self)
             else:
                 # Any other module: use its global config section.
                 config = self.state.get_global_config().get(module_key, {})
 
-            # Nothing to push.
+            # Nothing to push. Warn rather than fail silently: the spoke comes
+            # up on its defaults (e.g. "CPPM host not configured") and an
+            # operator otherwise has no signal that the module was never set.
             if not config:
+                logger.warning("push_config_to_spoke: no %s config for %s; "
+                               "the spoke comes up unconfigured", module_key, spoke_id)
                 return
 
             # Send the config as UPDATE_CONFIG.
