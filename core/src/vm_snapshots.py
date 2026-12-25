@@ -37,6 +37,16 @@ SCHEDULES_KEY = "vm_snapshot_schedules"
 _TICK_S = 300.0
 _ACTION_TIMEOUT_S = 60.0
 _DELETE_TIMEOUT_S = 130.0
+# Stuck-delete recovery. A snapshot delete that did not remove the snapshot (a
+# locked guest, a half-finished task) is recorded in global_config under
+# _STUCK_KEY. Once an entry has been stuck for _STUCK_AFTER_S — 30 minutes, the
+# window the fleet verified — the sweep unlocks the guest and force-deletes the
+# snapshot on its node (pve_cmd_builder.unlock_and_force_delete_cmd). Entries
+# are dropped when the snapshot is gone (deleted by hand, or a later delete
+# stuck), or after _STUCK_MAX_ATTEMPTS failed recoveries.
+_STUCK_KEY = "stuck_snapshot_deletions"
+_STUCK_AFTER_S = 1800.0
+_STUCK_MAX_ATTEMPTS = 5
 # Proxmox snapshot names: a letter, then letters/digits/_/-, at most 40 chars.
 # The timestamp suffix is 14 chars, so a prefix may be up to 26.
 _PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,25}$")
@@ -231,6 +241,36 @@ async def _vm_action(hub, vm: Dict[str, Any], action: str, name: str = "",
     return d
 
 
+def _stuck_store(hub) -> Dict[str, Dict[str, Any]]:
+    """Return the stuck-delete map in global_config, creating it if missing."""
+    # global_config, then the stuck-delete map.
+    gc = hub.state.system_state.setdefault("global_config", {})
+    return gc.setdefault(_STUCK_KEY, {})
+
+
+def _note_stuck_delete(hub, vm: Dict[str, Any], name: str) -> None:
+    """Record a snapshot delete that did not stick, so the sweep can recover it
+    once it has been stuck for _STUCK_AFTER_S. The 30-minute clock starts at the
+    FIRST sighting and is never reset by later prune attempts."""
+    try:
+        store = _stuck_store(hub)
+    except Exception:  # noqa: BLE001 — a state problem must not break pruning
+        return
+    key = f"{vm.get('unique_id') or vm.get('vmid')}|{name}"
+    entry = store.get(key) or {}
+    if not entry.get("first_at"):
+        entry["first_at"] = time.time()
+    entry["attempts"] = int(entry.get("attempts") or 0)
+    # The VM ref carries everything the sweep needs to act later (node, type,
+    # cluster, agent_id); refresh it so a moved VM is recovered where it lives.
+    entry.update(name=name, vmid=vm.get("vmid"), vm=vm_ref(vm))
+    store[key] = entry
+    try:
+        hub.state._mark_dirty()
+    except Exception:  # noqa: BLE001 — best-effort persistence mark
+        pass
+
+
 async def take_snapshot(hub, vm: Dict[str, Any], prefix: str, keep: int = 0,
                         actor: str = "") -> Dict[str, Any]:
     """Snapshot ``vm`` as ``<prefix><UTC timestamp>``, then prune the oldest
@@ -262,17 +302,96 @@ async def take_snapshot(hub, vm: Dict[str, Any], prefix: str, keep: int = 0,
     # Our snapshots, oldest first.
     ours = [s["name"] for s in listing.get("snapshots") or []
             if str(s.get("name", "")).startswith(prefix)]
-    # Delete the oldest beyond keep; failures are noted in message.
+    # Delete the oldest beyond keep; failures are noted in message and recorded
+    # for the recovery sweep. A delete can report SUCCESS yet leave the snapshot
+    # behind (a locked guest, a half-finished task): the spoke re-lists after
+    # deleting and reports `deleted`. Spokes older than this field omit it —
+    # treat success as deleted, so an undeployed agent changes nothing.
     for old in ours[:max(0, len(ours) - keep)]:
         r = await _vm_action(hub, vm, "delete_snapshot", old, timeout=_DELETE_TIMEOUT_S)
-        if r.get("status") == "SUCCESS":
+        if r.get("status") == "SUCCESS" and r.get("deleted", True):
             res["pruned"].append(old)
         else:
-            res["message"] = f"could not delete {old}: {r.get('message', '')}"
+            why = r.get("message") or (
+                "snapshot still present after delete"
+                if r.get("status") == "SUCCESS" else "delete failed")
+            res["message"] = f"could not delete {old}: {why}"
+            _note_stuck_delete(hub, vm, old)
     # Log what was pruned.
     if res["pruned"]:
         logger.info("[vm-snapshot] %s: pruned %s", label, ", ".join(res["pruned"]))
     return res
+
+
+async def recover_stuck_deletions(hub) -> int:
+    """Recover snapshot deletes that did not stick; returns how many were
+    recovered. Called from the schedule loop every _TICK_S:
+
+      * the snapshot is gone (deleted by hand, or a later delete stuck) — drop
+        the entry;
+      * stuck for less than _STUCK_AFTER_S (30 minutes) — leave it alone and
+        give the normal delete its window;
+      * stuck for 30 minutes or more — one recovery: unlock the guest and force
+        the delete on its node;
+      * recovery keeps failing — drop the entry after _STUCK_MAX_ATTEMPTS so a
+        permanently broken guest cannot be retried forever.
+
+    Never raises: one bad entry must not stop the sweep."""
+    # No state, nothing to sweep.
+    try:
+        store = _stuck_store(hub)
+    except Exception:  # noqa: BLE001
+        return 0
+    recovered = 0
+    now = time.time()
+    for key in list(store):
+        entry = store.get(key) or {}
+        vm = entry.get("vm") or {}
+        name = str(entry.get("name") or "")
+        # Malformed entry: drop rather than choke on it every tick.
+        if not vm or not name:
+            store.pop(key, None)
+            continue
+        try:
+            # Already gone? Drop. A failed listing is not proof either way —
+            # fall through to the time check and let recovery decide.
+            listing = await _vm_action(hub, vm, "list_snapshots")
+            if listing.get("status") == "SUCCESS":
+                names = {str(s.get("name")) for s in listing.get("snapshots") or []}
+                if name not in names:
+                    store.pop(key, None)
+                    hub.state._mark_dirty()
+                    continue
+            # Not stuck long enough yet.
+            if now - float(entry.get("first_at") or now) < _STUCK_AFTER_S:
+                continue
+            attempts = int(entry.get("attempts") or 0)
+            # Too many failed recoveries: give up, loudly.
+            if attempts >= _STUCK_MAX_ATTEMPTS:
+                logger.error("[vm-snapshot] %s (%s): giving up on stuck delete of %s "
+                             "after %d recovery attempts", vm.get("name"), vm.get("vmid"),
+                             name, attempts)
+                store.pop(key, None)
+                hub.state._mark_dirty()
+                continue
+            # The recovery: unlock the guest, force the delete, verify it is gone.
+            r = await _vm_action(hub, vm, "recover_snapshot", name,
+                                 timeout=_DELETE_TIMEOUT_S)
+            entry["attempts"] = attempts + 1
+            if r.get("status") == "SUCCESS" and r.get("deleted", True):
+                logger.info("[vm-snapshot] %s (%s): recovered stuck delete of %s "
+                            "(unlock + force)", vm.get("name"), vm.get("vmid"), name)
+                store.pop(key, None)
+                recovered += 1
+            else:
+                logger.warning("[vm-snapshot] %s (%s): recovery of stuck delete %s "
+                               "failed (attempt %d/%d): %s", vm.get("name"),
+                               vm.get("vmid"), name, entry["attempts"],
+                               _STUCK_MAX_ATTEMPTS, r.get("message", ""))
+            hub.state._mark_dirty()
+        except Exception as exc:  # noqa: BLE001 — keep sweeping the rest
+            logger.warning("[vm-snapshot] stuck-delete sweep error for %s: %s", key, exc)
+    return recovered
 
 
 # ── schedules ─────────────────────────────────────────────────────────────────
@@ -450,10 +569,13 @@ async def run_loop(hub) -> None:
     from sync_loop import run_sync_loop  # sibling leaf
 
     async def _tick():
-        """Run each due schedule once."""
+        """Run each due schedule once, then sweep stuck snapshot deletes."""
         # run_schedule logs its own failures, whether the run finished or never started.
         for sid in due_schedules(hub, time.time()):
             await run_schedule(hub, sid)
+        # Stuck deletes are recovered here (30-minute window, unlock + force);
+        # recover_stuck_deletions never raises and logs its own outcomes.
+        await recover_stuck_deletions(hub)
 
     # Start after 2 minutes, then tick on the interval.
     await run_sync_loop(stagger=120, body=_tick, delay=lambda: _TICK_S,
