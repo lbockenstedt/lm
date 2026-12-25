@@ -147,13 +147,14 @@ def test_enforced_rights_are_stable():
     # The group editor + resolver share this list; guard against accidental
     # drift. dns/dhcp/firewall/nac/ldap/pxmx/henet/reports each became their
     # own permission-gated module (dns/dhcp/firewall used to ride on ``ipam``),
-    # and budget joined with the budget module's RBAC phase, so adding one
-    # here is deliberate -- but dropping one silently un-gates a module,
-    # which is what this guard is for.
+    # budget joined with the budget module's RBAC phase, and developer joined
+    # with the Developer Portal's RBAC phase, so adding one here is deliberate
+    # -- but dropping one silently un-gates a module, which is what this guard
+    # is for.
     assert set(ENFORCED_RIGHTS) == {
         "cs", "nw", "ipam", "le", "console", "console_write", "firewall",
         "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit",
-        "budget"}
+        "budget", "developer"}
     # No duplicates -- the editor renders one checkbox per entry.
     assert len(ENFORCED_RIGHTS) == len(set(ENFORCED_RIGHTS))
 
