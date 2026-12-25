@@ -157,6 +157,36 @@ def test_admin_llm_routes_reject_non_admin_before_using_pool():
         assert client.post("/api/llm/admin/settings", json={"llm_cloud_profiles": []}).status_code == 403
 
 
+def test_admin_dashboard_jobs_show_only_recent_failures_and_inflight():
+    """The dashboard's jobs list is a failures-only view: in-flight jobs
+    (running/queued — they have not completed) plus FAILED jobs from the last
+    24 hours. Completed, no-capacity and cancelled history rows and older
+    failures are hidden here; the per-model metrics still carry the success
+    side, and the admin-ops llm-jobs surface keeps the full history."""
+    import time
+    app = FastAPI()
+    now = time.time()
+    jobs = [
+        {"kind": "inference", "state": "passed", "finished_at": now - 60},
+        {"kind": "inference", "state": "failed", "finished_at": now - 60},
+        {"kind": "inference", "state": "failed", "finished_at": now - 86_400 - 600},
+        {"kind": "inference", "state": "no_capacity", "finished_at": now - 60},
+        {"kind": "inference", "state": "cancelled", "finished_at": now - 60},
+        {"kind": "inference", "state": "running"},
+        {"kind": "inference", "state": "queued"},
+    ]
+    pool = SimpleNamespace(dashboard=lambda: {"workers": [], "jobs": jobs,
+                                              "metrics": [], "candidates": []})
+    llm.register(app, SimpleNamespace(llm_pool=pool), SimpleNamespace(
+        _session_user=lambda request: {"role": "admin"}, _is_admin=lambda session: True))
+    with TestClient(app) as client:
+        rows = client.get("/api/llm/admin/dashboard").json()["jobs"]
+    # Seed order is preserved: the recent failure first, then the in-flight pair.
+    assert [j["state"] for j in rows] == ["failed", "running", "queued"]
+    # The pool's own list is untouched — the filter is a view concern.
+    assert len(jobs) == 7
+
+
 def test_admin_settings_supply_exact_candidate_options():
     """Task forms can prefill settings only for the pinned model artifact."""
     pool = make_pool()
