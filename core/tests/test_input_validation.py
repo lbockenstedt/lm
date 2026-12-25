@@ -358,6 +358,26 @@ def test_safe_external_url_http_allowed_when_not_required():
     assert not access_mod.safe_external_url("http://localhost", require_https=False)
 
 
+def test_safe_spoke_dial_url_allows_internal_and_rejects_metadata():
+    # The hub never dials these URLs — the SPOKE does, from inside the
+    # operator network — so internal names and private/loopback IPs are the
+    # normal case and must be accepted.
+    for s in ["https://zabbix.internal", "https://netbox.local",
+              "https://10.0.0.5", "https://192.168.1.1", "https://127.0.0.1:8443",
+              "http://zabbix.internal"]:
+        assert access_mod.safe_spoke_dial_url(s, require_https=False), \
+            f"expected accept: {s!r}"
+    for s in ["https://zabbix.internal", "https://10.0.0.5", "https://127.0.0.1"]:
+        assert access_mod.safe_spoke_dial_url(s), f"expected accept (https): {s!r}"
+    # Still refused: cloud metadata / unspecified, non-http schemes, no host.
+    for s in ["https://169.254.169.254", "https://0.0.0.0",
+              "ftp://zabbix.internal", "not-a-url", "", None, "https://"]:
+        assert not access_mod.safe_spoke_dial_url(s), f"expected REJECT: {s!r}"
+    # require_https still confines TLS when asked (the monitoring URL carries
+    # the Zabbix API token).
+    assert not access_mod.safe_spoke_dial_url("http://zabbix.internal")
+
+
 # ── save_central route-level SSRF guard ───────────────────────────────────────
 
 from fastapi import FastAPI  # noqa: E402

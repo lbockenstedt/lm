@@ -354,6 +354,43 @@ def safe_external_url(s, *, require_https: bool = True) -> bool:
     return True
 
 
+def safe_spoke_dial_url(s, *, require_https: bool = True) -> bool:
+    """True if ``s`` is an http(s) URL that a SPOKE may dial.
+
+    Unlike ``safe_external_url`` — the SSRF gate for URLs the HUB fetches —
+    internal hostnames and private/loopback IP literals are ALLOWED here: the
+    destination sits inside the operator's network next to the spoke (a lab
+    Zabbix / NetBox / Graylog on RFC1918 or a ``*.internal`` name is the
+    normal case), and the hub itself never calls the URL — it only stores it
+    and pushes it to the spoke. Link-local and unspecified addresses are still
+    refused: cloud-metadata / unusable destinations even from a spoke. Pure
+    string check (no DNS), like ``safe_external_url``.
+    """
+    # Parse the URL; anything unparsable is unsafe.
+    if not s or not isinstance(s, str):
+        return False
+    try:
+        parts = urlsplit(s.strip())
+    except Exception:
+        return False
+    # Scheme must be http(s), and https when required.
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if require_https and scheme != "https":
+        return False
+    # Host must be present; internal names are fine for spoke-dialed URLs,
+    # metadata / unspecified IP literals are not.
+    host = parts.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # hostname — internal names allowed, the spoke dials it
+    return not (ip.is_link_local or ip.is_unspecified)
+
+
 def host_resolves_external(host: str) -> bool:
     """DNS-resolve ``host`` and return True only if EVERY resolved address is
     external (non-internal). A hostname that resolves to even one internal IP

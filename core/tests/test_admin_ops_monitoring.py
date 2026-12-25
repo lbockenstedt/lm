@@ -94,6 +94,40 @@ def test_monitoring_config_rejects_non_https_endpoint(tmp_path, url):
     assert hub.state.get_global_config()["monitoring"]["url"].startswith("https://old.")
 
 
+@pytest.mark.parametrize("url", ["https://zabbix.internal", "https://10.0.0.5",
+                                 "https://192.168.1.1", "https://127.0.0.1:8443"])
+def test_monitoring_config_allows_internal_host(tmp_path, url):
+    """The SPOKE dials the Zabbix URL (the hub never fetches it), so an
+    internal host is accepted — the internal-host rejection of
+    safe_external_url does not apply to spoke-dialed URLs."""
+    hub = _Hub(str(tmp_path), {"url": "https://old.example.net"})
+    route, request = _route(tmp_path, hub, {
+        "command": "UPDATE_CONFIG", "config": {"url": url},
+    })
+
+    asyncio.run(route(request))
+
+    assert hub.state.get_global_config()["monitoring"]["url"] == url
+    assert hub.pushes == ["monitoring-test"]
+
+
+@pytest.mark.parametrize("url", ["https://169.254.169.254", "https://0.0.0.0",
+                                 "ftp://zabbix.internal", "not-a-url"])
+def test_monitoring_config_rejects_metadata_and_bad_schemes(tmp_path, url):
+    """Cloud-metadata / unspecified addresses and non-http schemes are still
+    refused even though internal hosts are allowed."""
+    hub = _Hub(str(tmp_path), {"url": "https://old.example.net"})
+    route, request = _route(tmp_path, hub, {
+        "command": "UPDATE_CONFIG", "config": {"url": url},
+    })
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(route(request))
+
+    assert exc.value.status_code == 400
+    assert hub.pushes == []
+
+
 def test_status_and_dry_run_are_available_without_a_real_spoke(tmp_path):
     """The supported diagnostic commands send status and a write-free sync preview."""
     hub = _Hub(str(tmp_path))
