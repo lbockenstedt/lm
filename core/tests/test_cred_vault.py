@@ -2,9 +2,16 @@
 
 The Key Vault broker is replaced by an in-memory dict so the crypto/metadata
 logic is exercised without any Azure calls.
+
+The tail of this file covers the SHARED-TENANT scoping of the route layer
+(``routes/cred_vault.py``): a tenant flagged ``shared`` is fleet-visible, so
+its bucket — and the shared-tenant passwords in it — must be reachable and
+listed for every vault user, not only for users explicitly granted it.
 """
+import ast
 import asyncio
 import copy
+import os
 
 import pytest
 
@@ -319,3 +326,127 @@ def test_verify_psk_no_record_or_empty_still_false(hub):
     assert cv.verify_psk(hub, "t1", "anything") is False
     run(cv.set_bucket_psk(hub, "t1", "hunter2pass"))
     assert cv.verify_psk(hub, "t1", "") is False
+
+
+# ── shared-tenant scoping of the route layer (regression) ───────────────────
+# A tenant flagged ``shared`` is fleet-visible (access.spoke_visible_to_session:
+# "Shared tenant → visible to any user"), so its vault bucket — and the
+# shared-tenant passwords stored in it — must be reachable/listed for EVERY
+# vault user when they view their own named tenant. Before this fix the vault
+# reach was an exact match against the session's grant list alone, so the
+# shared tenant's bucket was invisible unless it happened to be granted.
+#
+# The route helpers are closures inside ``routes/cred_vault.py``'s ``register``,
+# so (like the sibling reach-enforcement tests) we lift them with ``ast`` and
+# exec them against in-memory fakes — no FastAPI app required.
+
+_CV_ROUTES = os.path.join(os.path.dirname(__file__), "..", "src", "routes", "cred_vault.py")
+_ROUTE_FUNCS = {"_all_tenants", "_reachable", "cv_buckets"}
+
+
+def _lift(ns_extra):
+    """Lift the vault route closures into ``ns_extra`` for direct testing."""
+    import access
+    ns = {"Request": object, "access": access}
+    ns.update(ns_extra)
+    for node in ast.walk(ast.parse(open(_CV_ROUTES).read())):
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name in _ROUTE_FUNCS):
+            node.decorator_list = []  # drop @app.get so we can exec bare
+            exec(compile(ast.Module(body=[node], type_ignores=[]), _CV_ROUTES, "exec"), ns)
+    return ns
+
+
+class _RouteCV:
+    """The vault-engine pieces the bucket-listing route touches."""
+    ADMIN_BUCKET = cv.ADMIN_BUCKET
+
+    def __init__(self, existing, psk_counts=None):
+        self._existing = existing
+        self._psk_counts = psk_counts or {}
+
+    def list_buckets(self, hub):
+        return self._existing
+
+    def count_psk_secrets(self, hub, bucket):
+        return self._psk_counts.get(bucket, 0)
+
+    def _vault_available(self, hub):
+        return True
+
+
+def _route_ns(hub, cvr, sess, is_ga):
+    return _lift({"hub": hub, "_cv": cvr,
+                 "_sess": lambda request: sess,
+                 "_is_global_admin": lambda s: is_ga,
+                 "_acting_tenants": lambda s: (s.get("user", {}).get("tenants") or [])})
+
+
+def test_shared_tenant_bucket_reachable_by_tenant_admin(monkeypatch):
+    """The shared tenant's bucket is reachable by any vault user — its
+    resources are fleet-visible, so its credentials must be too."""
+    import access
+    monkeypatch.setattr(access, "_SHARED_TENANT_ID", "shared-lab", raising=False)
+    ns = _route_ns(FakeHub(), _RouteCV([]), {"user": {"tenants": ["acme"]}}, False)
+    reach = ns["_reachable"]
+    sess = {"user": {"tenants": ["acme"]}}
+    assert reach(sess, "shared-lab") is True      # shared infra bucket
+    assert reach(sess, "acme") is True             # own tenant
+    assert reach(sess, "globex") is False          # foreign tenant still refused
+    assert reach(sess, cv.ADMIN_BUCKET) is False   # infra slot still refused
+
+
+def test_reachable_without_shared_tenant_configured_unchanged(monkeypatch):
+    """With no shared tenant configured, the exact-membership rule stands —
+    no bucket becomes reachable by accident."""
+    import access
+    monkeypatch.setattr(access, "_SHARED_TENANT_ID", None, raising=False)
+    ns = _route_ns(FakeHub(), _RouteCV([]), {"user": {"tenants": ["acme"]}}, False)
+    reach = ns["_reachable"]
+    sess = {"user": {"tenants": ["acme"]}}
+    assert reach(sess, "acme") is True
+    assert reach(sess, "shared-lab") is False      # not shared → foreign
+    assert reach(sess, "globex") is False
+
+
+def test_tenant_admin_bucket_list_includes_shared_tenant_bucket():
+    """Viewing a named tenant lists the shared tenant's bucket alongside it:
+    flagged ``is_shared``, never orphaned, with its friendly name — while
+    foreign tenants and the admin slot stay hidden."""
+    import access
+    hub = FakeHub(state=FakeState(tenants={
+        "acme": {"name": "Acme"},
+        "shared-lab": {"name": "Shared Lab", "shared": True},
+        "globex": {"name": "Globex"}}))
+    access.refresh_shared_tenant(hub)  # conftest restores the cache after
+    cvr = _RouteCV([{"bucket": "acme", "has_psk": True, "secret_count": 1},
+                    {"bucket": "shared-lab", "has_psk": True, "secret_count": 2}])
+    res = run(_route_ns(hub, cvr, {"user": {"tenants": ["acme"]}}, False)["cv_buckets"](object()))
+    buckets = {b["bucket"]: b for b in res["buckets"]}
+    # The shared bucket is visible WITHOUT being in the grant list.
+    assert "shared-lab" in buckets
+    assert buckets["shared-lab"]["is_shared"] is True
+    assert buckets["shared-lab"]["name"] == "Shared Lab"
+    # Live tenant buckets are never mislabelled orphaned (the label map used
+    # to stay empty for non-admins, so their own bucket read as a dead end).
+    assert buckets["acme"]["is_orphan"] is False
+    assert buckets["shared-lab"]["is_orphan"] is False
+    assert buckets["acme"]["is_shared"] is False
+    # Foreign tenants and the admin slot stay hidden from a tenant-admin.
+    assert "globex" not in buckets
+    assert cv.ADMIN_BUCKET not in buckets
+
+
+def test_bucket_list_without_shared_tenant_is_unchanged():
+    """No shared tenant configured → the listing is exactly the grant list,
+    with every row flagged ``is_shared: False``."""
+    import access
+    hub = FakeHub(state=FakeState(tenants={"acme": {"name": "Acme"},
+                                           "globex": {"name": "Globex"}}))
+    access.refresh_shared_tenant(hub)
+    cvr = _RouteCV([{"bucket": "acme", "has_psk": True, "secret_count": 1}])
+    res = run(_route_ns(hub, cvr, {"user": {"tenants": ["acme"]}}, False)["cv_buckets"](object()))
+    buckets = {b["bucket"]: b for b in res["buckets"]}
+    assert set(buckets) == {"acme"}
+    assert all(b["is_shared"] is False for b in res["buckets"])
+    assert buckets["acme"]["is_orphan"] is False

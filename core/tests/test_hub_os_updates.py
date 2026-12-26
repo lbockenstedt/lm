@@ -26,8 +26,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from hub_os_updates import (  # noqa: E402
     HubOsUpdatesMixin, _CATCHUP_DELAY_S, _CATCHUP_PER_PASS, _CATCHUP_RETRY_S,
-    _CATCHUP_STAGGER_S, _MAINT_SAFETY_FEATURE, _REBOOT_DRAINED, _REBOOT_NOT_STARTED,
-    _maybe_delivered, is_proven_standalone)
+    _CATCHUP_STAGGER_S, _MAINT_SAFETY_FEATURE, _REBOOT_DRAINED, _REBOOT_MAINT_CLEARED,
+    _REBOOT_NOT_STARTED, _maybe_delivered, is_proven_standalone)
 import os_update  # noqa: E402
 
 
@@ -4835,3 +4835,71 @@ async def test_stale_clear_reply_never_settles_a_run_replaced_during_the_probe(n
     hub.clock[0] += 1
     await hub._osu_catchup_agents()
     assert [d["agent_id"] for _, d in hub.checks()] == ["pve-25"]
+
+
+# ── clear maintenance (the "Clear Maintenance" button) ────────────────────────
+
+@pytest.mark.asyncio
+async def test_clear_maintenance_is_refused_during_a_run(monkeypatch):
+    """A run's own maintenance steps own the node until it ends: a disable could
+    race them, so the clear is refused while a run is in progress."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    hub._osu_state()["run"] = {"status": "running", "items": []}
+    r = await hub.osu_clear_maintenance("agent:pve1", actor="alice")
+    assert r["status"] == "ERROR" and "run is in progress" in r["message"]
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_clear_maintenance_refuses_unknown_and_non_proxmox_nodes():
+    """Only a connected Proxmox node has a maintenance mode to clear."""
+    hub = _FakeHub()
+    hub.osu_snapshot = lambda: {"nodes": [_node("spoke", "s1")]}
+    r = await hub.osu_clear_maintenance("agent:nope", actor="alice")
+    assert r["status"] == "ERROR" and r["message"] == "agent:nope: not connected"
+    r = await hub.osu_clear_maintenance("spoke:s1", actor="alice")
+    assert r["status"] == "ERROR" and r["message"] == "s1: not a Proxmox node"
+
+
+@pytest.mark.asyncio
+async def test_clear_maintenance_that_is_not_verified_is_an_error(monkeypatch):
+    """A disable whose reply still holds the pending intent proves nothing clear:
+    the node is never reported as handed back."""
+    hub, _events = _cluster_hub(monkeypatch, [[]])
+
+    async def _maint(n, action):
+        """The disable answers with the SDK intent still held."""
+        return {"status": "SUCCESS", "maintenance": False, "ha_guests": [], "local_guests": [],
+                "draining": False, "busy": False, "maintenance_safety_v2": True,
+                "maintenance_intent_pending": True}
+    hub._osu_maintenance = _maint
+    r = await hub.osu_clear_maintenance("agent:pve1", actor="alice")
+    assert r["status"] == "ERROR"
+    assert r["message"].startswith("maintenance mode NOT cleared")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reboot_required, expected_state, expected_text", [
+    (True, _REBOOT_NOT_STARTED, "maintenance verified clear; reboot still required"),
+    (False, _REBOOT_MAINT_CLEARED, "maintenance verified clear; no reboot currently required"),
+])
+async def test_clear_maintenance_settles_the_drained_mark(monkeypatch, reboot_required,
+                                                          expected_state, expected_text):
+    """The verified disable is the hand-back: it clears the node's pending maintenance
+    intent and settles the last run's "left in maintenance" mark, keeping the old
+    failure text and saying what is still open."""
+    hub, events = _cluster_hub(monkeypatch, [[]])
+    key = "agent:pve1"
+    node = next(n for n in hub.osu_snapshot()["nodes"] if f"{n['kind']}:{n['id']}" == key)
+    node["reboot_required"] = reboot_required
+    hub._osu_state()["run"] = {"status": "finished", "items": [
+        {"key": key, "status": "failed", "reboot_state": _REBOOT_DRAINED,
+         "auto_reboot": "rebooted, but maintenance mode NOT cleared: pmxcfs busy"}]}
+    r = await hub.osu_clear_maintenance(key, actor="alice")
+    assert r == {"status": "SUCCESS", "message": "maintenance mode cleared"}
+    assert ("maint", "pve1", "disable") in events
+    item = hub._osu_state()["run"]["items"][0]
+    assert item["reboot_state"] == expected_state
+    assert item["auto_reboot"] == expected_text
+    assert item["previous_auto_reboot"] == "rebooted, but maintenance mode NOT cleared: pmxcfs busy"
+    assert item["maintenance_verified_at"] > 0

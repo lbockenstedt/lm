@@ -117,21 +117,35 @@ _WS_HEARTBEAT = 25.0
 # idle to the browser.
 _WS_APP_PING_SECS = 20.0
 
-# How often the friendly "hub unavailable" page reloads itself (seconds).
+# Retry-After interval advertised to clients while the hub is unreachable (s).
 _REFRESH_SECS = 60
+
+# Splash health-poll cadence and best-effort fallback window (milliseconds).
+# The splash polls /status and reloads only after TWO consecutive OK responses
+# — the same logic as WebUI/update_handler.js _waitForHubReadyThenReload: a
+# single 200 can come from a still-starting or flapping process, so the page
+# must see the hub ready back-to-back before navigating. If the hub never comes
+# back within the max-wait window the page reloads anyway so it is not left
+# silent (same best-effort fallback as update_handler.js maxWait).
+_READY_POLL_MS = 2000
+_READY_MAX_WAIT_MS = 120000
 
 # Self-contained "Hub is not accessible" splash — styled to match the hub login
 # page (WebUI/index.html): dark #1F2531 canvas, #263040 card, HPE-green accent,
 # HPE wordmark. Served by the edge proxy when the hub upstream is unreachable
-# (e.g. rebooting) so the browser sees a branded, auto-refreshing page instead of
-# a raw gateway error. Placeholders: __SECS__ (countdown) and __DETAIL__ (escaped
-# technical detail shown in the footer). No external assets (offline-safe).
+# (e.g. rebooting) so the browser sees a branded, self-recovering page instead of
+# a raw gateway error. There is NO blind timer reload (no meta refresh): the page
+# reloads only after TWO consecutive /status OKs, mirroring
+# WebUI/update_handler.js _waitForHubReadyThenReload, so a restart never reloads
+# into a still-starting or flapping process. Placeholders: __POLL_MS__
+# (health-poll cadence), __MAXWAIT_MS__ (best-effort fallback clock) and
+# __DETAIL__ (escaped technical detail shown in the footer). No external assets
+# (offline-safe).
 _HUB_DOWN_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="__SECS__">
 <title>Lab Manager | Hub unavailable</title>
 <style>
   :root { --accent:#01A982; }
@@ -162,7 +176,6 @@ _HUB_DOWN_HTML = """<!DOCTYPE html>
   @keyframes spin { to { transform:rotate(360deg); } }
   .card h2 { font-size:1.05rem; font-weight:700; color:#fff; margin:0 0 .5rem; }
   .card .sub { color:#94a3b8; font-size:.85rem; margin:0; }
-  .card .countdown { color:var(--accent); font-weight:700; }
   .retry {
     display:inline-block; margin-top:1.25rem; padding:.55rem 1.1rem;
     background:var(--accent); color:#fff; font-weight:700; font-size:.8rem;
@@ -193,7 +206,7 @@ _HUB_DOWN_HTML = """<!DOCTYPE html>
   <div class="card">
     <div class="spinner"></div>
     <h2>LabManager Hub is not accessible</h2>
-    <p class="sub">Refreshing in <span class="countdown" id="cd">__SECS__</span> seconds&hellip;</p>
+    <p class="sub" id="sub">Waiting for the hub&hellip;</p>
     <a class="retry" href="javascript:location.reload()">Retry now</a>
   </div>
   <footer>
@@ -202,13 +215,52 @@ _HUB_DOWN_HTML = """<!DOCTYPE html>
   </footer>
 <script>
   (function () {
-    var n = __SECS__;
-    var el = document.getElementById('cd');
-    setInterval(function () {
-      n -= 1;
-      if (n <= 0) { location.reload(); return; }
-      if (el) el.textContent = n;
-    }, 1000);
+    // Mirror WebUI/update_handler.js _waitForHubReadyThenReload(): poll /status
+    // and reload only after TWO consecutive OK responses — a single 200 can come
+    // from a still-starting or flapping hub process, so back-to-back ready ticks
+    // are required before navigating. Any non-ready tick (non-200 or network
+    // error) breaks the streak. The splash exists because the hub was already
+    // unreachable when it was served, so no separate "saw the restart begin"
+    // phase is needed; and any reload that lands on a hub that went back down
+    // is answered with this same splash (self-healing), not a browser error.
+    // If the hub never comes back within __MAXWAIT_MS__ the page reloads anyway
+    // as a best-effort fallback, so it is never left silent.
+    var pollMs = __POLL_MS__;
+    var maxWaitMs = __MAXWAIT_MS__;
+    var readyStreak = 0;  // consecutive ready (200) ticks
+    var elapsed = 0;
+    var sub = document.getElementById('sub');
+    var setLabel = function (t) { if (sub) sub.textContent = t; };
+
+    var tick = async function () {
+      elapsed += pollMs;
+      if (elapsed >= maxWaitMs) {
+        setLabel('Reloading…');
+        location.reload();
+        return;
+      }
+      var status = 'down'; // 'ready' (200) | 'starting' (non-200) | 'down' (network error)
+      try {
+        var r = await fetch('/status', { credentials: 'same-origin', cache: 'no-store' });
+        status = r.ok ? 'ready' : 'starting';
+      } catch (e) {
+        status = 'down';
+      }
+      if (status === 'ready') {
+        readyStreak += 1;
+        if (readyStreak >= 2) {
+          setLabel('Reloading…');
+          location.reload();
+          return;
+        }
+      } else {
+        readyStreak = 0; // any non-ready tick breaks the consecutive-ready streak
+      }
+      setLabel('Waiting for the hub… (' + Math.round(elapsed / 1000) + 's)');
+      setTimeout(tick, pollMs);
+    };
+    // Small initial delay so the restart has a moment to begin before polling.
+    setTimeout(tick, 1000);
   })();
 </script>
 </body>
@@ -217,17 +269,19 @@ _HUB_DOWN_HTML = """<!DOCTYPE html>
 
 def _hub_unavailable(request: web.BaseRequest, detail: str) -> web.Response:
     """503 response for an unreachable hub upstream. Browser navigations (Accept:
-    text/html) get the branded auto-refreshing splash; API/XHR/other callers get a
+    text/html) get the branded self-recovering splash (it reloads only after two
+    consecutive /status OKs — see _READY_POLL_MS); API/XHR/other callers get a
     short text body. Both carry Retry-After so clients back off politely."""
-    # Tell clients to retry after the refresh interval and never cache this response.
+    # Tell clients to retry after the advertised interval and never cache this.
     secs = _REFRESH_SECS
     headers = {"Retry-After": str(secs), "Cache-Control": "no-store"}
     # Only browser page loads (GET/HEAD asking for HTML) get the styled page.
     accepts_html = "text/html" in (request.headers.get("Accept") or "")
     if accepts_html and request.method in ("GET", "HEAD"):
-        # Fill in the countdown and the escaped technical detail.
+        # Fill in the poll cadence, the fallback clock and the escaped detail.
         body = (_HUB_DOWN_HTML
-                .replace("__SECS__", str(secs))
+                .replace("__POLL_MS__", str(_READY_POLL_MS))
+                .replace("__MAXWAIT_MS__", str(_READY_MAX_WAIT_MS))
                 .replace("__DETAIL__", html.escape(detail or "connection refused")))
         return web.Response(status=503, text=body, content_type="text/html",
                             headers=headers)

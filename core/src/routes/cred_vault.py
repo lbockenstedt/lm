@@ -94,7 +94,8 @@ def register(app, hub, ctx):
 
     def _reachable(sess, bucket: str) -> bool:
         """Can this session reach ``bucket``? Global Admin → any bucket + the
-        admin slot; tenant-admin → only their own tenant buckets."""
+        admin slot; tenant-admin → their own tenant buckets plus the shared
+        tenant's bucket."""
         # No bucket, no reach; Global Admins reach everything.
         if not bucket:
             return False
@@ -103,6 +104,14 @@ def register(app, hub, ctx):
         # Tenant-admins can't reach the admin slot, only their own tenants.
         if bucket == _cv.ADMIN_BUCKET:
             return False
+        # The shared tenant's bucket is reachable by every vault user: shared
+        # resources are fleet-visible (access.spoke_visible_to_session), so a
+        # tenant that can see the shared infra must also see its credentials —
+        # otherwise shared-tenant passwords are invisible while viewing any
+        # named tenant. Reach is not decrypt: every read/write still requires
+        # the bucket pass-phrase, so this leaks nothing to a PSK-less caller.
+        if access.tenant_is_shared(bucket):
+            return True
         # Exact on purpose, unlike access.tenant_among: the bucket is the
         # vault's storage key (cred_vault's "buckets"/"secrets" dicts), so
         # another spelling names a different bucket. Refusing it fails closed.
@@ -200,6 +209,19 @@ def register(app, hub, ctx):
             reach = set(existing) | set(labels) | {_cv.ADMIN_BUCKET}
         else:
             reach = set(_acting_tenants(sess))
+            # The shared tenant's bucket is fleet-visible (its resources are),
+            # so include it for every vault user — shared-tenant passwords
+            # must be visible when viewing any named tenant. PSK still gates
+            # every read/write. Rows stay limited to ``reach``, so no other
+            # tenant's name leaks here.
+            shared = access.shared_tenant_id()
+            if shared:
+                reach.add(shared)
+            # Judge orphan-ness against the real tenant records: with the
+            # label map left empty, a tenant-admin's OWN bucket (or the
+            # shared one) would be mislabelled "(orphaned — no matching
+            # tenant)" — it is a live tenant bucket, never an orphan.
+            labels = _all_tenants(hub)
         # Describe each bucket (missing ones show as empty, without a pass-phrase).
         out = []
         for b in sorted(reach):
@@ -215,6 +237,9 @@ def register(app, hub, ctx):
             name = ("Global Admin slot" if is_admin_slot else labels.get(b, b))
             out.append({**rec, "name": name, "is_admin_slot": is_admin_slot,
                         "is_orphan": is_orphan,
+                        # The shared tenant's bucket: visible to every user
+                        # because shared infra is; the UI labels it as such.
+                        "is_shared": access.tenant_is_shared(b),
                         "can_rotate": access.is_tenant_admin(sess) and not access.is_admin(sess)
                                       and not access.is_read_only(sess)
                                       and b in _acting_tenants(sess) and b in _all_tenants(hub),
@@ -352,6 +377,11 @@ def register(app, hub, ctx):
             reach = set(b["bucket"] for b in _cv.list_buckets(hub)) | {_cv.ADMIN_BUCKET}
         else:
             reach = set(_acting_tenants(sess))
+            # Include the shared tenant's bucket, as for the bucket list: its
+            # automation-readable secrets belong to fleet-visible infra.
+            shared = access.shared_tenant_id()
+            if shared:
+                reach.add(shared)
         # Collect each automation-readable secret, optionally of one type only.
         out = []
         for b in sorted(reach):
