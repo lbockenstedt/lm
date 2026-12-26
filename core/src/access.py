@@ -354,6 +354,43 @@ def safe_external_url(s, *, require_https: bool = True) -> bool:
     return True
 
 
+def safe_spoke_dial_url(s, *, require_https: bool = True) -> bool:
+    """True if ``s`` is an http(s) URL that a SPOKE may dial.
+
+    Unlike ``safe_external_url`` — the SSRF gate for URLs the HUB fetches —
+    internal hostnames and private/loopback IP literals are ALLOWED here: the
+    destination sits inside the operator's network next to the spoke (a lab
+    Zabbix / NetBox / Graylog on RFC1918 or a ``*.internal`` name is the
+    normal case), and the hub itself never calls the URL — it only stores it
+    and pushes it to the spoke. Link-local and unspecified addresses are still
+    refused: cloud-metadata / unusable destinations even from a spoke. Pure
+    string check (no DNS), like ``safe_external_url``.
+    """
+    # Parse the URL; anything unparsable is unsafe.
+    if not s or not isinstance(s, str):
+        return False
+    try:
+        parts = urlsplit(s.strip())
+    except Exception:
+        return False
+    # Scheme must be http(s), and https when required.
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if require_https and scheme != "https":
+        return False
+    # Host must be present; internal names are fine for spoke-dialed URLs,
+    # metadata / unspecified IP literals are not.
+    host = parts.hostname
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # hostname — internal names allowed, the spoke dials it
+    return not (ip.is_link_local or ip.is_unspecified)
+
+
 def host_resolves_external(host: str) -> bool:
     """DNS-resolve ``host`` and return True only if EVERY resolved address is
     external (non-internal). A hostname that resolves to even one internal IP
@@ -812,14 +849,16 @@ def session_user(sessions: dict, request: "Request"):
 # editors and the effective-permission union operate over this set (plus the
 # admin flag). Kept here so the UI, routes, and resolver agree on one list.
 ENFORCED_RIGHTS = ("cs", "nw", "ipam", "le", "console", "console_write",
-                   "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit", "budget")
+                   "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "edit", "budget",
+                   "developer")
 # Module ACCESS rights (menu + API visibility). Each gates one module's nav +
 # API namespace; a user needs the right (or admin/tenant-admin, which auto-pass)
 # to see/reach it. cs is included but the Simulations module keeps its own
 # tenant model. ``edit`` is NOT here — it is the cross-module write tier (see
 # has_edit_access), not a module.
 MODULE_RIGHTS = ("cs", "nw", "ipam", "le", "console",
-                 "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "budget")
+                 "firewall", "dns", "dhcp", "henet", "nac", "ldap", "pxmx", "reports", "budget",
+                 "developer")
 
 
 def resolve_effective_permissions(hub, user_record: dict) -> dict:
@@ -1100,6 +1139,29 @@ def has_ldap_access(sess) -> bool:
 def has_pxmx_access(sess) -> bool:
     """Proxmox/Hypervisor (``pxmx``) module access gate (see ``has_module_access``)."""
     return has_module_access(sess, "pxmx")
+
+
+def has_developer_access(sess) -> bool:
+    """Developer Portal (``developer``) module access gate (see
+    ``has_module_access``). Right key is ``"developer"`` (set in User
+    Management / permission groups). Gates the module's nav + the
+    ``/api/environments`` namespace; the portal's CREATE/DELETE endpoints are
+    stricter still — Developer Only (see routes/environments.py
+    ``_require_developer``), which does NOT auto-pass the tenant-admin tier."""
+    return has_module_access(sess, "developer")
+
+
+def has_developer_write(sess) -> bool:
+    """Developer Only tier for the Developer Portal's mutating endpoints
+    (create/delete an environment): Global Admin OR an explicit ``developer``
+    right. Unlike :func:`has_module_access` the tenant-admin tier does NOT
+    auto-pass — environments are developer tooling, not tenant infrastructure,
+    so only someone actually granted the Developer right (or a Global Admin)
+    may create or delete one."""
+    if is_admin(sess):
+        return True
+    p = (sess or {}).get("user", {}).get("permissions", {})
+    return bool(p.get("developer"))
 
 
 # ── Write tiers (view / write user / tenant-admin) ───────────────────────────
