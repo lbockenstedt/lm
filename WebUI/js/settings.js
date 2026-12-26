@@ -2009,6 +2009,7 @@ function _renderSetupModuleMgmtTile(content) {
                                 <option value="aos_switch">AOS Switch</option>
                                 <option value="cx_switch">CX Switch</option>
                                 <option value="ex_switch">EX Switch</option>
+                                <option value="l1_switch">L1 Switch</option>
                             </select>
                             <p class="text-xs text-slate-500">Used when a role isn't in the mapping below.</p>
                         </div>

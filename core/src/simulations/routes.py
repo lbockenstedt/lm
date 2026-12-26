@@ -59,6 +59,8 @@ from . import github_config_client
 from . import central_secrets
 # SSRF guards and edit-permission checks.
 from access import safe_external_url, host_resolves_external, has_edit_access, same_tenant, tenant_among, write_scope
+# Spoke-envelope unwrap + shared-tenant check for the L1/VSB relay routes.
+from access import unwrap_spoke, tenant_is_shared
 # URL parsing for host validation.
 from urllib.parse import urlsplit
 
@@ -5910,6 +5912,334 @@ def register_simulations_routes(app, hub, session_user_fn, resolve_tenant_fn,
             pass
         # Report the result.
         return {"saved": True, "usb_auto_provision": cfg["usb_auto_provision"], "pushed_to_spokes": pushed, "queued": bool(getattr(pushed, "queued", False))}
+
+    # ── L1 Switches (Virtual Switch Board) — per-tenant gate + nw relay ────
+    # The "Configure L1 Switches" hub-config flag (default "off") decides
+    # whether the Simulations nav exposes the L1 Switches submenu; while it is
+    # off every /vsb/* route 403s, so a stale page can never act on the VSB.
+    # The flag is hub-side only (never pushed to the cs spoke — the VSB runs on
+    # the tenant's nw spoke), rides the GET-merge-PUT hub-config saves, and
+    # reset restores its "off" default.
+
+    async def _l1_switches_enabled(tenant_id: str) -> bool:
+        """True when the tenant's 'Configure L1 Switches' hub-config flag is on.
+
+        Accepts the on/off strings the store uses and real booleans (older
+        hand-edited stores). A failed store read reads as "off" — the gate
+        fails closed.
+        """
+        # Read the tenant's hub config.
+        try:
+            hc = await store.get_hub_config(tenant_id)
+        except Exception:  # noqa: BLE001 — a failed read never exposes the VSB
+            return False
+        # Normalize the flag to a boolean.
+        val = (hc.get("hub_config") or {}).get("configure_l1_switches", "off")
+        return val is True or str(val).strip().lower() == "on"
+
+    @app.get("/sim/api/{tenant}/l1-config")
+    async def cs_get_l1_config(tenant: str, tenant_id: str = Depends(get_tenant_id)):
+        """Return the tenant's 'Configure L1 Switches' gate for the WebUI.
+
+        Read by the nav (_refreshCsL1Flag in main.js) to decide whether the
+        L1 Switches submenu is exposed for the active tenant, and by the
+        Setup card that renders the toggle itself.
+        """
+        # Report the flag.
+        return {"configure_l1_switches": await _l1_switches_enabled(tenant_id)}
+
+    @app.post("/sim/api/{tenant}/toggle-l1-config")
+    async def cs_toggle_l1_config(request: Request, tenant: str,
+                                  tenant_id: str = Depends(get_tenant_id)):
+        """Toggle the tenant's 'Configure L1 Switches' flag and persist it.
+
+        Body: ``{"enabled": true|false}`` (a missing/invalid flag is a 400, not
+        a silent off). Unlike the auto-provision toggle this is NOT pushed to
+        the cs spoke: the VSB lives on the nw spoke, so the flag only gates the
+        hub routes and the WebUI submenu. Requires full write scope on the
+        tenant (mirrors ``_require_central_config_write``).
+        """
+        # Full write scope before mutating the tenant's config.
+        if not tenant_id or write_scope(session_user_fn(request), tenant_id) != "full":
+            raise HTTPException(
+                status_code=403,
+                detail="Full write access to this tenant's configuration is required")
+        # Parse the body; anything but an explicit bool is a 400.
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(status_code=400,
+                                detail='Body must be JSON {"enabled": true|false}')
+        enabled = body["enabled"]
+        # GET-merge-set-PUT: set_hub_config REPLACES the stored knobs.
+        hc = await store.get_hub_config(tenant_id)
+        cfg = dict(hc.get("hub_config") or {})
+        cfg["configure_l1_switches"] = "on" if enabled else "off"
+        # Persist (hub_config_enabled is untouched — the flag is hub-side only).
+        await store.set_hub_config(tenant_id,
+                                   bool(hc.get("hub_config_enabled", False)), cfg)
+        # Report the saved state.
+        return {"saved": True, "configure_l1_switches": cfg["configure_l1_switches"]}
+
+    def _vsb_device_visible(dev: dict, tenant_id: str) -> bool:
+        """True when a fleet device belongs to the tenant or is shared infra.
+
+        Shared-tenant devices are visible to every tenant (the
+        shared-tenant-flag invariant); unassigned devices are never visible —
+        no unassigned fallback, mirroring the nw resolver.
+        """
+        # The device's owning tenant must be the asking tenant or the shared one.
+        dtid = dev.get("tenant_id", "") or ""
+        return bool(same_tenant(dtid, tenant_id) or tenant_is_shared(dtid))
+
+    def _vsb_device(tenant_id: str, switch_hint: str) -> dict:
+        """Find the fleet device a VSB operation targets and check ownership.
+
+        ``switch_hint`` matches a device by id first, then by name
+        (case-insensitive). When empty, the tenant's first L1 switch
+        (``object_type == "l1_switch"``) is the default, else the tenant's
+        first visible device. Raises 404 when nothing matches and 403 when the
+        match belongs to another (non-shared) tenant.
+        """
+        # The tenant-visible fleet devices.
+        devices = ((hub.state.system_state.get("global_config", {}) or {})
+                   .get("nw_devices", []) or [])
+        devices = [d for d in devices if isinstance(d, dict)]
+        # Resolve the target device.
+        dev = None
+        if switch_hint:
+            hint = str(switch_hint).strip()
+            # By id first, then by name.
+            dev = next((d for d in devices if d.get("id") == hint), None)
+            if not dev:
+                dev = next((d for d in devices
+                            if str(d.get("name") or "").lower() == hint.lower()), None)
+            if not dev:
+                raise HTTPException(status_code=404, detail="Network device not found")
+        else:
+            # Default to the tenant's first L1 switch, else its first device.
+            mine = [d for d in devices if _vsb_device_visible(d, tenant_id)]
+            l1 = [d for d in mine if d.get("object_type") == "l1_switch"]
+            dev = (l1 or mine or [None])[0]
+            if not dev:
+                raise HTTPException(status_code=404,
+                                    detail="No network device found for this tenant")
+        # Ownership: the device belongs to the tenant or is shared infrastructure.
+        if not _vsb_device_visible(dev, tenant_id):
+            raise HTTPException(status_code=403,
+                                detail="You do not have access to this network device")
+        return dev
+
+    def _vsb_spoke(dev: dict, tenant_id: str) -> str:
+        """Resolve the nw spoke that can reach ``dev``; 503 when none is live.
+
+        The record's own ``spoke_id`` wins when it is still connected; else the
+        tenant/shared resolver runs — both return only connected, approved,
+        tenant-bound spokes, so a cross-tenant relay is structurally impossible.
+        """
+        # The record's spoke, when live.
+        spoke_id = dev.get("spoke_id") or ""
+        if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
+            # Fall back to the shared resolver for shared devices, else the
+            # tenant's bound nw spoke.
+            dtid = dev.get("tenant_id", "") or ""
+            spoke_id = (hub.get_nw_spoke_for_shared()
+                        if tenant_is_shared(dtid)
+                        else hub.get_nw_spoke_for_tenant(dtid or tenant_id)) or ""
+        # Only a connected spoke can run the command.
+        if not spoke_id or hub._primary_key(spoke_id) not in hub.active_connections:
+            raise HTTPException(
+                status_code=503,
+                detail="No Network Devices (nw) spoke connected for this tenant")
+        return spoke_id
+
+    async def _vsb_relay(spoke_id: str, cmd: str, payload: dict,
+                         timeout: float = 30.0) -> dict:
+        """Relay a NW_VSB_* command to the nw spoke and unwrap the reply.
+
+        Shared by the VSB status/connect/disconnect routes. Transport failures
+        become 502; a spoke ERROR envelope becomes 502 (504 on timeout, and a
+        clear "update the nw spoke" message when the spoke predates the VSB
+        commands) so the WebUI never reads a failure as success.
+        """
+        # Send the command; transport errors become 502.
+        try:
+            result = await hub.request_response(spoke_id, cmd, payload, timeout=timeout)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"{cmd} failed: {exc}")
+        # Unwrap the reply's data.
+        data = unwrap_spoke(result)
+        # The spoke refused, failed, or does not know the command.
+        if isinstance(data, dict) and data.get("status") == "ERROR":
+            msg = str(data.get("message") or data.get("error") or "the spoke returned an error")
+            ml = msg.lower()
+            if "unknown command" in ml:
+                raise HTTPException(
+                    status_code=502,
+                    detail="The Network Devices spoke does not support the "
+                           "Virtual Switch Board commands yet — update the nw spoke")
+            code = 504 if ("timed out" in ml or "timeout" in ml) else 502
+            raise HTTPException(status_code=code, detail=msg)
+        # Return the data, wrapping non-dict results.
+        return data if isinstance(data, dict) else {"status": "SUCCESS", "result": data}
+
+    def _vsb_ports(body: dict, minimum: int) -> list:
+        """Validate the ``ports`` field of a VSB connect/disconnect body.
+
+        Accepts a list or a comma/space-separated string; strips blanks,
+        de-duplicates case-insensitively (preserving order) and requires at
+        least ``minimum`` unique ports. Raises 400 on anything else.
+        """
+        # Accept a list or a delimited string.
+        raw = body.get("ports")
+        if isinstance(raw, str):
+            parts = [p for p in re.split(r"[,\s]+", raw) if p]
+        elif isinstance(raw, list):
+            parts = [str(p).strip() for p in raw if str(p).strip()]
+        else:
+            raise HTTPException(status_code=400,
+                                detail="ports must be a list of switch ports")
+        # De-duplicate case-insensitively, preserving order.
+        seen = set()
+        ports = []
+        for p in parts:
+            key = p.casefold()
+            if key not in seen:
+                seen.add(key)
+                ports.append(p)
+        # The VSB needs at least `minimum` ports.
+        if len(ports) < minimum:
+            raise HTTPException(
+                status_code=400,
+                detail=f"At least {minimum} switch port(s) are required "
+                       f"(got {len(ports)})")
+        return ports
+
+    @app.get("/sim/api/{tenant}/vsb/status")
+    async def cs_vsb_status(tenant: str, switch: str = "",
+                            tenant_id: str = Depends(get_tenant_id)):
+        """Virtual-switchboard status (``show virtual-switchboard``) for the
+        tenant's L1 switch, relayed to its nw spoke as ``NW_VSB_STATUS``.
+
+        403 while the tenant's 'Configure L1 Switches' gate is off; 404/403
+        when the named switch is unknown or foreign; 503 when the tenant has no
+        connected nw spoke; the spoke's ERROR envelope becomes 502/504.
+        """
+        # The gate: off means the VSB does not exist for this tenant.
+        if not await _l1_switches_enabled(tenant_id):
+            raise HTTPException(status_code=403,
+                                detail="Configure L1 Switches is disabled for this tenant")
+        # Resolve the device + its spoke, then relay.
+        dev = _vsb_device(tenant_id, switch)
+        spoke_id = _vsb_spoke(dev, tenant_id)
+        data = await _vsb_relay(spoke_id, "NW_VSB_STATUS", {
+            "device": dev.get("id"), "device_name": dev.get("name", ""),
+            "tenant": tenant_id})
+        # Pass the spoke's reply through (output/status fields).
+        return data
+
+    @app.post("/sim/api/{tenant}/vsb/connect")
+    async def cs_vsb_connect(request: Request, tenant: str,
+                             tenant_id: str = Depends(get_tenant_id)):
+        """Connect 2+ switch ports on the tenant's L1 switch as a Virtual
+        Switch Board, relayed as ``NW_VSB_CONNECT``.
+
+        Body: ``{switch?, ports[2+], svlan_start?=1, tap_port?, oobm?=false}``.
+        SVLANs start at ``svlan_start`` (default 1) and increment per port;
+        ``tap_port`` is an optional extra port carrying the tap; ``oobm``
+        enables out-of-band management on the connected ports. An ISL is
+        deliberately NOT part of the contract — a truthy ``isl`` is a 400.
+        Requires full write scope on the tenant; 403 while the gate is off.
+        """
+        # The gate + full write scope before any mutation.
+        if not await _l1_switches_enabled(tenant_id):
+            raise HTTPException(status_code=403,
+                                detail="Configure L1 Switches is disabled for this tenant")
+        if not tenant_id or write_scope(session_user_fn(request), tenant_id) != "full":
+            raise HTTPException(
+                status_code=403,
+                detail="Full write access to this tenant's configuration is required")
+        # Parse the body; bad JSON is a 400.
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Body must be a JSON object")
+        # No ISL: the Virtual Switch Board connects ports without an ISL.
+        if body.get("isl"):
+            raise HTTPException(
+                status_code=400,
+                detail="ISL is not supported — the Virtual Switch Board connects "
+                       "ports without an ISL")
+        # 2+ unique ports.
+        ports = _vsb_ports(body, 2)
+        # SVLAN start: an int >= 1 (default 1); bools are not numbers.
+        svlan_start = body.get("svlan_start", 1)
+        if isinstance(svlan_start, bool) or not isinstance(svlan_start, (int, str)):
+            raise HTTPException(status_code=400,
+                                detail="svlan_start must be an integer >= 1")
+        try:
+            svlan_start = int(str(svlan_start).strip())
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail="svlan_start must be an integer >= 1")
+        if svlan_start < 1:
+            raise HTTPException(status_code=400,
+                                detail="svlan_start must be an integer >= 1")
+        # Optional tap port: must not collide with the connected ports.
+        tap_port = str(body.get("tap_port") or "").strip()
+        if tap_port and tap_port.casefold() in {p.casefold() for p in ports}:
+            raise HTTPException(status_code=400,
+                                detail="tap_port must differ from the connected ports")
+        # OOBM management (default off).
+        oobm = bool(body.get("oobm", False))
+        # Resolve the device + its spoke, then relay.
+        dev = _vsb_device(tenant_id, str(body.get("switch") or ""))
+        spoke_id = _vsb_spoke(dev, tenant_id)
+        data = await _vsb_relay(spoke_id, "NW_VSB_CONNECT", {
+            "device": dev.get("id"), "device_name": dev.get("name", ""),
+            "tenant": tenant_id, "ports": ports, "svlan_start": svlan_start,
+            "tap_port": tap_port, "oobm": oobm})
+        # Report the spoke's reply (status/output fields).
+        return data
+
+    @app.post("/sim/api/{tenant}/vsb/disconnect")
+    async def cs_vsb_disconnect(request: Request, tenant: str,
+                                tenant_id: str = Depends(get_tenant_id)):
+        """Disconnect 1+ switch ports from the tenant's Virtual Switch Board,
+        relayed as ``NW_VSB_DISCONNECT``.
+
+        Body: ``{switch?, ports[1+]}``. Requires full write scope on the
+        tenant; 403 while the gate is off.
+        """
+        # The gate + full write scope before any mutation.
+        if not await _l1_switches_enabled(tenant_id):
+            raise HTTPException(status_code=403,
+                                detail="Configure L1 Switches is disabled for this tenant")
+        if not tenant_id or write_scope(session_user_fn(request), tenant_id) != "full":
+            raise HTTPException(
+                status_code=403,
+                detail="Full write access to this tenant's configuration is required")
+        # Parse the body; bad JSON is a 400.
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Body must be a JSON object")
+        # 1+ unique ports.
+        ports = _vsb_ports(body, 1)
+        # Resolve the device + its spoke, then relay.
+        dev = _vsb_device(tenant_id, str(body.get("switch") or ""))
+        spoke_id = _vsb_spoke(dev, tenant_id)
+        data = await _vsb_relay(spoke_id, "NW_VSB_DISCONNECT", {
+            "device": dev.get("id"), "device_name": dev.get("name", ""),
+            "tenant": tenant_id, "ports": ports})
+        # Report the spoke's reply (status/output fields).
+        return data
 
     @app.get("/sim/api/{tenant}/usb-provisioning-status")
     async def cs_usb_provisioning_status(tenant: str, tenant_id: str = Depends(get_tenant_id)):

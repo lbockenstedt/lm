@@ -23,6 +23,7 @@ const _NW_OBJECT_TYPES = {
     aos_switch: 'AOS Switch',
     cx_switch:  'CX Switch',
     ex_switch:  'EX Switch',
+    l1_switch:  'L1 Switch',
     gateway:    'Gateway',
     ipmi:       'IPMI / BMC (iLO, iDRAC)',
 };

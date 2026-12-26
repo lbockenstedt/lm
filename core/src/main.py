@@ -13401,6 +13401,19 @@ class LabManagerHub(HubOsUpdatesMixin, UpdatePipelineMixin, EndpointSyncMixin, V
         # Hub data cache refresher: keeps every registered page dataset warm
         # (see warm_cache.run_cache_refresher_loop). Pages never fetch live.
         cache_refresher_task = asyncio.create_task(self.run_cache_refresher_loop())
+        # "What's New" disk cache warm-up (whats_new_cache): rebuilds
+        # <data_dir>/whats_new.json in the background when it is missing (first
+        # miss on a fresh install) or stale — covering the post-update restart,
+        # where the in-process refresh task (update_pipeline.perform_update)
+        # was cut short by the restart itself. GET /api/whats-new serves the
+        # file instantly while fresh, so the popover never waits on GitHub.
+        async def _warm_whats_new_cache():
+            try:
+                import whats_new_cache
+                await whats_new_cache.warm_cache(self)
+            except Exception as _wn_e:  # noqa: BLE001
+                logger.warning(f"What's New cache warm-up failed: {_wn_e}")
+        whats_new_warm_task = asyncio.create_task(_warm_whats_new_cache())
         # Proxmox drive health/SSD wear: polled every 6h, served from cache.
         pxmx_drive_health_task = asyncio.create_task(self.run_pxmx_drive_health_loop())
         # HE.NET (External DNS) scheduled re-sync: on a schedule (interval or a
