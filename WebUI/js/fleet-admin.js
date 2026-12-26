@@ -1755,6 +1755,7 @@ const _RBAC_RIGHT_LABELS = {
     console_write: 'Console Write',
     cs: 'Simulations',
     reports: 'Reports',
+    developer: 'Developer',
 };
 
 async function loadGroups() {
