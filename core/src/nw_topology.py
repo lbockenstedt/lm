@@ -403,7 +403,8 @@ def _merge_node(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
 
 #: nw ``object_type`` → topology node kind.
 _OBJECT_KIND = {"aos_switch": "switch", "cx_switch": "switch",
-                "ex_switch": "switch", "gateway": "gateway"}
+                "ex_switch": "switch", "l1_switch": "switch",
+                "gateway": "gateway"}
 
 # Plain hostname characters.
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

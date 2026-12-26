@@ -127,12 +127,16 @@ async function triggerUpdate(evt) {
 //      keep polling (sawDown stays false) until /status stops being 200.
 //   2. Once we see a non-200 (network error or 503), mark sawDown — the
 //      restart is in progress.
-//   3. Reload the instant /status returns 200 again (new process ready).
+//   3. Require TWO consecutive 200s before reloading (mirrors ab's
+//      showUpdateSplash fix): a single 200 can come from a still-starting or
+//      flapping process; two back-to-back ready ticks mean the new process is
+//      stably up.
 //
 // If the hub never comes back within maxWait, reload anyway as a best-effort
 // fallback so the user is not left on a stuck "Restarting…" button.
 function _waitForHubReadyThenReload(btn) {
     let sawDown = false;
+    let readyStreak = 0;        // consecutive ready (200) ticks after sawDown
     let elapsed = 0;
     const interval = 1500;      // poll every 1.5s
     const maxWait = 120000;     // give up and reload after 2 min
@@ -154,14 +158,18 @@ function _waitForHubReadyThenReload(btn) {
         }
         if (status !== 'ready') {
             sawDown = true; // restart is in progress (old process gone or new one starting)
+            readyStreak = 0; // any non-ready tick breaks the consecutive-ready streak
             setLabel(`Restarting… (${Math.round(elapsed / 1000)}s)`);
             setTimeout(tick, interval);
             return;
         }
-        // /status is 200. If we already saw the restart begin, the new process
-        // is ready — reload. Otherwise the old process is still up and the
-        // restart hasn't started yet; keep waiting.
-        if (sawDown) {
+        // /status is 200. If we already saw the restart begin, require TWO
+        // consecutive ready ticks before reloading — a single 200 can come from
+        // a still-starting or flapping process (ab's showUpdateSplash fix).
+        // Otherwise the old process is still up and the restart hasn't started
+        // yet; keep waiting.
+        readyStreak++;
+        if (sawDown && readyStreak >= 2) {
             setLabel('Reloading…');
             window.location.reload();
         } else {

@@ -71,6 +71,12 @@ _DEFAULT_HUB_CONFIG: Dict[str, Any] = {
     "vm_silent_timeout": 24,
     "l1_vlan_start": 100,
     "l1_vlan_end": 199,
+    # Per-tenant "Configure L1 Switches" gate (CS module setting): when "on",
+    # the Simulations nav exposes the L1 Switches (Virtual Switch Board) view,
+    # which connects/disconnects L1 switch ports and shows
+    # `show virtual-switchboard` via the tenant's nw spoke. Hub-side only —
+    # NOT pushed to the cs spoke (the VSB lives on the nw spoke).
+    "configure_l1_switches": "off",
     "reclone_schedule_enabled": "off",
     # Guest-agent watchdog group
     "guest_agent_watchdog_enabled": "on",
