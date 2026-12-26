@@ -62,6 +62,7 @@
         console: 'console',
         syslog: 'syslog',
         logging: 'syslog',
+        devportal: 'developer-portal',
         agent: 'generic-agent',
         'generic-agent': 'generic-agent',
     };

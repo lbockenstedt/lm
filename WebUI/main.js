@@ -466,7 +466,7 @@ for (const _cls of Object.keys(MODULE_CLASSES)) {
 const VIEW_LABEL = {
     llm: 'LLM',
     compliance: 'Compliance',
-    dashboard: 'Dashboard', setup: 'Setup', settings: 'System', logs: 'Logs', ldap: 'Directory', bugs: 'Bug Report', features: 'Feature Request', templates: 'Template Repo', budget: 'Budget',
+    dashboard: 'Dashboard', setup: 'Setup', settings: 'System', logs: 'Logs', ldap: 'Directory', bugs: 'Bug Report', features: 'Feature Request', templates: 'Template Repo', budget: 'Budget', devportal: 'Developer',
 };
 function updateHeaderModule() {
     const sep = document.getElementById('header-module-sep');
@@ -979,7 +979,7 @@ const pollManager = (() => {
 // granted its explicit right. Today only the Simulations (cs) module is gated
 // this way; other modules remain product-driven (visible when their spoke is
 // connected). Add a key here to gate another module the same way.
-const MODULE_RIGHT = { 'Simulations': 'cs', 'Network': 'nw', 'IPAM': 'ipam', 'Certificates': 'le', 'Console': 'console', 'Firewalls': 'firewall', 'NAC': 'nac', 'DNS': 'dns', 'HE.NET': 'henet', 'DHCP': 'dhcp', 'Hypervisors': 'pxmx', 'Directory': 'ldap', 'Reports': 'reports' };
+const MODULE_RIGHT = { 'Simulations': 'cs', 'Network': 'nw', 'IPAM': 'ipam', 'Certificates': 'le', 'Console': 'console', 'Firewalls': 'firewall', 'NAC': 'nac', 'DNS': 'dns', 'HE.NET': 'henet', 'DHCP': 'dhcp', 'Hypervisors': 'pxmx', 'Directory': 'ldap', 'Reports': 'reports', 'Developer': 'developer' };
 function canSeeModule(className) {
     const right = MODULE_RIGHT[className];
     if (!right) return true;              // no right defined → product-driven
@@ -2320,6 +2320,7 @@ const VIEW_SUBMENUS = {
     zabbix: ['Overview'],
     syslog: ['Search', 'Live Tail', 'Sources', 'Drop Rules', 'Collectors & Archive', 'Settings', 'Diagnostics'],
     budget: ['Requests', 'Catalog', 'Stock', 'Spend', 'APOC Tracker', 'Messages'],
+    devportal: ['Environments'],
 };
 
 // Diagnostics tabs are Global Admin only, except Syslog's: nobody has shell
@@ -4508,6 +4509,15 @@ function _rebuildMainNav(allSpokes, connections) {
             <div>${LM_BUDGET_ICON}</div>
             <span>Budget</span>
         </div>`;
+    // Developer Portal — hub-side dev-environment registry (routes/environments.py,
+    // /api/environments). Shown to a Global Admin or a user with the 'developer'
+    // right (canSeeModule); create/delete are Developer Only server-side.
+    // Git-branch icon.
+    const _devPortalNavHtml = () => `
+        <div onclick="setView('devportal')" id="nav-devportal" class="nav-item p-3 rounded-r-lg flex items-center gap-3 text-xs font-medium">
+            <div><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.25" stroke-width="1.8"></circle><circle cx="6" cy="18" r="2.25" stroke-width="1.8"></circle><circle cx="18" cy="6" r="2.25" stroke-width="1.8"></circle><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M18 8.25v.75a3 3 0 01-3 3H9a3 3 0 00-3 3v.75M6 8.25v7.5"></path></svg></div>
+            <span>Developer</span>
+        </div>`;
     // Credential Vault — hub-side per-tenant secret locker (routes/cred_vault.py,
     // /tenant/cred-vault/*). Reachable by a tenant-admin (own-tenant buckets) OR
     // a Global Admin (any tenant + the __admin__ infrastructure slot); the
@@ -4540,6 +4550,7 @@ function _rebuildMainNav(allSpokes, connections) {
         ${(isAdmin() || isTenantAdmin()) ? _osUpdatesNavHtml() : ''}
         ${(isAdmin() && window.__lmCertMonEnabled) ? _certMonNavHtml() : ''}
         ${(canSeeBudget() && window.__lmBudgetEnabled) ? _budgetNavHtml() : ''}
+        ${canSeeModule('Developer') ? _devPortalNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _credVaultNavHtml() : ''}
         ${isAdmin() ? _templateRepoNavHtml() : ''}
         ${(isAdmin() || isTenantAdmin()) ? _bugReportNavHtml() : ''}
@@ -4879,6 +4890,12 @@ async function setView(viewId) {
     if (viewId === 'budget' && !(canSeeBudget() && window.__lmBudgetEnabled)) {
         return;
     }
+    // Developer Portal — gated on the 'developer' right (canSeeModule); the
+    // server 403s every /api/environments route for the same tier, and
+    // create/delete are stricter still (Developer Only — routes/environments.py).
+    if (viewId === 'devportal' && !canSeeModule('Developer')) {
+        return;
+    }
     // Directory (LDAP) has no MODULE_CLASSES entry (standalone view), so gate its
     // deep-link explicitly on the `ldap` right (server enforces reads=ldap-right,
     // writes=admin).
@@ -5013,6 +5030,7 @@ const VIEW_LOADERS = {
     zabbix:   () => loadMonitoringData(),
     syslog:   (subMenu) => lmViews.syslog(document.getElementById('syslog-content'), subMenu),
     budget:   (subMenu) => lmViews.budget(document.getElementById('budget-content'), subMenu),
+    devportal: (subMenu) => lmViews.devPortal(document.getElementById('devportal-content'), subMenu),
     cs:       (subMenu) => loadCSData(subMenu, currentSubChild),
     setup:    (subMenu) => _renderSetupSection(subMenu),
     settings: (subMenu) => _renderSettingsSection(subMenu),
@@ -5514,6 +5532,9 @@ function _viewTemplate(viewId) {
 
         case 'budget':
             return `<div id="budget-content" class="space-y-4"></div>`;
+
+        case 'devportal':
+            return `<div id="devportal-content" class="space-y-4"></div>`;
 
         case 'security':
             return `<div class="space-y-4">
