@@ -54,6 +54,7 @@ class _FakeCV:
 
 
 def _load(ns_extra):
+    import access
     src = open(_CV_ROUTES).read()
     tree = ast.parse(src)
     ns = {
@@ -62,6 +63,9 @@ def _load(ns_extra):
         "JSONResponse": lambda content=None, headers=None: content,
         "logger": type("L", (), {"info": staticmethod(lambda *a, **k: None)})(),
         "_NO_STORE": {},
+        # _reachable consults access.tenant_is_shared for the shared-tenant
+        # bucket; conftest's _restore_tenant_caches keeps that cache clean.
+        "access": access,
     }
     ns.update(ns_extra)
     for node in ast.walk(tree):

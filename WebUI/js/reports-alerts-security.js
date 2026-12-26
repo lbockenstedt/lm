@@ -1471,7 +1471,11 @@ function _cvBucketLabel(b) {
     // admin scope, which is exactly how credentials end up in a dead end.
     if (b.is_orphan) return `${b.bucket} (orphaned — no matching tenant)`;
     // Prefer the server-provided friendly tenant name; fall back to the id.
-    return b.name && b.name !== b.bucket ? `${b.name} (${b.bucket})` : b.bucket;
+    const label = b.name && b.name !== b.bucket ? `${b.name} (${b.bucket})` : b.bucket;
+    // The shared tenant's bucket holds fleet-visible infrastructure
+    // credentials — mark it so it reads as intentional, not as a stray
+    // bucket from another tenant.
+    return b.is_shared ? `${label} — shared tenant` : label;
 }
 
 function _cvRenderShell() {
@@ -1483,7 +1487,7 @@ function _cvRenderShell() {
         // NOT a Global Admin (a tenant-admin with no tenant buckets). Explain
         // the role scoping instead of showing a dead-end.
         const help = `<p class="text-sm text-slate-600">No credential buckets are reachable for your account.</p>
-               <p class="text-xs text-slate-500">The Credential Vault is scoped by role: a <b>tenant-admin</b> can only access buckets for tenants assigned to their account, and a <b>Global Admin</b> additionally gets a shared admin slot. Your account currently has no reachable tenant buckets — ask a Global Admin to assign your user to a tenant, or to grant Global Admin rights.</p>`;
+               <p class="text-xs text-slate-500">The Credential Vault is scoped by role: a <b>tenant-admin</b> can only access buckets for tenants assigned to their account (plus the shared tenant's bucket, whose infrastructure is fleet-visible), and a <b>Global Admin</b> additionally gets a shared admin slot. Your account currently has no reachable tenant buckets — ask a Global Admin to assign your user to a tenant, or to grant Global Admin rights.</p>`;
         host.innerHTML = `<div class="hpe-card rounded-lg p-5 shadow-sm space-y-2">${help}</div>`;
         return;
     }

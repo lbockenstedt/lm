@@ -27,6 +27,7 @@ class _FakeHub:
         self._cfg = {"enabled": True, "interval_hours": 6.0}
         self._snapshot = {"nodes": [], "totals": {}}
         self.checked = []
+        self._clear_maint = None  # a canned clear-maintenance reply, for the 409 test
 
     def osu_autocheck_config(self):
         return dict(self._cfg)
@@ -114,6 +115,12 @@ class _FakeHub:
     async def osu_reboot_node(self, key, actor=""):
         self.rebooted = key
         return {"status": "SUCCESS", "message": "reboot scheduled in 1 minute"}
+
+    async def osu_clear_maintenance(self, key, actor=""):
+        self.cleared = (key, actor)
+        if self._clear_maint is not None:
+            return self._clear_maint
+        return {"status": "SUCCESS", "message": "maintenance mode cleared"}
 
 
 def _client(is_admin=True, tenant_admin=False):
@@ -204,6 +211,40 @@ def test_reboot_requires_node_and_admin():
     assert r.status_code == 200 and hub.rebooted == "hub:hub"
     c, _ = _client(is_admin=False)
     assert c.post("/api/os-updates/reboot", json={"node": "hub:hub"}).status_code == 403
+
+
+def test_clear_maintenance_is_global_admin_only():
+    """Clearing a node's maintenance mode is an HA operation: Global Admin only —
+    a plain user and a Tenant Admin are both refused before the hub is touched."""
+    c, hub = _client()
+    r = c.post("/api/os-updates/clear-maintenance", json={"node": "agent:pve1"})
+    assert r.status_code == 200 and r.json()["status"] == "SUCCESS"
+    assert hub.cleared == ("agent:pve1", "ta")
+    c, hub = _client(is_admin=False)
+    assert c.post("/api/os-updates/clear-maintenance",
+                  json={"node": "agent:pve1"}).status_code == 403
+    assert not hasattr(hub, "cleared")
+    c, hub = _client(is_admin=False, tenant_admin=True)
+    assert c.post("/api/os-updates/clear-maintenance",
+                  json={"node": "spoke:mine"}).status_code == 403
+    assert not hasattr(hub, "cleared")
+
+
+def test_clear_maintenance_requires_a_node_key():
+    c, hub = _client()
+    assert c.post("/api/os-updates/clear-maintenance", json={}).status_code == 400
+    assert c.post("/api/os-updates/clear-maintenance", json={"node": 7}).status_code == 400
+    assert c.post("/api/os-updates/clear-maintenance").status_code == 400
+    assert not hasattr(hub, "cleared")
+
+
+def test_clear_maintenance_refusal_is_409():
+    """A refusal (a run in progress, an unverified disable) comes back as a 409
+    carrying the hub's message for the toast."""
+    c, hub = _client()
+    hub._clear_maint = {"status": "ERROR", "message": "an update run is in progress"}
+    r = c.post("/api/os-updates/clear-maintenance", json={"node": "agent:pve1"})
+    assert r.status_code == 409 and r.json()["detail"] == "an update run is in progress"
 
 
 def test_autopatch_per_node_roundtrip():
