@@ -2311,11 +2311,11 @@ const VIEW_SUBMENUS = {
     pxmx: ['Overview', 'Virtual Machines', 'Diagnostics', 'Settings'],
     ldap: ['Users', 'Groups', 'Entra', 'AD'],
     cppm: ['NAC Status', 'Access Tracker', 'My Devices', 'Unknown Devices', 'My Users'],
-    cs: ['Dashboard', 'Clients', 'Central', 'Central On-Prem', 'Mist', 'VM Server', 'Config', 'Setup', 'Spoke Management', 'Assistant'],
+    cs: ['Dashboard', 'Clients', 'Central', 'Central On-Prem', 'Mist', 'VM Server', 'Config', 'Setup', 'Spoke Management', 'L1 Switches', 'Assistant'],
     netbox: ['Overview', 'Devices', 'Racks', 'Rack Placement', 'Prefixes', 'IP Addresses'],
     dns: ['Overview', 'Records', 'Forwarders', 'Overrides', 'External DNS', 'Diagnostics'],
     dhcp: ['Overview', 'Subnets', 'Leases', 'Reservations', 'Diagnostics'],
-    nw: ['Overview', 'Gateways', 'Switches', 'Firewalls', 'IPMI', 'Other', 'Topology', 'Scan'],
+    nw: ['Overview', 'Gateways', 'Switches', 'L1 Switches', 'Firewalls', 'IPMI', 'Other', 'Topology', 'Scan'],
     truenas: ['Overview', 'Appliances', 'Pools', 'Datasets', 'Shares', 'Disks', 'Alerts', 'Capacity'],
     zabbix: ['Overview'],
     syslog: ['Search', 'Live Tail', 'Sources', 'Drop Rules', 'Collectors & Archive', 'Settings', 'Diagnostics'],
@@ -2435,6 +2435,51 @@ function logsSubmenu() {
         const product = LOG_MODULE_PRODUCT[m];
         return !product || products.has(product);
     });
+}
+
+// Per-tenant "Configure L1 Switches" gate for the CS module's L1 Switches
+// (Virtual Switch Board) submenu. _lmCsL1Enabled mirrors the hub flag
+// (GET /sim/api/<tenant>/l1-config); renderTopNav hides the submenu while it
+// is off and the /vsb/* routes 403 regardless — this flag is the nav-side
+// half of that gate. Refreshed from updateStatus (throttled), from setTenant
+// (forced, before the re-render), and after the Setup toggle saves.
+let _lmCsL1Enabled = false;
+let _lmCsL1At = 0;
+
+// Fetch the active tenant's gate and rebuild the sub-nav when it flips.
+// `quiet` skips the nav rebuild/bounce for callers that re-render themselves
+// (setTenant). Never rejects — a transient failure simply retries next poll.
+async function _refreshCsL1Flag(force = false, quiet = false) {
+    // Throttle: at most one fetch per 60s unless forced.
+    const now = Date.now();
+    if (!force && now - _lmCsL1At < 60000) return;
+    _lmCsL1At = now;
+    try {
+        const t = encodeURIComponent(currentTenant);
+        const r = await fetch('/sim/api/' + t + '/l1-config?tenant_id=' + t,
+            { credentials: 'same-origin' });
+        if (!r.ok) return;
+        const d = await r.json();
+        const on = !!(d && d.configure_l1_switches);
+        if (on !== _lmCsL1Enabled) {
+            _lmCsL1Enabled = on;
+            // Only the CS sub-nav strip changes; rebuild it when the flag flips.
+            if (!quiet && currentView === 'cs') {
+                renderTopNav('cs');
+                if (!on && currentSubView === 'L1 Switches') {
+                    // The user was on the gated tab when it disappeared — move them.
+                    setSubView('Dashboard');
+                } else {
+                    // renderTopNav highlights tab 0; restore the active tab
+                    // without re-dispatching the loader (same toggle setSubView
+                    // does, minus the fetch).
+                    document.querySelectorAll('#top-nav .sub-nav-item').forEach(el => {
+                        el.classList.toggle('active', el.dataset.submenu === currentSubView);
+                    });
+                }
+            }
+        }
+    } catch (e) { /* transient — next poll retries */ }
 }
 
 async function loadFirewalls() {
@@ -2810,6 +2855,14 @@ async function setTenant(tenant) {
             // page unlocked, under the new tenant's name. Fall back to
             // setView() only if the recorded sub-view isn't valid for the
             // current view (e.g. view changed mid-flight).
+            // The CS "L1 Switches" (VSB) submenu is gated per tenant — refresh
+            // the flag for the NEW tenant (quiet: the re-render below owns the
+            // nav) and step off the gated tab if the new tenant lacks it, so a
+            // tenant switch never lands on a hidden tab.
+            await _refreshCsL1Flag(true, true);
+            if (currentView === 'cs' && !_lmCsL1Enabled && currentSubView === 'L1 Switches') {
+                currentSubView = 'Dashboard';
+            }
             const subs = VIEW_SUBMENUS[currentView] || [];
             if (subs.includes(currentSubView) && VIEW_LOADERS[currentView]) {
                 renderTopNav(currentView);
@@ -3837,6 +3890,7 @@ async function updateStatus() {
         _rebuildMainNav(allSpokes, connections);
         _refreshCertMonFlag();
         _refreshBudgetFlag();
+        _refreshCsL1Flag();
         await _renderDashboardLists(allSpokes, approvedSpokes, connections);
     } catch (err) {
         console.error('Status update error:', err);
@@ -5091,6 +5145,11 @@ function renderTopNav(viewId) {
         // their own NW spoke(s) and set a recurring scan schedule + poll
         // jitter/caps — admin & tenant-admin only (writes tenant config).
         if (m === 'Scan' && currentView === 'nw' && !(isAdmin() || isTenantAdmin())) return false;
+        // The CS "L1 Switches" (Virtual Switch Board) submenu is exposed only
+        // while the active tenant's per-tenant "Configure L1 Switches" gate is
+        // on (_refreshCsL1Flag keeps _lmCsL1Enabled in step with the hub; the
+        // /vsb/* routes 403 regardless, so this is the nav-side half only).
+        if (viewId === 'cs' && m === 'L1 Switches' && !_lmCsL1Enabled) return false;
         // The External DNS subtab (under DNS) now has real per-tenant records
         // (each carries an explicit tenant_id) — visible to anyone with the
         // 'dns' right (DNS is "all things DNS", internal + external) OR the

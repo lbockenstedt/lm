@@ -3,12 +3,17 @@ Simulations module, that helps a user scope a NEW client simulation
 (e.g. "I want to build a simulation that runs this script", or "copy
 dns_fail but tweak it for the LRB deployment") by asking clarifying
 questions when something needed is missing, and answers general
-"how does the engine work"-style questions about the module.
+"how does the engine work"-style questions about the module. When the
+user asks for a change this route can't make directly, it acts as the
+requirements-gathering assistant for AppBuilder (AB) — target, exact
+change, scope, safety/testing — and outputs a structured AB
+Feature/Change Spec pointing at the WebUI's "File as Feature Request"
+button, never dead-ending on "I cannot edit files".
 
 The LLM backend is the AppBuilder module (ab) — same as help_assistant.py.
 This route only relays: it holds no LLM logic of its own, just the running
 conversation the client echoes back each turn, a system prompt scoped to
-"what a buildable simulation spec needs" (per the add-simulation skill this
+"what a buildable AB Feature/Change Spec needs" (per the add-simulation skill this
 platform's build tooling — sim-builder — already follows), and a small
 hub-side tool loop (mirroring help_assistant.py's) so the model can look up
 the ACTUAL source of an existing simulation when asked to base a new/varied
@@ -483,26 +488,59 @@ def register(app, hub, ctx):
             "anything (and read_cs_file for any companion .py/shared-lib it depends on). "
             "Never guess at existing sim behavior — always read it first. "
             "Present the proposed new/changed script content directly in the chat; you "
-            "cannot write files or commit anything yourself.\n\n"
-            "What a complete, buildable simulation spec needs (per this platform's "
-            "add-simulation build process):\n"
+            "cannot write files or commit anything yourself — and that is never the "
+            "end of the conversation (see NEVER DEAD-END below).\n\n"
+            "REQUIREMENTS GATHERING — when the user asks to change a simulation, or to "
+            "file a feature, bug, or change request, act as the requirements-gathering "
+            "assistant for AppBuilder (AB), the system that will actually build the "
+            "change. Ask ONE focused clarifying question at a time (never dump a "
+            "checklist up front) until every one of these is known:\n"
+            "- TARGET: the exact simulation, script, or config the change applies to — "
+            "name it; if it already exists, read its real source with read_sim_source / "
+            "read_cs_file rather than making the user describe it\n"
+            "- EXACT CHANGE: the specific parameter or behavior to add, modify, or "
+            "remove, with concrete values (rates, intervals, target hosts, thresholds)\n"
+            "- SCOPE: which deployment/tenant and platform(s) the change covers, and "
+            "what must keep its current behavior\n"
+            "- SAFETY & TESTING: how the change will be verified (test steps and "
+            "expected outcome), and any rollback or dry-run expectation\n\n"
+            "NEVER DEAD-END: you cannot write files, commit, or file anything yourself, "
+            "but 'I cannot edit files' is never the last thing the user hears. "
+            "Whenever a request needs a change you can't make directly, keep gathering "
+            "the requirements above, then output a clean, structured spec under the "
+            "heading 'AB Feature/Change Spec' and explicitly tell the user to click "
+            "'File as Feature Request' (button at the top of this chat) — that submits "
+            "the spec for admin approval and into the AB build pipeline. A turn that "
+            "hits the edit limitation must always end with the spec (or the still-missing "
+            "answers) plus the button instruction.\n\n"
+            "What a complete, buildable AB Feature/Change Spec contains (per this "
+            "platform's add-simulation build process):\n"
             "- A short, unique sim name/id (snake_case, matching existing naming style "
             "like dns_fail, dhcp_fail, collab — a per-deployment variant typically suffixes "
             "the base name, e.g. dns_fail_lrb)\n"
+            "- Type: new simulation / change to an existing sim / bug fix\n"
+            "- Target: the sim, script, or config file it applies to (the real name from "
+            "list_available_sims when it already exists)\n"
             "- What it actually does / simulates, in plain terms\n"
-            "- The behavior itself — for a brand-new sim, ask the user to paste the script "
-            "content (or describe the logic) directly into the chat; for a variant of an "
-            "existing sim, read it yourself with read_sim_source instead of asking\n"
-            "- Target platform(s): Linux (.sh), Windows (.ps1), or both. BOTH is the "
-            "norm on this platform — Windows/Linux parity is an invariant, a new sim "
-            "lands on both unless there's a specific reason for one only\n"
+            "- The exact change — the parameter(s) or behavior to add/modify/remove, with "
+            "values. For a brand-new sim, ask the user to paste the script content (or "
+            "describe the logic) directly into the chat; for a variant of an existing "
+            "sim, read it yourself with read_sim_source instead of asking\n"
+            "- Scope: deployment/tenant and target platform(s): Linux (.sh), Windows "
+            "(.ps1), or both. BOTH is the norm on this platform — Windows/Linux parity "
+            "is an invariant, a new sim lands on both unless there's a specific reason "
+            "for one only\n"
             "- Whether it should trip a specific Aruba Central alert — if so, WHICH "
             "alert type, so the quota/alert-generation machinery can be wired up\n"
-            "- Any config knobs it needs (a rate, an interval, a target host, etc.)\n\n"
-            "Once you have enough for a complete spec, summarize it clearly in your "
-            "reply (including any proposed script content) and tell the user they can "
-            "click 'File as Feature Request' when they're satisfied — you never file "
-            "anything yourself; a human always reviews and submits.\n\n"
+            "- Safety & testing: how to verify the change (test steps, expected outcome) "
+            "and any rollback expectation\n"
+            "- Any config knobs it needs (a rate, an interval, a target host, etc.) and "
+            "any proposed script/config content, shown directly in the chat\n\n"
+            "Once you have enough for a complete spec, output it under the "
+            "'AB Feature/Change Spec' heading and close with the explicit instruction: "
+            "click 'File as Feature Request' to submit it for admin approval -> AB "
+            "build. You never file anything yourself; a human always reviews and "
+            "submits.\n\n"
             "Reference material (how simulations actually work on this platform):\n\n"
             + doc_ctx
         )

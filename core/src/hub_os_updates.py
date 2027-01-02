@@ -1917,6 +1917,71 @@ class HubOsUpdatesMixin:
             self._osu_supersede_reboot_problem(node_key)
         return res
 
+    async def osu_clear_maintenance(self, node_key: str, actor: str = "") -> Dict[str, Any]:
+        """Take ONE Proxmox node out of HA maintenance mode by hand — the "Clear
+        Maintenance" button. The disable is the one verified policy every path that
+        hands a node back uses (``_osu_leave_maintenance``): the agent SDK keeps its
+        maintenance intent (``maintenance_intent_pending``) set until a verified
+        disable, so this settles a "maintenance change pending" and a run that left
+        the node drained. Refused during a run — its maintenance steps own the node
+        until it ends."""
+        # Refuse during a run: its own enable/drain/reboot steps own the node, and a
+        # disable could race them.
+        run = self._osu_state().get("run")
+        if run and run.get("status") == "running":
+            return {"status": "ERROR", "message": "an update run is in progress — "
+                                                  "clear maintenance after it finishes"}
+        # Find the node.
+        n = next((x for x in self.osu_snapshot()["nodes"]
+                  if f"{x['kind']}:{x['id']}" == node_key), None)
+        if n is None:
+            return {"status": "ERROR", "message": f"{node_key}: not connected"}
+        # Only a Proxmox node has a maintenance mode to clear.
+        if not _is_pve_host(n):
+            return {"status": "ERROR", "message": f"{n['label']}: not a Proxmox node"}
+        # LM is changing one of the cluster's nodes: drop its readiness evidence so
+        # the badge re-reads instead of showing the pre-clear state (same as the
+        # Hypervisors → Nodes maintenance switch), before and after — a failed or
+        # timed-out request may still have changed the node.
+        self.osu_cluster_safety_changed(n.get("spoke_id"),
+                                        (n.get("pve_cluster") or {}).get("name"))
+        # The one verified-disable policy that hands a node back.
+        cleared, text = await self._osu_leave_maintenance(n)
+        self.osu_cluster_safety_changed(n.get("spoke_id"),
+                                        (n.get("pve_cluster") or {}).get("name"))
+        if not cleared:
+            logger.error("OS-UPDATE: %s clear maintenance by %s NOT cleared: %s",
+                         node_key, actor or "?", text)
+            return {"status": "ERROR", "message": text}
+        # A verified clear settles the last run's "left in maintenance" mark: the
+        # node is verified out of maintenance now.
+        self._osu_settle_drained_mark(node_key, n)
+        logger.warning("OS-UPDATE: CLEAR MAINTENANCE %s by %s — %s",
+                       node_key, actor or "?", text)
+        return {"status": "SUCCESS", "message": text}
+
+    def _osu_settle_drained_mark(self, node_key: str, n: Dict[str, Any]) -> None:
+        """A verified maintenance clear by hand settles the last run's "left in
+        maintenance" mark on that node: it is verified out of maintenance now. Keep
+        the old failure text (``previous_auto_reboot``) and say what is still open —
+        a reboot, if the last check said one is required. Same wording the fresh-check
+        reconciliation (``_osu_reconcile_drained``) uses, so the page reads the same
+        either way."""
+        run = self._osu_state().get("run") or {}
+        item = next((i for i in run.get("items", []) if i.get("key") == node_key), None)
+        if not item or item.get("reboot_state") != _REBOOT_DRAINED:
+            return
+        item["previous_auto_reboot"] = item.get("auto_reboot", "")
+        if n.get("reboot_required"):
+            item["auto_reboot"] = "maintenance verified clear; reboot still required"
+            item["reboot_state"] = _REBOOT_NOT_STARTED
+        else:
+            item["auto_reboot"] = "maintenance verified clear; no reboot currently required"
+            item["reboot_state"] = _REBOOT_MAINT_CLEARED
+        item["maintenance_verified_at"] = time.time()
+        self._osu_save()
+        logger.info("OS-UPDATE: %s maintenance verified clear by hand", node_key)
+
     async def osu_standalone_doubt(self, n: Dict[str, Any]) -> str:
         """Why a Proxmox host can't be treated as standalone right now, or "" when its agent
         just reported that it has no cluster. The stored classification can be a day old, and a

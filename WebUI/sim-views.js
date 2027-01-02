@@ -290,6 +290,12 @@ const SIM_ROUTES = {
     csRefreshAutoProvStatus:     { m: 'GET',    p: '/{tenant}/usb-provisioning-status',          api: 'cs_usb_provisioning_status' },
     csUsbVidpid:                 { m: 'POST',   p: '/{tenant}/usb-vidpids',                      api: 'cs_usb_vidpids' },
 
+    // ── L1 Switches (Virtual Switch Board gate + toggle; the /vsb/* relay
+    // routes are called by js/views/l1-switches.js with plain fetch, not
+    // csFetch, so they are not listed here) ──
+    csL1SwitchesCard:            { m: 'GET',    p: '/{tenant}/l1-config',                        api: 'cs_get_l1_config' },
+    csSaveL1Config:              { m: 'POST',   p: '/{tenant}/toggle-l1-config',                 api: 'cs_toggle_l1_config' },
+
     // ── Fleet (reclone / auto-provision toggle / update-all) ──
     csFleetReclone:              { m: 'POST',   p: '/{tenant}/fleet-reclone',                    api: 'cs_fleet_reclone' },
     csFleetRecloneStop:          { m: 'POST',   p: '/{tenant}/fleet-reclone-stop',               api: 'cs_fleet_reclone_stop' },
@@ -801,6 +807,7 @@ async function loadCSData(subMenu, child, force) {
                 case 'Setup':       await csRenderSetup(force); break;
                 case 'VM Server':   await csRenderVmServer(force); break;
                 case 'Spoke Management': await csRenderSpokeManagement(force); break;
+                case 'L1 Switches': await csRenderL1Switches(force); break;
                 case 'Assistant':   await csRenderAssistant(force); break;
                 default:            csSet(csEmpty('Unknown Simulations view.'));
             }
@@ -834,6 +841,20 @@ function csChildPlaceholder(primary, child) {
 window.loadCSData = loadCSData;
 window.connectCSWebSocket = connectCSWebSocket;
 window.disconnectCSWebSocket = disconnectCSWebSocket;
+
+// L1 Switches (Virtual Switch Board) primary — the view itself is an ES
+// module (js/views/l1-switches.js, registered as lmViews.l1switches); this
+// dispatcher hands it the #cs-content pane. The submenu is only exposed while
+// the tenant's "Configure L1 Switches" gate is on (main.js _refreshCsL1Flag),
+// and the module re-checks the gate on render, so a stale page shows a
+// pointer card instead of acting on the VSB.
+async function csRenderL1Switches(force) {
+    if (typeof lmViews !== 'undefined' && typeof lmViews.l1switches === 'function') {
+        await lmViews.l1switches(csEl('cs-content'));
+    } else {
+        csSet(csEmpty('The L1 Switches view did not load.', 'js/views/l1-switches.js is not registered — reload the page.'));
+    }
+}
 
 /* ===========================================================================
  * 1. Simulations — checks / hardware / client-count
@@ -7798,7 +7819,60 @@ async function csRenderSetup() {
     csSetToolbar('');
     let modesCard = '';
     try { modesCard = await csProcessingModesCard(); } catch (e) { console.error('csRenderSetup: processing-modes card load failed', e); modesCard = `<div class="hpe-card rounded-lg p-5 shadow-sm">${csErrorBox('Processing Modes', e).replace('py-10', 'py-6')}</div>`; }
-    csSet(`<div class="space-y-4">${modesCard}</div>`);
+    let l1Card = '';
+    try { l1Card = await csL1SwitchesCard(); } catch (e) { console.error('csRenderSetup: L1 switches card load failed', e); l1Card = `<div class="hpe-card rounded-lg p-5 shadow-sm">${csErrorBox('L1 Switches', e).replace('py-10', 'py-6')}</div>`; }
+    csSet(`<div class="space-y-4">${modesCard}${l1Card}</div>`);
+    // Wire the L1 toggle after render — the ratchet forbids new inline on*=
+    // handlers, so addEventListener on the fresh node is the wired shape.
+    _csWireL1Toggle();
+}
+
+// CS → Setup: the per-tenant "Configure L1 Switches" gate. When on, the
+// Simulations nav exposes the L1 Switches (Virtual Switch Board) submenu for
+// this tenant. The flag lives in the tenant's hub-config and is hub-side only
+// (never pushed to the cs spoke — the VSB runs on the nw spoke), so saving it
+// is a plain toggle POST, not a config push.
+async function csL1SwitchesCard() {
+    const data = await csFetch('/' + csTenant() + '/l1-config');
+    const on = !!(data && data.configure_l1_switches);
+    return `<div class="hpe-card rounded-lg p-5 shadow-sm">
+      <h3 class="text-sm font-bold text-slate-500 mb-2">L1 Switches ${helpIcon('cs', null, 'Simulations help')}</h3>
+      <p class="text-xs text-slate-500 mb-3">Exposes the <b>L1 Switches</b> tab for this tenant: connect or disconnect 2+ switch ports on the tenant's L1 switches (Virtual Switch Board — SVLANs from 1, an optional tap port, OOBM management, no ISL) and view <code>show virtual-switchboard</code> status through the tenant's Network Devices (nw) spoke.</p>
+      <label class="flex items-center gap-2 text-sm text-slate-600 cursor-pointer" title="Show the L1 Switches (Virtual Switch Board) tab for this tenant">
+        <input id="cs-l1-toggle" type="checkbox" ${on ? 'checked' : ''}>
+        Configure L1 Switches
+      </label>
+    </div>`;
+}
+
+// Wire the toggle after the card renders (idempotent across re-renders via the
+// dataset flag; the save handler lives in csSaveL1Config below).
+function _csWireL1Toggle() {
+    const cb = csEl('cs-l1-toggle');
+    if (!cb || cb.dataset.lmL1Wired) return;
+    cb.dataset.lmL1Wired = '1';
+    cb.addEventListener('change', () => { csSaveL1Config(cb); });
+}
+
+// Save the gate (POST toggle-l1-config), revert the checkbox on failure, and
+// nudge the nav-side flag (main.js _refreshCsL1Flag) so the L1 Switches tab
+// appears/disappears without a reload.
+async function csSaveL1Config(cb) {
+    const want = !!cb.checked;
+    cb.disabled = true;
+    try {
+        await csFetch('/' + csTenant() + '/toggle-l1-config', { method: 'POST', body: JSON.stringify({ enabled: want }) });
+        showToast(want ? 'L1 Switches enabled — the tab is now in the Simulations nav.' : 'L1 Switches disabled.', 'success');
+        // Refresh the nav flag so the submenu follows the save (forced: the
+        // server value just changed; not quiet: this caller owns no re-render).
+        if (typeof _refreshCsL1Flag === 'function') _refreshCsL1Flag(true);
+    } catch (e) {
+        console.error('csSaveL1Config: save failed', e);
+        cb.checked = !want;   // revert — the save did not apply
+        showToast(e.message || 'Could not save the L1 Switches setting.', 'error');
+    } finally {
+        cb.disabled = false;
+    }
 }
 
 async function csProcessingModesCard() {

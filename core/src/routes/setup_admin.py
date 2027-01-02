@@ -11,8 +11,12 @@ from update_pipeline import _version_behind
 from spoke_alert_sync import direct_module_ids as _direct_module_ids
 # GitHub helpers that turn recently merged PRs/commits into "What's New" items.
 from whats_new_prs import (
-    _WHATS_NEW_REPOS, fetch_recent_merged_prs, merged_prs_to_items, recent_commit_items,
+    _WHATS_NEW_REPOS, fetch_recent_merged_prs, merged_prs_to_items, pr_source_failed,
+    recent_commit_items,
 )
+# Disk cache for the merged payload (whats_new.json under the state data dir):
+# the route serves it instantly instead of re-reading GitHub + git per load.
+import whats_new_cache
 
 # Parses YAML front matter in docs.
 from . import frontmatter
@@ -91,6 +95,69 @@ def _dedupe_and_cap(items: list, limit: int = _WHATS_NEW_LIMIT) -> list:
     # Newest first, capped at the limit.
     deduped.sort(key=lambda x: x.get("fixed_at") or 0, reverse=True)
     return deduped[:limit]
+
+
+async def build_whats_new_payload(hub):
+    """Merge the THREE independent "What's New" sources into the popover payload.
+
+    Sources (see the whats_new() route for the full rationale):
+    1. bug-store reports AppBuilder built & closed (``_committed_features``);
+    2. this hub's own recently-merged GitHub PRs (``whats_new_prs``);
+    3. the commits on this hub's own checkout (``recent_commit_items``).
+
+    Returns ``(payload, pr_ok)`` — ``payload`` is ``{"features": [...]}``
+    (merged, deduped by normalized summary, newest-first, capped) and
+    ``pr_ok`` is False when the GitHub PR source FAILED (exception, or the
+    repo's latest fetch ended in the negative cache). Callers persisting the
+    payload to disk (``whats_new_cache``) must then leave any previous good
+    cache file in place rather than freeze an outage-empty list for a full
+    TTL. The payload itself is always returned (fail-soft: a source failure
+    can only shrink it)."""
+    # Source 1: fixed reports from the bug store.
+    bug_items = _committed_features(hub._list_bug_reports())
+    # Source 2: merged PRs; any failure leaves this list empty.
+    pr_items = []
+    # Whether the PR source is trustworthy for persistence (see docstring).
+    pr_ok = True
+    try:
+        # Repos to read from settings (default list), as (owner, name) pairs.
+        gc = hub.state.system_state.get("global_config", {}) or {}
+        repos = gc.get("whats_new_repos") or list(_WHATS_NEW_REPOS)
+        slugs = [(o, n) for o, _, n in (str(r or "").partition("/") for r in repos) if o and n]
+        if slugs:
+            # Fetch all repos in parallel; a failing repo is logged and skipped.
+            fetched = await asyncio.gather(
+                *(fetch_recent_merged_prs(o, n, within_days=_WHATS_NEW_DAYS) for o, n in slugs),
+                return_exceptions=True,
+            )
+            prs = []
+            for result in fetched:
+                if isinstance(result, Exception):
+                    logger.warning("whats-new: PR fetch failed: %s", result)
+                    pr_ok = False
+                    continue
+                prs.extend(result)
+            # Turn PRs into popover items.
+            pr_items = merged_prs_to_items(prs, within_days=_WHATS_NEW_DAYS)
+            # A repo whose latest fetch ended in the negative cache returned a
+            # degraded [] (outage), not a genuine "no recent PRs" — flag it so
+            # the disk cache is not overwritten with the outage-empty merge.
+            if not pr_ok or any(pr_source_failed(o, n, _WHATS_NEW_DAYS) for o, n in slugs):
+                pr_ok = False
+    except Exception as e:  # noqa: BLE001 — PR source must never break the popover
+        logger.warning("whats-new: PR source failed: %s", e)
+        pr_items = []
+        pr_ok = False
+    # Source 3: recent commits on this hub's checkout, read off the event loop.
+    commit_items = []
+    try:
+        commit_items = await asyncio.to_thread(
+            recent_commit_items, _WHATS_NEW_DAYS,
+            repo_url=f"https://github.com/{_WHATS_NEW_REPOS[0]}")
+    except Exception as e:  # noqa: BLE001 — never break the popover
+        logger.warning("whats-new: commit source failed: %s", e)
+    # Merge, dedupe and cap the three sources.
+    return {"features": _dedupe_and_cap(bug_items + pr_items + commit_items)}, pr_ok
 
 # ── /setup/diagnostics cache (stale-while-revalidate) ───────────────────────
 # The Diagnostics card + the Spokes & Agents page poll /setup/diagnostics on
@@ -1333,44 +1400,28 @@ def register(app, hub, ctx):
         _list_bug_reports is an in-memory read, so no to_thread; the PR fetch
         is wrapped so a GitHub outage never turns this into a 500 — it just
         falls back to the bug-store-only result.
+
+        The merged payload is ALSO persisted to ``<data_dir>/whats_new.json``
+        (whats_new_cache) and served from there while fresh, so a page load
+        never re-reads GitHub + git: the file survives restarts (every update
+        refreshes it — see update_pipeline.perform_update — and boot warms it
+        on first miss), making the popover instantaneous after a restart too.
         """
         hub = app.state.hub
-        # Source 1: fixed reports from the bug store.
-        bug_items = _committed_features(hub._list_bug_reports())
-        # Source 2: merged PRs; any failure leaves this list empty.
-        pr_items = []
-        try:
-            # Repos to read from settings (default list), as (owner, name) pairs.
-            gc = hub.state.system_state.get("global_config", {}) or {}
-            repos = gc.get("whats_new_repos") or list(_WHATS_NEW_REPOS)
-            slugs = [(o, n) for o, _, n in (str(r or "").partition("/") for r in repos) if o and n]
-            if slugs:
-                # Fetch all repos in parallel; a failing repo is logged and skipped.
-                fetched = await asyncio.gather(
-                    *(fetch_recent_merged_prs(o, n, within_days=_WHATS_NEW_DAYS) for o, n in slugs),
-                    return_exceptions=True,
-                )
-                prs = []
-                for result in fetched:
-                    if isinstance(result, Exception):
-                        logger.warning("whats-new: PR fetch failed: %s", result)
-                        continue
-                    prs.extend(result)
-                # Turn PRs into popover items.
-                pr_items = merged_prs_to_items(prs, within_days=_WHATS_NEW_DAYS)
-        except Exception as e:  # noqa: BLE001 — PR source must never break the popover
-            logger.warning("whats-new: PR source failed: %s", e)
-            pr_items = []
-        # Source 3: recent commits on this hub's checkout, read off the event loop.
-        commit_items = []
-        try:
-            commit_items = await asyncio.to_thread(
-                recent_commit_items, _WHATS_NEW_DAYS,
-                repo_url=f"https://github.com/{_WHATS_NEW_REPOS[0]}")
-        except Exception as e:  # noqa: BLE001 — never break the popover
-            logger.warning("whats-new: commit source failed: %s", e)
-        # Merge, dedupe and cap the three sources.
-        return {"features": _dedupe_and_cap(bug_items + pr_items + commit_items)}
+        # State data directory holding the disk cache ("" -> always miss).
+        data_dir = getattr(hub.state, "data_dir", "") or ""
+        # Instant path: a fresh cache file — no GitHub, no git, no to_thread.
+        cached = whats_new_cache.load_cache(data_dir)
+        if cached is not None and whats_new_cache.is_fresh(cached):
+            return {"features": cached.get("features") or []}
+        # Miss/stale: build live from the three sources (build_whats_new_payload)
+        # and persist the result. First miss writes the file; a degraded PR
+        # source (pr_ok False — GitHub outage) leaves any previous good file
+        # untouched so the popover recovers as soon as GitHub does.
+        payload, pr_ok = await build_whats_new_payload(hub)
+        if pr_ok:
+            whats_new_cache.save_cache(data_dir, payload.get("features") or [])
+        return payload
 
     # Bug Reports log view (admin-only, like the rest of /setup/): lists filed
     # reports and serves the full artifacts (console/HTML/screenshot) for an

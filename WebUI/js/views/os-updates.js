@@ -39,6 +39,7 @@ const _osuActions = {
     pickState: el => osuPick('state', el.dataset.pick),
     togglePkg: el => osuTogglePkg(el.dataset.node, el.dataset.pkg, el.checked),
     reboot: el => osuReboot(el.dataset.node),
+    clearMaintenance: el => osuClearMaintenance(el.dataset.node),
     fixAccess: el => osuFixAccess(el.dataset.node),
     toggleAutoPatch: el => osuToggleAutoPatch(el.dataset.node, el.checked, el),
     toggleAutoReboot: el => osuToggleAutoReboot(el.dataset.node, el.checked, el),
@@ -679,6 +680,20 @@ async function osuReboot(key) {
     } catch (e) { showToast('Reboot failed: ' + (e.message || e), 'error'); }
 }
 
+// Take one Proxmox node out of HA maintenance mode after a confirm. The hub's
+// verified disable is the one policy that hands a node back, and it settles the
+// node's pending maintenance change (its intent flag) with it. It never reboots.
+async function osuClearMaintenance(key) {
+    const n = _osuNode(key);
+    if (!n) return;
+    if (!confirm(`Take ${n.label} out of HA maintenance mode?\n\nThe hub verifies the disable and clears the node's pending maintenance change. It does not reboot the node.`)) return;
+    try {
+        const r = await apiJson('/api/os-updates/clear-maintenance', { method: 'POST', body: JSON.stringify({ node: key }) });
+        showToast(`${n.label}: ${r.message || 'maintenance mode cleared'}`, 'success');
+        osuLoad();
+    } catch (e) { showToast('Clear maintenance failed: ' + (e.message || e), 'error'); }
+}
+
 function _osuStartPoll() {
     if (_osuPoll) clearInterval(_osuPoll);
     // A dist-upgrade takes minutes; poll the snapshot so the roll's progress is
@@ -1132,6 +1147,12 @@ function _osuRowHtml(c, busy) {
     const readiness = assessment ? safeHtml`${_osuBadge(readyText, readyColor, `${assessment.title} ${_osuEvacObservation(n)}`)}${assessment.state === 'ready' ? '' : safeHtml` <span class="text-xs text-slate-500">${assessment.reason}</span>`}` : '';
     const rebootBlocked = canReboot ? _osuRebootBlocked(n) : '';
     const rebootBtn = canReboot ? safeHtml`<button data-action="reboot" data-node="${key}" ${rebootBlocked ? 'disabled' : ''} title="${rebootBlocked}" class="text-xs font-bold text-amber-800 border border-amber-300 rounded-full px-2 py-0.5 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed">Reboot…</button>` : '';
+    // A node whose maintenance change is still pending (its agent's intent flag) or that is in
+    // maintenance mode: "Clear Maintenance" takes it out with the hub's verified disable. Never
+    // during a run — the run's own maintenance steps own the node until it ends.
+    const ms = n.maintenance_status || {};
+    const clearBtn = !busy && (ms.maintenance_intent_pending === true || ms.maintenance === true)
+        ? safeHtml`<button data-action="clearMaintenance" data-node="${key}" title="Take this node out of HA maintenance mode; its pending maintenance change clears with the verified disable" class="text-xs font-bold text-sky-800 border border-sky-300 rounded-full px-2 py-0.5 hover:bg-sky-100">Clear Maintenance</button>` : '';
     const selectable = _osuSelectable(n, busy);
     const nodeBox = selectable
         ? safeHtml`<input type="checkbox" class="w-4 h-4 rounded" ${_osuSel.nodes.has(key) ? 'checked' : ''} data-action="toggleNode" data-node="${key}" title="Upgrade everything pending on this node">`
@@ -1172,7 +1193,7 @@ function _osuRowHtml(c, busy) {
             <div class="text-xs text-slate-500">${meta}${_osuVmLabel(n)}</div>
             ${detail}${blocker}${msg}
         </div>
-        <div class="flex flex-wrap items-center justify-end gap-1.5">${state}${readiness}${reboot}${rebootBtn}</div>
+        <div class="flex flex-wrap items-center justify-end gap-1.5">${state}${readiness}${reboot}${rebootBtn}${clearBtn}</div>
         <div class="flex flex-col gap-1 w-28">${autoBox}${rebootBox}</div>
     </div>`;
 }
