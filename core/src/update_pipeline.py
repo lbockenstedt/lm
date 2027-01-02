@@ -1822,6 +1822,17 @@ class UpdatePipelineMixin:
                         # yellow for up to a cycle (the next check_update_health
                         # would also clear it, but the pull knows it NOW).
                         self._update_available = False
+                        # Refresh the "What's New" disk cache in the background so
+                        # the popover serves the NEW code's commits/PRs instantly
+                        # after this update (whats_new_cache). Fire-and-forget:
+                        # if a restart follows immediately and cuts this task
+                        # short, the boot-time warm_cache (main.py) rebuilds it.
+                        try:
+                            import whats_new_cache
+                            asyncio.create_task(
+                                whats_new_cache.refresh_whats_new_cache(self))
+                        except Exception as _wn_e:  # noqa: BLE001
+                            logger.warning(f"What's New cache refresh not scheduled: {_wn_e}")
                     # Failed: drop the pending manifest and warn.
                     else:
                         # Pull failed — local code is unchanged, so there is

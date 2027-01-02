@@ -141,6 +141,11 @@ _KEEPALIVE_CMDS = {
     "NW_GET_MAC_TABLE", "NW_GET_ARP", "NW_GET_INTERFACES", "NW_GET_ENDPOINTS",
     "NW_GET_VLANS", "NW_RUN_CONFIG", "NW_SCAN", "NW_DISCOVER", "INSTALL_CERT",
     "NW_AUDIT_FIREWALL", "NW_RESET_CREDENTIAL",
+    # Virtual Switch Board (L1 switch) commands relayed from Simulations →
+    # L1 Switches: each is a live SSH round-trip to the switch (show
+    # virtual-switchboard / connect / disconnect), so a slow-to-answer switch
+    # must extend instead of hard-failing at the base window.
+    "NW_VSB_STATUS", "NW_VSB_CONNECT", "NW_VSB_DISCONNECT",
     # Console (serial console server): every one of these does live serial I/O
     # to attached gear (enumerate USB-serial adapters, cycle baud rates, log in
     # and read a banner to fingerprint a device, collect diagnostics). A host

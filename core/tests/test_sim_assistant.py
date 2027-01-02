@@ -164,6 +164,66 @@ def test_chat_filters_out_malformed_history_entries():
     assert sent_messages == [{"role": "user", "content": "real question"}]
 
 
+# ── requirements gathering & the "File as Feature Request" handoff ───────────
+# When the user asks for a change the assistant can't make directly, the
+# prompt must (1) gather the four requirement dimensions (target, exact
+# change, scope, safety/testing), (2) never dead-end on "I cannot edit
+# files", and (3) close with a structured AB Feature/Change Spec plus the
+# explicit "File as Feature Request" instruction (wired in WebUI/sim-views.js
+# -> /api/bug-report, admin-approval gated).
+
+def _system_for(message):
+    hub = _FakeHub(replies=["ok"])
+    c = _build(hub)
+    c.post("/api/sim-assistant/chat", json={"messages": [
+        {"role": "user", "content": message}]})
+    return hub.last_request[2]["system"]
+
+
+def test_system_prompt_gathers_target_change_scope_and_safety():
+    system = _system_for("I want to change the burst rate on dns_fail")
+    low = system.lower()
+    # All four requirement dimensions are named gathering items.
+    assert "target:" in low
+    assert "exact change:" in low
+    assert "scope:" in low
+    assert "safety & testing:" in low
+    # The exact change must pin concrete values, not vague intent.
+    assert "parameter" in low and "behavior" in low
+
+
+def test_system_prompt_gathers_one_question_at_a_time():
+    system = _system_for("file a feature request for me")
+    low = system.lower()
+    assert "one focused clarifying question at a time" in low
+    assert "never dump a checklist" in low
+
+
+def test_system_prompt_never_dead_ends_on_cannot_edit():
+    system = _system_for("can you edit the dns_fail script for me?")
+    low = system.lower()
+    assert "never dead-end" in low
+    # The limitation must be followed by the spec + button instruction, not a stop.
+    assert "is never the last thing the user hears" in low
+
+
+def test_system_prompt_outputs_structured_spec_and_points_at_the_button():
+    system = _system_for("I want a new simulation")
+    assert "AB Feature/Change Spec" in system  # exact heading the model must use
+    assert "File as Feature Request" in system
+    low = system.lower()
+    # The handoff must name the downstream path: admin approval -> AB build.
+    assert "admin approval" in low
+    assert "ab build" in low or "appbuilder" in low
+
+
+def test_system_prompt_spec_lists_the_required_fields():
+    system = _system_for("spec please")
+    low = system.lower()
+    for field in ("name/id", "type:", "target:", "scope:", "safety & testing"):
+        assert field in low, field
+
+
 def test_chat_relay_failure_returns_502():
     c = _build(_FakeHub(fail=True))
     r = c.post("/api/sim-assistant/chat", json={"messages": [{"role": "user", "content": "hi"}]})

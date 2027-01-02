@@ -425,3 +425,32 @@ def register(app, hub, ctx):
         if res.get("status") == "ERROR":
             raise HTTPException(status_code=409, detail=res.get("message", "cannot reboot"))
         return res
+
+    @app.post("/api/os-updates/clear-maintenance")
+    async def os_updates_clear_maintenance(request: Request):
+        """Take ONE Proxmox node out of HA maintenance mode (``{"node": "kind:id"}``)
+        by hand — the "Clear Maintenance" button. Global-Admin only: it settles a
+        "maintenance change pending" and a node a run left in maintenance mode. The
+        disable is the one verified policy that hands a node back, and the agent's
+        maintenance intent (``maintenance_intent_pending``) clears with it."""
+        # Clearing a node's maintenance mode is an HA operation, so only a Global Admin.
+        sess = _require_admin(request)
+        # Read the optional JSON body; a missing or broken body is treated as empty.
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        # A node key is required.
+        key = (body or {}).get("node")
+        if not isinstance(key, str) or not key:
+            raise HTTPException(status_code=400, detail="'node' (kind:id) is required")
+        # Audit-log the request at WARNING with the operator's identity.
+        actor = _who(sess)
+        logger.warning("[os-updates] CLEAR MAINTENANCE requested by %s — node=%s", actor, key)
+        # Take the node out; a refusal (a run in progress, not a Proxmox node, an
+        # unverified disable) is reported as a 409.
+        res = await hub.osu_clear_maintenance(key, actor=actor)
+        if res.get("status") == "ERROR":
+            raise HTTPException(status_code=409,
+                                detail=res.get("message", "cannot clear maintenance"))
+        return res

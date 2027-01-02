@@ -157,6 +157,20 @@ Client scripts, lists, and default config ship through the companion
 [cs change (#239)](https://github.com/lbockenstedt/cs/issues/239); the LM UI
 requires those client updates to generate this traffic.
 
+## L1 Switches (Virtual Switch Board)
+
+A per-tenant, hub-relayed view for wiring the lab's L1 switch ports together with a Virtual Switch Board (VSB), and for reading the board back with `show virtual-switchboard`.
+
+- **The gate.** Simulations → **Setup** carries a **"Configure L1 Switches"** checkbox (per-tenant hub-config key `configure_l1_switches`, `"on"`/`"off"`, default **off**; saved with full write access). While it is off the **L1 Switches** submenu is hidden from the Simulations nav and every VSB route answers 403 — the VSB is not reachable by accident.
+- **The view.** With the gate on, Simulations grows an **L1 Switches** submenu (between Spoke Management and Assistant) that:
+  - picks the tenant's **L1 switch** (`object_type = l1_switch` in the nw fleet) — defaults to the tenant's first one, and offers the device **name**, not its UUID;
+  - **Connect VSB**: enters **2 or more switch ports** (comma- or space-delimited, e.g. `1/0/1, 1/0/2`), the **SVLAN start** (integer ≥ 1, ports are wired sequentially from there), an optional **tap port** (must not collide with a connected port), and an optional **OOBM management** checkbox. **No ISL** — the ports are connected directly; an ISL request is refused.
+  - **Disconnect Ports**: removes 1 or more previously connected ports.
+  - **Refresh status**: runs `show virtual-switchboard` on the switch and shows the raw reply.
+- **Routes** (all tenant-scoped, `?tenant_id=`): `GET /sim/api/<t>/l1-config`, `POST /sim/api/<t>/toggle-l1-config` (`{"enabled": true|false}`), `GET /sim/api/<t>/vsb/status`, `POST /sim/api/<t>/vsb/connect`, `POST /sim/api/<t>/vsb/disconnect`. Connect/disconnect require full write access; a device from another tenant answers 403, an unknown one 404.
+- **Spoke path.** The hub relays to the tenant's **nw** spoke with `NW_VSB_STATUS` / `NW_VSB_CONNECT` / `NW_VSB_DISCONNECT` (each a live SSH round-trip to the switch, listed in `_KEEPALIVE_CMDS` so a slow switch extends the timeout instead of hard-failing). With no own-tenant (or shared) nw spoke connected the route answers 503; an older spoke that answers "unknown command" gets a clear **"update the nw spoke"** error instead of a fake success. The spoke-side handlers themselves are a follow-up in the **nw repo** — until then the hub-side gate, auth and relays are in place, and the VSB view reports the spoke's actual reply or the update error.
+- **Hub-only.** The gate lives in the hub's simulations store and is **not** pushed to the cs spoke (the VSB lives on the nw spoke), so the cs twin of `sim-views.js` carries none of this.
+
 ## Notable behaviors & gotchas
 
 - **Linux terminal dashboard:** `PHY` and `Adapter` describe hardware selected by the effective simulation transport, including the USB hint, using the existing adapter selectors rather than deriving PHY from the default route.
@@ -376,4 +390,4 @@ shown.
 
 ## Related pages
 
-[architecture-topology.md](architecture-topology.md), [pxmx.md](pxmx.md), [lm-hub.md](lm-hub.md), [environment-variables.md](environment-variables.md), [install-flags.md](install-flags.md), [mist.md](mist.md), [central-on-prem.md](central-on-prem.md).
+[architecture-topology.md](architecture-topology.md), [pxmx.md](pxmx.md), [lm-hub.md](lm-hub.md), [environment-variables.md](environment-variables.md), [install-flags.md](install-flags.md), [mist.md](mist.md), [central-on-prem.md](central-on-prem.md), [nw.md](nw.md).

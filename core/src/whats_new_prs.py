@@ -329,3 +329,18 @@ async def fetch_recent_merged_prs(owner: str, repo: str, within_days: int = 14, 
     with _CACHE_LOCK:
         _CACHE[cache_key] = (time.time(), items, _WHATS_NEW_REPO_CACHE_TTL)
     return items
+
+
+def pr_source_failed(owner: str, repo: str, within_days: int = 14) -> bool:
+    """True when the most recent fetch for this repo ended in the NEGATIVE
+    cache — i.e. the ``[]`` it returned is a degraded result (network/HTTP
+    failure), not a genuine "no recent PRs". Callers persisting the merged
+    payload to disk (``whats_new_cache``) use this to refuse overwriting a
+    good cache file with an outage-empty one. Pure read of the in-memory
+    cache; ``False`` when nothing was ever fetched."""
+    # Look up the cache entry under the lock.
+    cache_key = (owner, repo, within_days)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+    # A negative-cache entry carries the short TTL; anything else is a real fetch.
+    return bool(cached) and cached[2] == _WHATS_NEW_NEGATIVE_CACHE_TTL
